@@ -2,7 +2,7 @@
 
 ## Repository status
 
-The repository contains the first runnable slice of a single-user photo catalog. [README.md](../README.md) records the agreed product scope, architecture, stack, run commands, and roadmap.
+The repository contains an implemented first version of a single-user photo catalog. [README.md](../README.md) documents current functionality, architecture, stack, and run commands; [ROADMAP.md](../ROADMAP.md) tracks planned work.
 
 ## Build, test, and lint commands
 
@@ -22,7 +22,7 @@ The application is a local-first, single-user photo catalog running through Dock
 
 Keep originals in place and read-only. Catalog metadata and generated previews must survive temporary or permanent loss of access to an original. Distinguish an inaccessible source from a missing photo: only mark individual photos missing after a successful scan of an accessible source confirms absence. Each photo is a processing job; pausing workers takes effect after the current photo finishes, leaving queued work pending.
 
-See [README.md](../README.md) for the full product scope and roadmap. Update this description and the command section as the implementation evolves.
+See [README.md](../README.md) for implemented behavior and setup; see [ROADMAP.md](../ROADMAP.md) for planned work. Keep each aligned as the implementation evolves.
 
 ## Key conventions
 
@@ -43,7 +43,7 @@ For substantive project or feature work, use this sequence, adapting it to the s
 3. Develop the ideas into a roadmap or implementation approach, including architecture, data/storage and external-service choices, UX and edge cases, security and privacy, and deployment/release needs when relevant.
 4. Implement the agreed scope.
 5. Run the applicable tests and quality checks (including targeted single-test commands where useful), and review the resulting changes.
-6. Update README.md and other directly relevant documentation to match the delivered behavior and setup.
+6. Update README.md and other directly relevant documentation to match the delivered behavior and setup; keep future work in ROADMAP.md.
 7. Commit the completed, validated changes unless the user says otherwise.
 
 Do not force planning overhead onto trivial edits. Keep the roadmap proportional, make assumptions explicit, and do not claim completion until the requested behavior is implemented and verified.
