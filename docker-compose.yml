@@ -1,0 +1,88 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-photo_master}
+      POSTGRES_USER: ${POSTGRES_USER:-photo_master}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Copy .env.example to .env and set POSTGRES_PASSWORD}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  api:
+    build:
+      context: ./backend
+      target: runtime
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-photo_master}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-photo_master}
+      REDIS_URL: redis://redis:6379/0
+      CONTROL_REDIS_URL: redis://redis:6379/1
+      PHOTO_ROOT: /photos
+      PREVIEW_ROOT: /app-data/previews
+    volumes:
+      - ${PHOTO_LIBRARY_PATH:-./data/photos}:/photos:ro
+      - previews:/app-data/previews
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health')"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+
+  worker:
+    build:
+      context: ./backend
+      target: runtime
+    command: ["celery", "-A", "app.tasks.celery_app", "worker", "--loglevel=INFO", "--hostname=worker@%h"]
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-photo_master}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-photo_master}
+      REDIS_URL: redis://redis:6379/0
+      CONTROL_REDIS_URL: redis://redis:6379/1
+      PHOTO_ROOT: /photos
+      PREVIEW_ROOT: /app-data/previews
+    volumes:
+      - ${PHOTO_LIBRARY_PATH:-./data/photos}:/photos:ro
+      - previews:/app-data/previews
+    depends_on:
+      api:
+        condition: service_healthy
+
+  backend-tests:
+    profiles: ["test"]
+    build:
+      context: ./backend
+      target: test
+
+  web:
+    build: ./web
+    ports:
+      - "127.0.0.1:8080:80"
+    depends_on:
+      api:
+        condition: service_healthy
+
+volumes:
+  postgres-data:
+  redis-data:
+  previews:

@@ -2,32 +2,37 @@
 
 ## Repository status
 
-This repository currently does not contain application source code, package manifests, or project documentation. No README.md, CONTRIBUTING.md, or language-specific project configuration files were found in the workspace, so there is no established product architecture or build/test workflow to document yet.
+The repository contains the first runnable slice of a single-user photo catalog. [README.md](../README.md) records the agreed product scope, architecture, stack, run commands, and roadmap.
 
 ## Build, test, and lint commands
 
-There are currently no detected build, test, or lint commands for this repository.
+Run commands from the repository root:
 
-When project files are added, prefer the commands defined by the repo's actual package manager or language tooling instead of inventing new commands. If a project later includes scripts in package.json, pyproject.toml, Makefile, or a similar config, use those commands as the source of truth.
+- Start all services: `docker compose up --build`
+- Build images: `docker compose build`
+- Backend tests: `docker compose --profile test run --build --rm backend-tests`
+- One backend test: `docker compose --profile test run --build --rm backend-tests python -m pytest tests/test_processing.py -k test_create_thumbnail_resizes_and_writes_jpeg`
+- Build the web UI: `docker compose build web`
 
-For a single test case, prefer the project-native command that targets the exact test file or test name, for example:
-- npm or pnpm: `npm test -- --runInBand path/to/test` or a project-specific script with a file filter
-- pytest: `pytest path/to/test_file.py -k test_name`
-- cargo: `cargo test test_name`
-- go: `go test ./path/to/package -run TestName`
+There is not yet a separate lint command. Keep this section aligned with the actual Compose services and project scripts.
 
 ## High-level architecture
 
-The repo is currently a placeholder/empty workspace rather than a structured application. There is no multi-package layout, framework, service boundary, or domain model to describe yet.
+The application is a local-first, single-user photo catalog running through Docker Compose. The web UI is React/TypeScript; the API and processing code use Python/FastAPI; PostgreSQL stores catalog and job state; Redis/Celery handle photo-processing jobs.
 
-Copilot should assume a minimal repository until source files appear. When real code is introduced, prefer understanding the actual entry points and dependency boundaries before proposing large refactors or broad project-level changes.
+Keep originals in place and read-only. Catalog metadata and generated previews must survive temporary or permanent loss of access to an original. Distinguish an inaccessible source from a missing photo: only mark individual photos missing after a successful scan of an accessible source confirms absence. Each photo is a processing job; pausing workers takes effect after the current photo finishes, leaving queued work pending.
+
+See [README.md](../README.md) for the full product scope and roadmap. Update this description and the command section as the implementation evolves.
 
 ## Key conventions
 
-- Keep changes narrow and repository-scoped until a project structure exists.
-- Do not assume a framework, runtime, or deployment pattern that is not evidenced by files in the repo.
-- If a new project is added later, align with the existing toolchain and conventions already present in those files rather than introducing alternative patterns.
-- Preserve the simplest possible structure and avoid adding scaffolding or new build systems without a clear need.
+- Keep original folders read-only; generated previews live in the persistent `previews` volume.
+- Keep source availability (`online`, `offline`, `error`, or `needs_confirmation`), individual photo availability (`available` or `missing`), and processing state separate.
+- Only reconcile missing photos after a complete traversal of an accessible source. Partial or inaccessible scans must not mark unseen catalog entries missing.
+- If a previously cataloged source scans with zero supported files, require explicit confirmation before marking photos missing.
+- Make each photo a queue task so worker pause takes effect between photos; the current control is global across workers.
+- Keep metadata extraction and thumbnail generation in `backend/app/processing.py`; supported extensions are centralized there.
+- The API serves previews by photo ID from app-managed storage; do not expose source paths as file-serving routes.
 
 ## Workflow for project and feature work
 
