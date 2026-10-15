@@ -22,11 +22,16 @@ The application is a local-first, single-user photo catalog running through Dock
 
 Keep originals in place and read-only. Catalog metadata and generated previews must survive temporary or permanent loss of access to an original. Distinguish an inaccessible source from a missing photo: only mark individual photos missing after a successful scan of an accessible source confirms absence. Each photo is a processing job; pausing workers takes effect after the current photo finishes, leaving queued work pending.
 
+Treat `data/inbox` as read-only during scans. Exact byte hashes are definitive file matches only; metadata is supporting context, and resized/rotated/flipped lookalikes require separate visual matching and manual review. Never move inbox files to `data/trash` without an explicit user action; keep `data/photos` read-only in every flow.
+
 See [README.md](../README.md) for implemented behavior and setup; see [ROADMAP.md](../ROADMAP.md) for planned work. Keep each aligned as the implementation evolves.
 
 ## Key conventions
 
-- Keep original folders read-only; generated previews live in the persistent `previews` volume.
+- Keep original folders read-only; generated previews live under the host-backed `data/cache` folder.
+- Keep inbox scans non-destructive; report exact duplicates separately from unreadable and unmatched images.
+- Do not infer visual equivalence from metadata or exact hashes; future near-match candidates require visual fingerprints and user review.
+- Preserve inbox-relative paths for review and for any explicitly requested future trash/restore operation.
 - Keep source availability (`online`, `offline`, `error`, or `needs_confirmation`), individual photo availability (`available` or `missing`), and processing state separate.
 - Only reconcile missing photos after a complete traversal of an accessible source. Partial or inaccessible scans must not mark unseen catalog entries missing.
 - If a previously cataloged source scans with zero supported files, require explicit confirmation before marking photos missing.

@@ -67,3 +67,62 @@ class PhotoJob(Base):
     status: Mapped[str] = mapped_column(String(20), default="queued", index=True)
     error: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class PhotoFingerprint(Base):
+    __tablename__ = "photo_fingerprints"
+
+    photo_id: Mapped[UUID] = mapped_column(
+        ForeignKey("photos.id", ondelete="CASCADE"), primary_key=True
+    )
+    file_size: Mapped[int] = mapped_column(BigInteger)
+    modified_ns: Mapped[int] = mapped_column(BigInteger)
+    sha256: Mapped[str] = mapped_column(String(64), index=True)
+
+
+class InboxMatch(Base):
+    __tablename__ = "inbox_matches"
+
+    inbox_item_id: Mapped[UUID] = mapped_column(
+        ForeignKey("inbox_items.id", ondelete="CASCADE"), primary_key=True
+    )
+    photo_id: Mapped[UUID] = mapped_column(
+        ForeignKey("photos.id", ondelete="CASCADE"), primary_key=True
+    )
+    match_type: Mapped[str] = mapped_column(String(24), default="exact")
+
+
+class InboxScan(Base):
+    __tablename__ = "inbox_scans"
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
+    status: Mapped[str] = mapped_column(String(20), default="queued", index=True)
+    total_items: Mapped[int] = mapped_column(Integer, default=0)
+    exact_matches: Mapped[int] = mapped_column(Integer, default=0)
+    unmatched: Mapped[int] = mapped_column(Integer, default=0)
+    damaged: Mapped[int] = mapped_column(Integer, default=0)
+    error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class InboxItem(Base):
+    __tablename__ = "inbox_items"
+    __table_args__ = (UniqueConstraint("relative_path"),)
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
+    scan_id: Mapped[UUID] = mapped_column(ForeignKey("inbox_scans.id"), index=True)
+    relative_path: Mapped[str] = mapped_column(String(4096), index=True)
+    file_name: Mapped[str] = mapped_column(String(1024))
+    file_size: Mapped[int] = mapped_column(BigInteger, default=0)
+    modified_ns: Mapped[int] = mapped_column(BigInteger, default=0)
+    sha256: Mapped[str | None] = mapped_column(String(64), index=True)
+    status: Mapped[str] = mapped_column(String(24), default="unmatched", index=True)
+    error: Mapped[str | None] = mapped_column(Text)
+    thumbnail_path: Mapped[str | None] = mapped_column(String(4096))
+    captured_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=False))
+    camera_make: Mapped[str | None] = mapped_column(String(255))
+    camera_model: Mapped[str | None] = mapped_column(String(255))
+    lens_model: Mapped[str | None] = mapped_column(String(255))
+    width: Mapped[int | None] = mapped_column(Integer)
+    height: Mapped[int | None] = mapped_column(Integer)

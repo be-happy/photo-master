@@ -31,3 +31,35 @@ class ScanResult(BaseModel):
 class WorkerState(BaseModel):
     paused: bool
     pending_jobs: int
+
+
+class InboxScanResult(BaseModel):
+    id: UUID
+    status: str
+    total_items: int
+    exact_matches: int
+    unmatched: int
+    damaged: int
+    error: str | None
+
+
+class InboxItemResult(BaseModel):
+    id: UUID
+    relative_path: str
+    file_name: str
+    file_size: int
+    status: str
+    error: str | None
+    thumbnail_available: bool
+    captured_at: datetime | None
+    camera_make: str | None
+    camera_model: str | None
+    lens_model: str | None
+    width: int | None
+    height: int | None
+    matches: list[PhotoResult]
+
+
+class InboxResult(BaseModel):
+    scan: InboxScanResult | None
+    items: list[InboxItemResult]

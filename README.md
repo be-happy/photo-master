@@ -18,15 +18,16 @@ Original files remain in their existing folders. The catalog and generated previ
   - Keep metadata and cached previews for missing photos; restore availability when the original returns.
 - Run the web UI, API, processing workers, database, and queue with Docker Compose.
 - Keep source photos read-only and keep extracted GPS coordinates local to the catalog.
+- Scan incoming photos separately from the library; identify exact byte-for-byte duplicates, flag unreadable images, and compare exact matches with their catalog originals.
 
 ## Architecture
 
-- **Web UI:** catalog browsing, preview, metadata search, scan/queue status, and worker controls.
-- **API:** scan lifecycle, catalog queries, photo details, and worker controls.
-- **Core processor/workers:** folder traversal, metadata extraction, preview generation, and catalog updates. Process one photo per job so workers can pause between photos.
+- **Web UI:** catalog browsing, inbox review, exact-match comparison, metadata search, scan/queue status, and worker controls.
+- **API:** library and inbox scan lifecycle, catalog queries, photo details, and worker controls.
+- **Core processor/workers:** folder traversal, metadata extraction, preview generation, exact content hashing, and catalog updates. Process one library photo per job so workers can pause between photos.
 - **Database:** durable photo metadata, source state, scan/job state, and worker control state.
 - **Queue:** Redis/Celery persists pending work so it survives service restarts.
-- **File access and persistence:** mount source folders read-only into the processing service. Store generated thumbnails and cache files under `./data/cache`, PostgreSQL data under `./data/postgres`, and Redis data under `./data/redis`. These are host folders, independent of Docker-managed volumes and separate from originals.
+- **File access and persistence:** mount `./data/photos` read-only and `./data/inbox` read-only during review. Store generated thumbnails and cache files under `./data/cache`, PostgreSQL data under `./data/postgres`, and Redis data under `./data/redis`. `./data/trash` is reserved for a future explicit review action. These are host folders, independent of Docker-managed volumes.
 
 ### Selected implementation stack
 
@@ -40,10 +41,10 @@ The app is local-first and single-user. Avoid adding multi-user accounts or chan
 
 ## Run locally
 
-1. Copy `.env.example` to `.env`; photo files, thumbnails/cache, PostgreSQL data, and Redis data default to `./data/photos`, `./data/cache`, `./data/postgres`, and `./data/redis`, respectively. Change the corresponding path variables if needed, and choose a URL-safe local `POSTGRES_PASSWORD`.
+1. Copy `.env.example` to `.env`; library, inbox, thumbnails/cache, PostgreSQL, and Redis default to `./data/photos`, `./data/inbox`, `./data/cache`, `./data/postgres`, and `./data/redis`. Change the corresponding path variables if needed, and choose a URL-safe local `POSTGRES_PASSWORD`. `./data/trash` is reserved for the future explicit move action.
 2. Start the services with `docker compose up --build`.
 3. Open the web UI at <http://localhost:8080>. The API docs are at <http://localhost:8000/docs>.
-4. Select **Scan library**. The source folder is mounted read-only; thumbnails and service data are stored under `./data`. Back up these host folders to preserve the catalog, queue state, and previews.
+4. Select **Scan library** to catalog originals. Use the **Inbox** view and **Scan inbox** to find byte-identical originals and review incoming files; scanning does not modify inbox files or originals. Thumbnails and service data are stored under `./data`. Back up these host folders to preserve the catalog, queue state, and previews.
 
 To run multiple workers, use `docker compose up --build --scale worker=2`. The pause control applies to all workers and takes effect between photos.
 
@@ -54,4 +55,4 @@ To run multiple workers, use `docker compose up --build --scale worker=2`. The p
 - Run one backend test: `docker compose --profile test run --build --rm backend-tests python -m pytest tests/test_processing.py -k test_create_thumbnail_resizes_and_writes_jpeg`
 - Build the web UI: `docker compose build web`
 
-Database schema is currently initialized from the application models; schema migrations are not implemented yet. Further planned work is tracked in [ROADMAP.md](ROADMAP.md).
+Database schema is currently initialized from the application models; schema migrations are not implemented yet. Visual near-duplicate matching and inbox-to-trash actions are not implemented yet. Further planned work is tracked in [ROADMAP.md](ROADMAP.md).

@@ -9,6 +9,7 @@ class Settings(BaseSettings):
     redis_url: str = "redis://localhost:6379/0"
     control_redis_url: str = "redis://localhost:6379/1"
     photo_root: Path = Path("./data/photos")
+    inbox_root: Path = Path("./data/inbox")
     preview_root: Path = Path("./data/cache/previews")
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")

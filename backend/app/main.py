@@ -1,5 +1,6 @@
 from contextlib import asynccontextmanager
 from datetime import date, datetime, time, timedelta
+from pathlib import Path
 from uuid import UUID
 
 from fastapi import FastAPI, HTTPException, Query
@@ -9,9 +10,16 @@ from sqlalchemy import func, or_, select, update
 
 from app.config import get_settings
 from app.db import SessionLocal, init_db
-from app.models import Photo, PhotoJob, Scan, Source, utc_now
-from app.schemas import PhotoResult, ScanResult, WorkerState
-from app.tasks import scan_library
+from app.models import InboxItem, InboxMatch, InboxScan, Photo, PhotoJob, Scan, Source, utc_now
+from app.schemas import (
+    InboxItemResult,
+    InboxResult,
+    InboxScanResult,
+    PhotoResult,
+    ScanResult,
+    WorkerState,
+)
+from app.tasks import scan_inbox, scan_library
 
 settings = get_settings()
 control_redis = Redis.from_url(settings.control_redis_url, decode_responses=True)
@@ -117,6 +125,96 @@ def library_status() -> dict[str, str | None]:
             "status": source.status if source else "not_scanned",
             "last_scan_at": source.last_scan_at.isoformat() if source and source.last_scan_at else None,
         }
+
+
+@app.post("/api/inbox/scans", response_model=InboxScanResult, status_code=202)
+def start_inbox_scan() -> InboxScanResult:
+    with SessionLocal() as db:
+        active_scan = db.scalar(
+            select(InboxScan).where(InboxScan.status.in_(("queued", "scanning"))).limit(1)
+        )
+        if active_scan is not None:
+            raise HTTPException(status_code=409, detail="An inbox scan is already in progress")
+        scan = InboxScan(status="queued")
+        db.add(scan)
+        db.commit()
+        db.refresh(scan)
+        try:
+            scan_inbox.apply_async(args=[str(scan.id)])
+        except Exception as error:
+            scan.status = "failed"
+            scan.error = f"Could not enqueue inbox scan: {error}"
+            scan.finished_at = utc_now()
+            db.commit()
+            raise HTTPException(status_code=503, detail=scan.error) from error
+        return InboxScanResult.model_validate(scan, from_attributes=True)
+
+
+@app.get("/api/inbox", response_model=InboxResult)
+def inbox_items(
+    limit: int = Query(default=200, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+) -> InboxResult:
+    with SessionLocal() as db:
+        scan = db.scalar(select(InboxScan).order_by(InboxScan.created_at.desc()).limit(1))
+        if scan is None:
+            return InboxResult(scan=None, items=[])
+        items = db.scalars(
+            select(InboxItem)
+            .where(InboxItem.scan_id == scan.id)
+            .order_by(InboxItem.relative_path)
+            .offset(offset)
+            .limit(limit)
+        ).all()
+        item_ids = [item.id for item in items]
+        matches_by_item: dict[UUID, list[PhotoResult]] = {}
+        if item_ids:
+            matches = db.execute(
+                select(InboxMatch.inbox_item_id, Photo)
+                .join(Photo, Photo.id == InboxMatch.photo_id)
+                .where(InboxMatch.inbox_item_id.in_(item_ids))
+                .order_by(Photo.file_path)
+            ).all()
+            for item_id, photo in matches:
+                matches_by_item.setdefault(item_id, []).append(
+                    PhotoResult.model_validate(photo, from_attributes=True)
+                )
+        return InboxResult(
+            scan=InboxScanResult.model_validate(scan, from_attributes=True),
+            items=[
+                InboxItemResult(
+                    id=item.id,
+                    relative_path=item.relative_path,
+                    file_name=item.file_name,
+                    file_size=item.file_size,
+                    status=item.status,
+                    error=item.error,
+                    thumbnail_available=bool(
+                        item.thumbnail_path and Path(item.thumbnail_path).is_file()
+                    ),
+                    captured_at=item.captured_at,
+                    camera_make=item.camera_make,
+                    camera_model=item.camera_model,
+                    lens_model=item.lens_model,
+                    width=item.width,
+                    height=item.height,
+                    matches=matches_by_item.get(item.id, []),
+                )
+                for item in items
+            ],
+        )
+
+
+@app.get("/api/inbox/items/{item_id}/thumbnail")
+def inbox_thumbnail(item_id: UUID) -> FileResponse:
+    with SessionLocal() as db:
+        item = db.get(InboxItem, item_id)
+        if item is None or not item.thumbnail_path:
+            raise HTTPException(status_code=404, detail="Inbox preview is not available")
+    path = settings.preview_root / "inbox" / f"{item_id}.jpg"
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Inbox preview is not available")
+    return FileResponse(path, media_type="image/jpeg")
 
 
 @app.get("/api/workers", response_model=WorkerState)

@@ -35,6 +35,36 @@ type LibraryState = {
   last_scan_at: string | null;
 };
 
+type InboxItem = {
+  id: string;
+  relative_path: string;
+  file_name: string;
+  file_size: number;
+  status: "exact_duplicate" | "unmatched" | "damaged";
+  error: string | null;
+  thumbnail_available: boolean;
+  captured_at: string | null;
+  camera_make: string | null;
+  camera_model: string | null;
+  lens_model: string | null;
+  width: number | null;
+  height: number | null;
+  matches: Photo[];
+};
+
+type InboxState = {
+  scan: {
+    id: string;
+    status: string;
+    total_items: number;
+    exact_matches: number;
+    unmatched: number;
+    damaged: number;
+    error: string | null;
+  } | null;
+  items: InboxItem[];
+};
+
 async function api<T>(path: string, options?: RequestInit): Promise<T> {
   const response = await fetch(`/api${path}`, {
     ...options,
@@ -50,10 +80,13 @@ async function api<T>(path: string, options?: RequestInit): Promise<T> {
 function App() {
   const [photos, setPhotos] = useState<Photo[]>([]);
   const [photosLoaded, setPhotosLoaded] = useState(false);
+  const [inbox, setInbox] = useState<InboxState>({ scan: null, items: [] });
+  const [activeView, setActiveView] = useState<"library" | "inbox">("library");
   const [scans, setScans] = useState<Scan[]>([]);
   const [workers, setWorkers] = useState<WorkerState>({ paused: false, pending_jobs: 0 });
   const [library, setLibrary] = useState<LibraryState | null>(null);
   const [selectedPhoto, setSelectedPhoto] = useState<Photo | null>(null);
+  const [selectedInboxItem, setSelectedInboxItem] = useState<InboxItem | null>(null);
   const [query, setQuery] = useState("");
   const [camera, setCamera] = useState("");
   const [dateFrom, setDateFrom] = useState("");
@@ -64,10 +97,11 @@ function App() {
 
   const refresh = useCallback(async (loadPhotos = true) => {
     try {
-      const [photoResult, scanResult, workerResult, libraryResult] = await Promise.all([
+      const [photoResult, inboxResult, scanResult, workerResult, libraryResult] = await Promise.all([
         loadPhotos || !photosLoaded
           ? api<Photo[]>(`/photos?include_missing=${includeMissing}`)
           : Promise.resolve(null),
+        api<InboxState>("/inbox"),
         api<Scan[]>("/scans"),
         api<WorkerState>("/workers"),
         api<LibraryState>("/library"),
@@ -76,6 +110,7 @@ function App() {
         setPhotos(photoResult);
         setPhotosLoaded(true);
       }
+      setInbox(inboxResult);
       setScans(scanResult);
       setWorkers(workerResult);
       setLibrary(libraryResult);
@@ -122,6 +157,19 @@ function App() {
     }
   }
 
+  async function startInboxScan() {
+    setBusy(true);
+    try {
+      await api<NonNullable<InboxState["scan"]>>("/inbox/scans", { method: "POST" });
+      setActiveView("inbox");
+      await refresh(false);
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "Could not start an inbox scan.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function toggleWorkers() {
     setBusy(true);
     try {
@@ -160,6 +208,18 @@ function App() {
           <span>Photo Master</span>
         </a>
         <div className="top-actions">
+          <button
+            className={`button quiet view-tab ${activeView === "library" ? "active" : ""}`}
+            onClick={() => setActiveView("library")}
+          >
+            Library
+          </button>
+          <button
+            className={`button quiet view-tab ${activeView === "inbox" ? "active" : ""}`}
+            onClick={() => setActiveView("inbox")}
+          >
+            Inbox{inbox.scan ? ` · ${inbox.scan.total_items}` : ""}
+          </button>
           <span className={`worker-indicator ${workers.paused ? "paused" : ""}`}>
             <span className="status-dot" />
             {workers.paused ? "Workers paused" : "Processing enabled"}
@@ -167,26 +227,43 @@ function App() {
           <button className="button quiet" onClick={toggleWorkers} disabled={busy}>
             {workers.paused ? "Resume workers" : "Pause workers"}
           </button>
-          <button className="button primary" onClick={startScan} disabled={busy}>
-            <span aria-hidden="true">＋</span> Scan library
-          </button>
+          {activeView === "library" ? (
+            <button className="button primary" onClick={startScan} disabled={busy}>
+              <span aria-hidden="true">＋</span> Scan library
+            </button>
+          ) : (
+            <button
+              className="button primary"
+              onClick={startInboxScan}
+              disabled={busy || inbox.scan?.status === "queued" || inbox.scan?.status === "scanning"}
+            >
+              <span aria-hidden="true">＋</span> Scan inbox
+            </button>
+          )}
         </div>
       </header>
 
       <section className="intro">
         <div>
-          <p className="eyebrow">YOUR PERSONAL PHOTO LIBRARY</p>
-          <h1>Every photo, in view.</h1>
-          <p className="subtitle">Browse previews and find the moment you remember.</p>
+          <p className="eyebrow">
+            {activeView === "library" ? "YOUR PERSONAL PHOTO LIBRARY" : "INCOMING PHOTO REVIEW"}
+          </p>
+          <h1>{activeView === "library" ? "Every photo, in view." : "Review before sorting."}</h1>
+          <p className="subtitle">
+            {activeView === "library"
+              ? "Browse previews and find the moment you remember."
+              : "Compare incoming files with originals before deciding what to do."}
+          </p>
         </div>
         <div className="library-stat">
-          <strong>{photos.length}</strong>
-          <span>photos shown</span>
+          <strong>{activeView === "library" ? photos.length : inbox.scan?.total_items ?? 0}</strong>
+          <span>{activeView === "library" ? "photos shown" : "inbox files"}</span>
         </div>
       </section>
 
       {notice && <div className="notice" role="alert">{notice}</div>}
 
+      {activeView === "library" ? (
       <section className="workspace">
         <aside className="sidebar">
           <form onSubmit={search}>
@@ -328,6 +405,87 @@ function App() {
           )}
         </section>
       </section>
+      ) : (
+        <section className="inbox-workspace">
+          <div className="catalog-header">
+            <div>
+              <h2>Inbox</h2>
+              <p>Incoming files are read-only during review. Originals are never changed.</p>
+            </div>
+            <div className="scan-state">
+              <span>
+                {inbox.scan
+                  ? `Scan ${inbox.scan.status.replaceAll("_", " ")}`
+                  : "Inbox has not been scanned"}
+              </span>
+              {inbox.scan && (
+                <span>
+                  {inbox.scan.exact_matches} exact · {inbox.scan.unmatched} unmatched · {inbox.scan.damaged} damaged
+                </span>
+              )}
+            </div>
+          </div>
+          {inbox.scan?.error && <p className="scan-error">{inbox.scan.error}</p>}
+          {inbox.scan?.status === "queued" || inbox.scan?.status === "scanning" ? (
+            <div className="empty-state">
+              <div className="empty-icon" aria-hidden="true">↻</div>
+              <h3>Scanning incoming photos</h3>
+              <p>Exact comparisons check file contents; the original library stays read-only.</p>
+            </div>
+          ) : inbox.items.length === 0 ? (
+            <div className="empty-state">
+              <div className="empty-icon" aria-hidden="true">▧</div>
+              <h3>{inbox.scan ? "No supported images found" : "Ready to review incoming photos"}</h3>
+              <p>Scan the inbox to find exact copies and unreadable files.</p>
+              <button
+                className="button primary"
+                onClick={startInboxScan}
+                disabled={busy || inbox.scan?.status === "queued" || inbox.scan?.status === "scanning"}
+              >
+                Scan inbox
+              </button>
+            </div>
+          ) : (
+            <div className="photo-grid">
+              {inbox.items.map((item) => (
+                <article className="photo-card inbox-card" key={item.id}>
+                  <button
+                    className="photo-frame preview-button"
+                    type="button"
+                    onClick={() => setSelectedInboxItem(item)}
+                    aria-label={`Review ${item.relative_path}`}
+                  >
+                    {item.thumbnail_available ? (
+                      <img src={`/api/inbox/items/${item.id}/thumbnail`} alt="" loading="lazy" />
+                    ) : (
+                      <span className="damaged-placeholder">Image unreadable</span>
+                    )}
+                    <span className={`inbox-badge ${item.status}`}>
+                      {item.status.replaceAll("_", " ")}
+                    </span>
+                  </button>
+                  <div className="photo-info">
+                    <strong title={item.relative_path}>{item.relative_path}</strong>
+                    <span>
+                      {item.matches.length > 0
+                        ? `${item.matches.length} byte-identical original${item.matches.length === 1 ? "" : "s"}`
+                        : item.error ?? `${Math.ceil(item.file_size / 1024)} KB`}
+                    </span>
+                    <button
+                      className="text-button compare-button"
+                      type="button"
+                      onClick={() => setSelectedInboxItem(item)}
+                      disabled={item.matches.length === 0}
+                    >
+                      {item.matches.length > 0 ? "Compare with original →" : "No exact match"}
+                    </button>
+                  </div>
+                </article>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
       {selectedPhoto && (
         <div className="lightbox" role="presentation" onClick={() => setSelectedPhoto(null)}>
           <section
@@ -363,6 +521,56 @@ function App() {
               {selectedPhoto.availability === "missing" && (
                 <p className="missing-detail">The original is unavailable; this cached preview remains in the catalog.</p>
               )}
+            </div>
+          </section>
+        </div>
+      )}
+      {selectedInboxItem && (
+        <div className="lightbox" role="presentation" onClick={() => setSelectedInboxItem(null)}>
+          <section
+            className="inbox-compare-content"
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Compare ${selectedInboxItem.file_name}`}
+            onClick={(event) => event.stopPropagation()}
+          >
+            <button
+              className="lightbox-close"
+              type="button"
+              onClick={() => setSelectedInboxItem(null)}
+              aria-label="Close comparison"
+            >
+              ×
+            </button>
+            <div className="compare-heading">
+              <h2>Inbox comparison</h2>
+              <p>{selectedInboxItem.relative_path} · {selectedInboxItem.status.replaceAll("_", " ")}</p>
+              {selectedInboxItem.error && <p className="scan-error">{selectedInboxItem.error}</p>}
+            </div>
+            <div className="comparison-grid">
+              <figure>
+                <figcaption>Incoming</figcaption>
+                {selectedInboxItem.thumbnail_available ? (
+                  <img src={`/api/inbox/items/${selectedInboxItem.id}/thumbnail`} alt={selectedInboxItem.file_name} />
+                ) : (
+                  <div className="comparison-unavailable">No readable preview</div>
+                )}
+                <p>{selectedInboxItem.width && selectedInboxItem.height ? `${selectedInboxItem.width} × ${selectedInboxItem.height}` : "Dimensions unknown"}</p>
+                <p>
+                  {[selectedInboxItem.camera_make, selectedInboxItem.camera_model].filter(Boolean).join(" ") || "Camera metadata unavailable"}
+                </p>
+              </figure>
+              {selectedInboxItem.matches.map((match) => (
+                <figure key={match.id}>
+                  <figcaption>Exact original</figcaption>
+                  <img src={`/api/photos/${match.id}/thumbnail`} alt={match.file_name} />
+                  <p>{match.file_path}</p>
+                  <p>{match.width && match.height ? `${match.width} × ${match.height}` : "Dimensions unknown"}</p>
+                  <p>
+                    {[match.camera_make, match.camera_model].filter(Boolean).join(" ") || "Camera metadata unavailable"}
+                  </p>
+                </figure>
+              ))}
             </div>
           </section>
         </div>

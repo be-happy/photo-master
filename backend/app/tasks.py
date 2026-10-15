@@ -1,3 +1,4 @@
+import hashlib
 import os
 from datetime import datetime, timezone
 from pathlib import Path
@@ -5,11 +6,21 @@ from uuid import UUID, uuid4
 
 from celery import Celery
 from redis import Redis
-from sqlalchemy import case, func, select, update
+from sqlalchemy import case, delete, func, select, update
 
 from app.config import get_settings
 from app.db import SessionLocal
-from app.models import Photo, PhotoJob, Scan, Source, utc_now
+from app.models import (
+    InboxItem,
+    InboxMatch,
+    InboxScan,
+    Photo,
+    PhotoFingerprint,
+    PhotoJob,
+    Scan,
+    Source,
+    utc_now,
+)
 from app.processing import SUPPORTED_EXTENSIONS, create_thumbnail, extract_metadata
 
 settings = get_settings()
@@ -24,6 +35,14 @@ celery_app.conf.update(
     worker_prefetch_multiplier=1,
 )
 control_redis = Redis.from_url(settings.control_redis_url, decode_responses=True)
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as file:
+        for chunk in iter(lambda: file.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 @celery_app.task(bind=True, name="app.scan_library", max_retries=0)
@@ -181,6 +200,221 @@ def scan_library(self, scan_id: str, source_id: str) -> None:
         with SessionLocal() as db:
             scan = db.get(Scan, scan_uuid)
             if scan:
+                scan.status = "failed"
+                scan.error = str(error)
+                scan.finished_at = utc_now()
+                db.commit()
+        raise
+
+
+@celery_app.task(bind=True, name="app.scan_inbox", max_retries=0)
+def scan_inbox(self, scan_id: str) -> None:
+    scan_uuid = UUID(scan_id)
+    inbox_root = settings.inbox_root.resolve()
+    photo_root = settings.photo_root.resolve()
+    exact_hashes: dict[str, list[UUID]] = {}
+
+    with SessionLocal() as db:
+        scan = db.get(InboxScan, scan_uuid)
+        if scan is None:
+            raise ValueError(f"Inbox scan {scan_id} no longer exists")
+        scan.status = "scanning"
+        db.commit()
+
+        if not inbox_root.is_dir():
+            scan.status = "failed"
+            scan.error = f"Inbox folder is unavailable: {inbox_root}"
+            scan.finished_at = utc_now()
+            db.commit()
+            return
+
+        try:
+            photos = db.scalars(select(Photo).where(Photo.availability == "available")).all()
+            fingerprints = {
+                fingerprint.photo_id: fingerprint
+                for fingerprint in db.scalars(select(PhotoFingerprint)).all()
+            }
+            for index, photo in enumerate(photos, start=1):
+                path = Path(photo.file_path)
+                try:
+                    path = path.resolve()
+                    path.relative_to(photo_root)
+                    stat = path.stat()
+                    if not path.is_file():
+                        continue
+                    fingerprint = fingerprints.get(photo.id)
+                    if (
+                        fingerprint
+                        and fingerprint.file_size == stat.st_size
+                        and fingerprint.modified_ns == stat.st_mtime_ns
+                    ):
+                        digest = fingerprint.sha256
+                    else:
+                        digest = _sha256_file(path)
+                        after_hash = path.stat()
+                        if (after_hash.st_size, after_hash.st_mtime_ns) != (
+                            stat.st_size,
+                            stat.st_mtime_ns,
+                        ):
+                            continue
+                        if fingerprint is None:
+                            fingerprint = PhotoFingerprint(
+                                photo_id=photo.id,
+                                file_size=stat.st_size,
+                                modified_ns=stat.st_mtime_ns,
+                                sha256=digest,
+                            )
+                            db.add(fingerprint)
+                            fingerprints[photo.id] = fingerprint
+                        else:
+                            fingerprint.file_size = stat.st_size
+                            fingerprint.modified_ns = stat.st_mtime_ns
+                            fingerprint.sha256 = digest
+                    exact_hashes.setdefault(digest, []).append(photo.id)
+                    if index % 250 == 0:
+                        db.commit()
+                except (OSError, ValueError):
+                    continue
+            db.commit()
+        except Exception as error:
+            with SessionLocal() as failed_db:
+                failed_scan = failed_db.get(InboxScan, scan_uuid)
+                if failed_scan:
+                    failed_scan.status = "failed"
+                    failed_scan.error = str(error)
+                    failed_scan.finished_at = utc_now()
+                    failed_db.commit()
+            raise
+
+    def on_walk_error(error: OSError) -> None:
+        raise error
+
+    counts = {"total_items": 0, "exact_matches": 0, "unmatched": 0, "damaged": 0}
+    try:
+        with SessionLocal() as db:
+            scan = db.get(InboxScan, scan_uuid)
+            if scan is None:
+                raise ValueError(f"Inbox scan {scan_id} no longer exists")
+            for directory, _, filenames in os.walk(inbox_root, onerror=on_walk_error):
+                for filename in filenames:
+                    path = Path(directory) / filename
+                    if path.suffix.lower() not in SUPPORTED_EXTENSIONS:
+                        continue
+                    relative_path = path.relative_to(inbox_root).as_posix()
+                    item = db.scalar(
+                        select(InboxItem).where(InboxItem.relative_path == relative_path)
+                    )
+                    if item is None:
+                        item = InboxItem(
+                            scan_id=scan_uuid,
+                            relative_path=relative_path,
+                            file_name=path.name,
+                        )
+                        db.add(item)
+                        db.flush()
+                    else:
+                        item.scan_id = scan_uuid
+                    item.file_name = path.name
+                    item.error = None
+                    item.sha256 = None
+                    db.execute(
+                        delete(InboxMatch).where(InboxMatch.inbox_item_id == item.id)
+                    )
+                    thumbnail_path = settings.preview_root / "inbox" / f"{item.id}.jpg"
+                    try:
+                        resolved_path = path.resolve()
+                        resolved_path.relative_to(inbox_root)
+                        if not resolved_path.is_file():
+                            raise OSError("Not a regular file inside the inbox")
+                        stat = resolved_path.stat()
+                        item.file_size = stat.st_size
+                        item.modified_ns = stat.st_mtime_ns
+                        item.sha256 = _sha256_file(resolved_path)
+                        after_hash = resolved_path.stat()
+                        if (after_hash.st_size, after_hash.st_mtime_ns) != (
+                            stat.st_size,
+                            stat.st_mtime_ns,
+                        ):
+                            raise OSError("File changed while it was being scanned")
+                    except OSError as error:
+                        item.status = "damaged"
+                        item.error = f"Could not read file: {error}"
+                        item.thumbnail_path = None
+                        if thumbnail_path.exists():
+                            thumbnail_path.unlink()
+                        for key in (
+                            "captured_at",
+                            "camera_make",
+                            "camera_model",
+                            "lens_model",
+                            "width",
+                            "height",
+                        ):
+                            setattr(item, key, None)
+                        counts["damaged"] += 1
+                        counts["total_items"] += 1
+                        db.commit()
+                        continue
+
+                    try:
+                        metadata = extract_metadata(resolved_path)
+                        create_thumbnail(resolved_path, thumbnail_path)
+                        for key, value in metadata.items():
+                            setattr(item, key, value)
+                        item.thumbnail_path = str(thumbnail_path)
+                    except Exception as error:
+                        if thumbnail_path.exists():
+                            thumbnail_path.unlink()
+                        item.thumbnail_path = None
+                        item.error = f"Image could not be decoded: {error}"
+                        for key in (
+                            "captured_at",
+                            "camera_make",
+                            "camera_model",
+                            "lens_model",
+                            "width",
+                            "height",
+                        ):
+                            setattr(item, key, None)
+
+                    matches = exact_hashes.get(item.sha256 or "", [])
+                    if matches:
+                        item.status = "exact_duplicate"
+                        db.add_all(
+                            InboxMatch(inbox_item_id=item.id, photo_id=photo_id)
+                            for photo_id in matches
+                        )
+                        counts["exact_matches"] += 1
+                    elif item.thumbnail_path:
+                        item.status = "unmatched"
+                        counts["unmatched"] += 1
+                    else:
+                        item.status = "damaged"
+                        counts["damaged"] += 1
+                    counts["total_items"] += 1
+
+                    if counts["total_items"] % 100 == 0:
+                        scan.total_items = counts["total_items"]
+                        scan.exact_matches = counts["exact_matches"]
+                        scan.unmatched = counts["unmatched"]
+                        scan.damaged = counts["damaged"]
+                        db.commit()
+
+            scan.total_items = counts["total_items"]
+            scan.exact_matches = counts["exact_matches"]
+            scan.unmatched = counts["unmatched"]
+            scan.damaged = counts["damaged"]
+            scan.status = "completed"
+            scan.finished_at = utc_now()
+            db.commit()
+    except Exception as error:
+        with SessionLocal() as db:
+            scan = db.get(InboxScan, scan_uuid)
+            if scan:
+                scan.total_items = counts["total_items"]
+                scan.exact_matches = counts["exact_matches"]
+                scan.unmatched = counts["unmatched"]
+                scan.damaged = counts["damaged"]
                 scan.status = "failed"
                 scan.error = str(error)
                 scan.finished_at = utc_now()
