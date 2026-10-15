@@ -108,6 +108,15 @@ class InboxItemResult(BaseModel):
     visual_matches: list[VisualMatchResult]
 
 
+class TrashItemResult(BaseModel):
+    action_id: UUID
+    inbox_item_id: UUID
+    relative_path: str
+    file_name: str
+    file_size: int
+    created_at: datetime
+
+
 class InboxResult(BaseModel):
     scan: InboxScanResult | None
     items: list[InboxItemResult]

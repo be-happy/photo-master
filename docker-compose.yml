@@ -35,8 +35,11 @@ services:
       PHOTO_ROOT: /photos
       PHOTO_LIBRARY_SYMLINK_ROOT: ${PHOTO_LIBRARY_SYMLINK_ROOT:-}
       INBOX_ROOT: /inbox
+      TRASH_ROOT: /trash
       PREVIEW_ROOT: /app-data/previews
     volumes:
+      - ${PHOTO_INBOX_PATH:-./data/inbox}:/inbox
+      - ${PHOTO_TRASH_PATH:-./data/trash}:/trash
       - ${PHOTO_CACHE_PATH:-./data/cache}:/app-data:ro
       - type: bind
         source: ${PHOTO_LIBRARY_SYMLINK_ROOT:-./data/photos}

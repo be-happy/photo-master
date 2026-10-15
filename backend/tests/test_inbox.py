@@ -11,6 +11,7 @@ from sqlalchemy.pool import StaticPool
 from app import main, tasks
 from app.db import Base
 from app.models import (
+    InboxFileAction,
     InboxItem,
     InboxMatch,
     InboxScan,
@@ -46,13 +47,16 @@ def inbox_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     photo_root = tmp_path / "photos"
     inbox_root = tmp_path / "inbox"
     preview_root = tmp_path / "cache" / "previews"
+    trash_root = tmp_path / "trash"
     photo_root.mkdir()
     inbox_root.mkdir()
     monkeypatch.setattr(tasks.settings, "photo_root", photo_root)
     monkeypatch.setattr(tasks.settings, "inbox_root", inbox_root)
     monkeypatch.setattr(tasks.settings, "preview_root", preview_root)
+    monkeypatch.setattr(tasks.settings, "trash_root", trash_root)
     monkeypatch.setattr(tasks.settings, "photo_library_symlink_root", "")
     monkeypatch.setattr(main.settings, "preview_root", preview_root)
+    monkeypatch.setattr(main.settings, "trash_root", trash_root)
     with TestClient(main.app) as client:
         yield client, test_session, photo_root, inbox_root
     engine.dispose()
@@ -288,3 +292,103 @@ def test_visual_candidates_are_ranked_by_hash_distance(inbox_client) -> None:
 
     assert [photo.file_name for photo, _ in candidates] == ["nearer.jpg", "nearest.jpg"]
     assert [distance for _, distance in candidates] == [0, 1]
+
+
+def test_reviewed_inbox_duplicate_can_be_trashed_and_restored(inbox_client) -> None:
+    client, test_session, photo_root, inbox_root = inbox_client
+    trash_root = main.settings.trash_root
+    original = photo_root / "original.jpg"
+    _visual_fixture().save(original, quality=95)
+    original_bytes = original.read_bytes()
+    incoming = inbox_root / "trip" / "copy.jpg"
+    incoming.parent.mkdir()
+    incoming.write_bytes(original_bytes)
+
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        db.add(source)
+        db.flush()
+        photo = Photo(
+            source_id=source.id,
+            file_path=str(original),
+            file_name=original.name,
+            file_size=original.stat().st_size,
+            availability="available",
+        )
+        scan = InboxScan(status="queued")
+        db.add_all([photo, scan])
+        db.commit()
+        scan_id = scan.id
+
+    tasks.scan_inbox.run(str(scan_id))
+    item = client.get("/api/inbox").json()["items"][0]
+    assert item["status"] == "exact_duplicate"
+
+    trashed_path = trash_root / "trip" / "copy.jpg"
+    trashed_path.parent.mkdir(parents=True)
+    trashed_path.write_bytes(b"do not overwrite")
+    collision_response = client.post(f"/api/inbox/items/{item['id']}/trash")
+    assert collision_response.status_code == 409
+    assert incoming.read_bytes() == original_bytes
+    assert trashed_path.read_bytes() == b"do not overwrite"
+    trashed_path.unlink()
+
+    response = client.post(f"/api/inbox/items/{item['id']}/trash")
+
+    assert response.status_code == 201
+    assert response.json()["relative_path"] == "trip/copy.jpg"
+    assert not incoming.exists()
+    assert trashed_path.read_bytes() == original_bytes
+    assert original.read_bytes() == original_bytes
+    assert client.get("/api/inbox").json()["items"] == []
+    assert client.get("/api/inbox").json()["scan"]["total_items"] == 0
+    assert len(client.get("/api/trash").json()) == 1
+
+    incoming.write_bytes(b"do not overwrite")
+    restore_response = client.post(f"/api/trash/{response.json()['action_id']}/restore")
+    assert restore_response.status_code == 409
+    assert trashed_path.read_bytes() == original_bytes
+    assert incoming.read_bytes() == b"do not overwrite"
+
+    incoming.unlink()
+    restore_response = client.post(f"/api/trash/{response.json()['action_id']}/restore")
+    assert restore_response.status_code == 200
+    assert incoming.read_bytes() == original_bytes
+    assert not trashed_path.exists()
+    assert client.get("/api/trash").json() == []
+
+    with test_session() as db:
+        action = db.scalar(select(InboxFileAction))
+        assert action.status == "restored"
+        assert action.restored_at is not None
+
+
+def test_trash_rejects_unmatched_inbox_files_and_path_traversal(inbox_client) -> None:
+    client, test_session, _, inbox_root = inbox_client
+    outside = inbox_root.parent / "outside.jpg"
+    outside.write_bytes(b"leave this file alone")
+    with test_session() as db:
+        scan = InboxScan(status="completed")
+        db.add(scan)
+        db.flush()
+        unmatched = InboxItem(
+            scan_id=scan.id,
+            relative_path="outside.jpg",
+            file_name="outside.jpg",
+            status="unmatched",
+        )
+        unsafe = InboxItem(
+            scan_id=scan.id,
+            relative_path="../outside.jpg",
+            file_name="outside.jpg",
+            status="possible_match",
+        )
+        db.add_all([unmatched, unsafe])
+        db.commit()
+        unmatched_id = unmatched.id
+        unsafe_id = unsafe.id
+
+    assert client.post(f"/api/inbox/items/{unmatched_id}/trash").status_code == 409
+    assert client.post(f"/api/inbox/items/{unsafe_id}/trash").status_code == 400
+    assert outside.read_bytes() == b"leave this file alone"
+    assert not main.settings.trash_root.exists() or list(main.settings.trash_root.iterdir()) == []

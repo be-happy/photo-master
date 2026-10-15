@@ -160,6 +160,9 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
 .inbox-badge.damaged { color: #f0aa91; }
 .damaged-placeholder, .comparison-unavailable { display: grid; width: 100%; height: 100%; place-items: center; color: #f0aa91; background: #30231f; font-size: 11px; }
 .compare-button { margin: 3px 0 0; text-align: left; }
+.trash-action { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-top: 18px; padding: 13px; border: 1px solid var(--line); border-radius: 7px; background: #191a17; }
+.trash-action p { margin: 0; color: var(--muted); font-size: 10px; line-height: 1.5; }
+.trash-workspace { min-height: 300px; }
 .inbox-compare-content { position: relative; width: min(1280px, 100%); max-height: 92vh; overflow: auto; padding: 27px; border: 1px solid #44463d; border-radius: 10px; background: #20211e; box-shadow: 0 20px 90px #0009; }
 .compare-heading { padding-right: 38px; }
 .compare-heading h2 { margin-bottom: 6px; font: 600 18px Manrope, sans-serif; }
@@ -202,6 +205,7 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
   .top-actions { gap: 4px; }
   .top-actions .view-tab { padding: 8px 7px; font-size: 9px; }
   .inbox-compare-content { padding: 19px 12px; }
+  .trash-action { align-items: stretch; flex-direction: column; }
   .exclusions-panel { grid-template-columns: 1fr; gap: 15px; padding: 14px; }
   .exclusion-actions { align-items: flex-end; }
   .activity-summary, .report-totals { grid-template-columns: repeat(2, minmax(0, 1fr)); }

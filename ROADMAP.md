@@ -18,7 +18,7 @@ This document tracks completed and planned work. Checked items are complete. See
 - [x] Add indexed visual near-match candidates for inbox images. Persist eight orientation-aware perceptual hashes, rank the closest candidates despite resizing, rotation, or flipping, and show them for manual comparison without conflating them with exact matches or modifying originals.
 - [ ] Add integration coverage for rescans, inaccessible sources, missing-and-returning originals, empty-scan confirmation, queue recovery, and worker pause behavior.
 - [ ] Shard thumbnail files into UUID-prefix subdirectories to avoid a flat directory for large catalogs.
-- [ ] Add an inbox action to move reviewed files to `data/trash`, preserve relative paths, prevent overwrites, record actions, and support restore.
+- [x] Add a reviewed-inbox action to move the incoming file to `data/trash` while leaving matched library originals untouched; preserve relative paths, prevent overwrites, record actions, and support restore.
 - [ ] Refine scan progress, search and preview details, error reporting, and responsive layout based on use.
 
 ## Before regular use

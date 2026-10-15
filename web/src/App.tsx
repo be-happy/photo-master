@@ -102,6 +102,15 @@ type InboxState = {
   items: InboxItem[];
 };
 
+type TrashItem = {
+  action_id: string;
+  inbox_item_id: string;
+  relative_path: string;
+  file_name: string;
+  file_size: number;
+  created_at: string;
+};
+
 type ExclusionSettings = {
   patterns: string[];
 };
@@ -153,7 +162,8 @@ function App() {
   const [photos, setPhotos] = useState<Photo[]>([]);
   const [photosLoaded, setPhotosLoaded] = useState(false);
   const [inbox, setInbox] = useState<InboxState>({ scan: null, items: [] });
-  const [activeView, setActiveView] = useState<"library" | "inbox" | "activity" | "report">("library");
+  const [trash, setTrash] = useState<TrashItem[]>([]);
+  const [activeView, setActiveView] = useState<"library" | "inbox" | "trash" | "activity" | "report">("library");
   const [scans, setScans] = useState<Scan[]>([]);
   const [workers, setWorkers] = useState<WorkerState>({
     paused: false,
@@ -180,11 +190,12 @@ function App() {
 
   const refresh = useCallback(async (loadPhotos = true) => {
     try {
-      const [photoResult, inboxResult, scanResult, workerResult, libraryResult] = await Promise.all([
+      const [photoResult, inboxResult, trashResult, scanResult, workerResult, libraryResult] = await Promise.all([
         loadPhotos || !photosLoaded
           ? api<Photo[]>(`/photos?include_missing=${includeMissing}`)
           : Promise.resolve(null),
         api<InboxState>("/inbox"),
+        api<TrashItem[]>("/trash"),
         api<Scan[]>("/scans"),
         api<WorkerState>("/workers"),
         api<LibraryState>("/library"),
@@ -194,6 +205,7 @@ function App() {
         setPhotosLoaded(true);
       }
       setInbox(inboxResult);
+      setTrash(trashResult);
       setScans(scanResult);
       setWorkers(workerResult);
       setLibrary(libraryResult);
@@ -306,6 +318,40 @@ function App() {
     }
   }
 
+  async function moveInboxItemToTrash(item: InboxItem) {
+    if (
+      !window.confirm(
+        `Move incoming file "${item.relative_path}" to Trash? The matched library original will not be changed.`,
+      )
+    ) {
+      return;
+    }
+    setBusy(true);
+    try {
+      await api<TrashItem>(`/inbox/items/${item.id}/trash`, { method: "POST" });
+      setSelectedInboxItem(null);
+      await refresh(false);
+      setNotice(`Moved ${item.relative_path} to Trash.`);
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "Could not move the inbox file to Trash.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function restoreTrashItem(item: TrashItem) {
+    setBusy(true);
+    try {
+      await api<TrashItem>(`/trash/${item.action_id}/restore`, { method: "POST" });
+      await refresh(false);
+      setNotice(`Restored ${item.relative_path} to the inbox.`);
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "Could not restore the inbox file.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function toggleWorkers() {
     setBusy(true);
     try {
@@ -354,7 +400,13 @@ function App() {
             className={`button quiet view-tab ${activeView === "inbox" ? "active" : ""}`}
             onClick={() => setActiveView("inbox")}
           >
-            Inbox{inbox.scan ? ` · ${inbox.scan.total_items}` : ""}
+            Inbox{inbox.scan?.total_items ? ` · ${inbox.scan.total_items}` : ""}
+          </button>
+          <button
+            className={`button quiet view-tab ${activeView === "trash" ? "active" : ""}`}
+            onClick={() => setActiveView("trash")}
+          >
+            Trash{trash.length ? ` · ${trash.length}` : ""}
           </button>
           <button
             className={`button quiet view-tab ${activeView === "activity" ? "active" : ""}`}
@@ -407,6 +459,8 @@ function App() {
               ? "YOUR PERSONAL PHOTO LIBRARY"
               : activeView === "inbox"
                 ? "INCOMING PHOTO REVIEW"
+                : activeView === "trash"
+                  ? "REVIEWED INBOX FILES"
                 : activeView === "activity"
                   ? "PROCESSING ACTIVITY"
                   : "LIBRARY INSIGHTS"}
@@ -416,6 +470,8 @@ function App() {
               ? "Every photo, in view."
               : activeView === "inbox"
                 ? "Review before sorting."
+                : activeView === "trash"
+                  ? "Files you set aside."
                 : activeView === "activity"
                   ? "See what’s happening."
                   : "Understand your collection."}
@@ -425,15 +481,29 @@ function App() {
               ? "Browse previews and find the moment you remember."
               : activeView === "inbox"
                 ? "Compare incoming files with originals before deciding what to do."
+                : activeView === "trash"
+                  ? "Restore a reviewed incoming file to its original inbox path."
                 : activeView === "activity"
                   ? "Worker health and photo processing details."
                   : "Explore catalog size and metadata at a glance."}
           </p>
         </div>
-        {(activeView === "library" || activeView === "inbox") && (
+        {(activeView === "library" || activeView === "inbox" || activeView === "trash") && (
           <div className="library-stat">
-            <strong>{activeView === "library" ? photos.length : inbox.scan?.total_items ?? 0}</strong>
-            <span>{activeView === "library" ? "photos shown" : "inbox files"}</span>
+            <strong>
+              {activeView === "library"
+                ? photos.length
+                : activeView === "inbox"
+                  ? inbox.scan?.total_items ?? 0
+                  : trash.length}
+            </strong>
+            <span>
+              {activeView === "library"
+                ? "photos shown"
+                : activeView === "inbox"
+                  ? "inbox files"
+                  : "files in trash"}
+            </span>
           </div>
         )}
       </section>
@@ -556,6 +626,51 @@ function App() {
                 <ReportTable title="File type" buckets={report.by_file_type} />
               </div>
             </>
+          )}
+        </section>
+      ) : activeView === "trash" ? (
+        <section className="trash-workspace">
+          <div className="catalog-header">
+            <div>
+              <h2>Trash</h2>
+              <p>Only reviewed incoming files are here. Library originals are never moved.</p>
+            </div>
+          </div>
+          {trash.length === 0 ? (
+            <div className="empty-state">
+              <div className="empty-icon" aria-hidden="true">▧</div>
+              <h3>Trash is empty</h3>
+              <p>Reviewed inbox files moved to Trash will appear here and can be restored.</p>
+            </div>
+          ) : (
+            <div className="photo-grid">
+              {trash.map((item) => (
+                <article className="photo-card inbox-card" key={item.action_id}>
+                  <div className="photo-frame">
+                    <img
+                      src={`/api/inbox/items/${item.inbox_item_id}/thumbnail`}
+                      alt=""
+                      loading="lazy"
+                    />
+                    <span className="inbox-badge">in trash</span>
+                  </div>
+                  <div className="photo-info">
+                    <strong title={item.relative_path}>{item.relative_path}</strong>
+                    <span>
+                      {formatBytes(item.file_size)} · moved {new Date(item.created_at).toLocaleString()}
+                    </span>
+                    <button
+                      className="text-button compare-button"
+                      type="button"
+                      onClick={() => void restoreTrashItem(item)}
+                      disabled={busy}
+                    >
+                      Restore to inbox →
+                    </button>
+                  </div>
+                </article>
+              ))}
+            </div>
           )}
         </section>
       ) : activeView === "library" ? (
@@ -705,7 +820,7 @@ function App() {
           <div className="catalog-header">
             <div>
               <h2>Inbox</h2>
-              <p>Incoming files are read-only during review. Originals are never changed.</p>
+              <p>Only an explicit reviewed action moves an incoming file. Originals are never changed.</p>
             </div>
             <div className="scan-state">
               <span>
@@ -896,6 +1011,20 @@ function App() {
                   <p className="muted-panel">This image could not be decoded, so no visual comparison is available.</p>
                 )}
             </div>
+            {selectedInboxItem.status === "exact_duplicate" ||
+            selectedInboxItem.status === "possible_match" ? (
+              <div className="trash-action">
+                <p>Move only this incoming file. The matched library original will remain untouched.</p>
+                <button
+                  className="button primary"
+                  type="button"
+                  onClick={() => void moveInboxItemToTrash(selectedInboxItem)}
+                  disabled={busy}
+                >
+                  Move incoming file to Trash
+                </button>
+              </div>
+            ) : null}
           </section>
         </div>
       )}

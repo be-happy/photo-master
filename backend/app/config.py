@@ -11,6 +11,7 @@ class Settings(BaseSettings):
     photo_root: Path = Path("./data/photos")
     photo_library_symlink_root: str = ""
     inbox_root: Path = Path("./data/inbox")
+    trash_root: Path = Path("./data/trash")
     preview_root: Path = Path("./data/cache/previews")
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
