@@ -26,7 +26,7 @@ Original files remain in their existing folders. The catalog and generated previ
 - **Core processor/workers:** folder traversal, metadata extraction, preview generation, and catalog updates. Process one photo per job so workers can pause between photos.
 - **Database:** durable photo metadata, source state, scan/job state, and worker control state.
 - **Queue:** Redis/Celery persists pending work so it survives service restarts.
-- **File access:** mount source folders read-only into the processing service. Store the database, queue data, and generated previews in persistent app storage, separate from originals.
+- **File access and persistence:** mount source folders read-only into the processing service. Store generated thumbnails and cache files under `./data/cache`, PostgreSQL data under `./data/postgres`, and Redis data under `./data/redis`. These are host folders, independent of Docker-managed volumes and separate from originals.
 
 ### Selected implementation stack
 
@@ -40,10 +40,10 @@ The app is local-first and single-user. Avoid adding multi-user accounts or chan
 
 ## Run locally
 
-1. Copy `.env.example` to `.env`; `PHOTO_LIBRARY_PATH` defaults to `./data/photos`. Set it to another folder if needed, and choose a URL-safe local `POSTGRES_PASSWORD`.
+1. Copy `.env.example` to `.env`; photo files, thumbnails/cache, PostgreSQL data, and Redis data default to `./data/photos`, `./data/cache`, `./data/postgres`, and `./data/redis`, respectively. Change the corresponding path variables if needed, and choose a URL-safe local `POSTGRES_PASSWORD`.
 2. Start the services with `docker compose up --build`.
 3. Open the web UI at <http://localhost:8080>. The API docs are at <http://localhost:8000/docs>.
-4. Select **Scan library**. The source folder is mounted read-only; thumbnails, PostgreSQL data, and queued work use persistent Docker volumes.
+4. Select **Scan library**. The source folder is mounted read-only; thumbnails and service data are stored under `./data`. Back up these host folders to preserve the catalog, queue state, and previews.
 
 To run multiple workers, use `docker compose up --build --scale worker=2`. The pause control applies to all workers and takes effect between photos.
 
