@@ -33,10 +33,15 @@ services:
       REDIS_URL: redis://redis:6379/0
       CONTROL_REDIS_URL: redis://redis:6379/1
       PHOTO_ROOT: /photos
+      PHOTO_LIBRARY_SYMLINK_ROOT: ${PHOTO_LIBRARY_SYMLINK_ROOT:-}
       INBOX_ROOT: /inbox
       PREVIEW_ROOT: /app-data/previews
     volumes:
       - ${PHOTO_CACHE_PATH:-./data/cache}:/app-data:ro
+      - type: bind
+        source: ${PHOTO_LIBRARY_SYMLINK_ROOT:-./data/photos}
+        target: ${PHOTO_LIBRARY_SYMLINK_ROOT:-/photo-master-unconfigured-symlink-root}
+        read_only: true
     ports:
       - "127.0.0.1:8000:8000"
     depends_on:
@@ -60,10 +65,15 @@ services:
       REDIS_URL: redis://redis:6379/0
       CONTROL_REDIS_URL: redis://redis:6379/1
       PHOTO_ROOT: /photos
+      PHOTO_LIBRARY_SYMLINK_ROOT: ${PHOTO_LIBRARY_SYMLINK_ROOT:-}
       INBOX_ROOT: /inbox
       PREVIEW_ROOT: /app-data/previews
     volumes:
       - ${PHOTO_LIBRARY_PATH:-./data/photos}:/photos:ro
+      - type: bind
+        source: ${PHOTO_LIBRARY_SYMLINK_ROOT:-./data/photos}
+        target: ${PHOTO_LIBRARY_SYMLINK_ROOT:-/photo-master-unconfigured-symlink-root}
+        read_only: true
       - ${PHOTO_INBOX_PATH:-./data/inbox}:/inbox:ro
       - ${PHOTO_CACHE_PATH:-./data/cache}:/app-data
     depends_on:

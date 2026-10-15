@@ -64,11 +64,40 @@ def _relative_catalog_path(path: str, root: Path) -> str | None:
         return None
 
 
+def _is_within(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+def _resolve_library_symlink(
+    link_path: Path, root: Path, external_root: Path | None
+) -> Path:
+    try:
+        target = link_path.resolve(strict=True)
+    except OSError as error:
+        raise OSError(f"Library symlink is unavailable: {link_path}: {error}") from error
+    if not _is_within(target, root) and not (
+        external_root is not None and _is_within(target, external_root)
+    ):
+        raise OSError(
+            f"Library symlink target is outside the configured library roots: {link_path}"
+        )
+    return target
+
+
 @celery_app.task(bind=True, name="app.scan_library", max_retries=0)
 def scan_library(self, scan_id: str, source_id: str) -> None:
     scan_uuid = UUID(scan_id)
     source_uuid = UUID(source_id)
     root = settings.photo_root.resolve()
+    external_root = (
+        Path(settings.photo_library_symlink_root).resolve()
+        if settings.photo_library_symlink_root
+        else None
+    )
     discovered_jobs = 0
 
     with SessionLocal() as db:
@@ -111,29 +140,53 @@ def scan_library(self, scan_id: str, source_id: str) -> None:
                 if relative_path is None or not is_excluded(relative_path, patterns):
                     previous_photo_count += 1
             discovered_files = 0
+            visited_directories: set[Path] = set()
 
             for directory, dirnames, filenames in os.walk(
-                root, topdown=True, onerror=on_walk_error
+                root, topdown=True, onerror=on_walk_error, followlinks=True
             ):
                 directory_path = Path(directory)
+                resolved_directory = directory_path.resolve(strict=True)
+                if resolved_directory in visited_directories:
+                    dirnames[:] = []
+                    continue
+                if not _is_within(resolved_directory, root) and not (
+                    external_root is not None
+                    and _is_within(resolved_directory, external_root)
+                ):
+                    raise OSError(
+                        f"Library directory is outside the configured roots: {directory_path}"
+                    )
+                visited_directories.add(resolved_directory)
                 if directory_path != root:
                     relative_directory = directory_path.relative_to(root).as_posix()
                     if is_excluded(relative_directory, patterns, is_directory=True):
                         dirnames[:] = []
                         continue
-                dirnames[:] = [
-                    dirname
-                    for dirname in dirnames
-                    if not is_excluded(
-                        (directory_path / dirname).relative_to(root).as_posix(),
-                        patterns,
-                        is_directory=True,
-                    )
-                ]
+                included_directories = []
+                for dirname in dirnames:
+                    child_path = directory_path / dirname
+                    relative_child = child_path.relative_to(root).as_posix()
+                    if is_excluded(relative_child, patterns, is_directory=True):
+                        continue
+                    if child_path.is_symlink():
+                        target = _resolve_library_symlink(child_path, root, external_root)
+                        if not target.is_dir():
+                            raise OSError(f"Library symlink is not a directory: {child_path}")
+                        if target in visited_directories:
+                            continue
+                    included_directories.append(dirname)
+                dirnames[:] = included_directories
                 for filename in filenames:
                     path = Path(directory) / filename
+                    if path.is_symlink():
+                        target = _resolve_library_symlink(path, root, external_root)
+                        if target.is_dir():
+                            raise OSError(f"Library directory symlink was not traversed: {path}")
                     if path.suffix.lower() not in SUPPORTED_EXTENSIONS:
                         continue
+                    if path.is_symlink() and not target.is_file():
+                        raise OSError(f"Library symlink is not a regular file: {path}")
                     relative_path = path.relative_to(root).as_posix()
                     if is_excluded(relative_path, patterns):
                         continue
@@ -264,6 +317,11 @@ def scan_inbox(self, scan_id: str) -> None:
     scan_uuid = UUID(scan_id)
     inbox_root = settings.inbox_root.resolve()
     photo_root = settings.photo_root.resolve()
+    external_root = (
+        Path(settings.photo_library_symlink_root).resolve()
+        if settings.photo_library_symlink_root
+        else None
+    )
     exact_hashes: dict[str, list[UUID]] = {}
 
     with SessionLocal() as db:
@@ -288,11 +346,15 @@ def scan_inbox(self, scan_id: str) -> None:
                 for fingerprint in db.scalars(select(PhotoFingerprint)).all()
             }
             for index, photo in enumerate(photos, start=1):
-                path = Path(photo.file_path)
+                catalog_path = Path(photo.file_path)
                 try:
-                    path = path.resolve()
-                    path.relative_to(photo_root)
-                    if is_excluded(path.relative_to(photo_root).as_posix(), patterns):
+                    relative_path = _relative_catalog_path(str(catalog_path), photo_root)
+                    if relative_path is None or is_excluded(relative_path, patterns):
+                        continue
+                    path = catalog_path.resolve(strict=True)
+                    if not _is_within(path, photo_root) and not (
+                        external_root is not None and _is_within(path, external_root)
+                    ):
                         continue
                     stat = path.stat()
                     if not path.is_file():

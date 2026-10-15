@@ -41,6 +41,7 @@ def inbox_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(tasks.settings, "photo_root", photo_root)
     monkeypatch.setattr(tasks.settings, "inbox_root", inbox_root)
     monkeypatch.setattr(tasks.settings, "preview_root", preview_root)
+    monkeypatch.setattr(tasks.settings, "photo_library_symlink_root", "")
     monkeypatch.setattr(main.settings, "preview_root", preview_root)
     with TestClient(main.app) as client:
         yield client, test_session, photo_root, inbox_root
@@ -125,6 +126,10 @@ def test_inbox_scan_applies_saved_file_and_directory_exclusions(inbox_client) ->
     keep_image.save(inbox_root / "keep.jpg")
     keep_image.save(inbox_root / "ignored-copy.jpg")
     (inbox_root / "notes.tmp").write_text("excluded")
+    external_inbox = inbox_root.parent / "external-inbox"
+    external_inbox.mkdir()
+    keep_image.save(external_inbox / "must-not-follow.jpg")
+    (inbox_root / "linked-inbox").symlink_to(external_inbox, target_is_directory=True)
     excluded_original_dir = inbox_root.parent / "photos" / "exports"
     excluded_original_dir.mkdir(parents=True)
     keep_image.save(excluded_original_dir / "original.jpg")
@@ -176,3 +181,43 @@ def test_inbox_scan_applies_saved_file_and_directory_exclusions(inbox_client) ->
         assert scan.total_items == 1
         assert [item.relative_path for item in items] == ["keep.jpg"]
         assert items[0].status == "unmatched"
+
+
+def test_inbox_matches_originals_found_through_library_symlink(inbox_client) -> None:
+    client, test_session, photo_root, inbox_root = inbox_client
+    external_root = photo_root.parent / "external-library"
+    external_root.mkdir()
+    original_path = external_root / "original.jpg"
+    Image.new("RGB", (100, 80), "purple").save(original_path)
+    link_path = photo_root / "linked"
+    link_path.symlink_to(external_root, target_is_directory=True)
+    incoming = inbox_root / "copy.jpg"
+    incoming.write_bytes(original_path.read_bytes())
+    tasks.settings.photo_library_symlink_root = str(external_root)
+
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        db.add(source)
+        db.flush()
+        photo = Photo(
+            source_id=source.id,
+            file_path=str(link_path / original_path.name),
+            file_name=original_path.name,
+            file_size=original_path.stat().st_size,
+            availability="available",
+        )
+        scan = InboxScan(status="queued")
+        db.add_all([photo, scan])
+        db.commit()
+        photo_id = photo.id
+        scan_id = scan.id
+
+    tasks.scan_inbox.run(str(scan_id))
+
+    with test_session() as db:
+        item = db.query(InboxItem).filter_by(scan_id=scan_id).one()
+        match = db.query(InboxMatch).filter_by(inbox_item_id=item.id).one()
+        assert item.status == "exact_duplicate"
+        assert match.photo_id == photo_id
+
+    assert client.get("/api/inbox").status_code == 200

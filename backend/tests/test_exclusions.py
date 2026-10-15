@@ -29,6 +29,7 @@ def exclusion_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     photo_root.mkdir()
     monkeypatch.setattr(main.settings, "photo_root", photo_root)
     monkeypatch.setattr(tasks.settings, "photo_root", photo_root)
+    monkeypatch.setattr(tasks.settings, "photo_library_symlink_root", "")
     with TestClient(main.app) as client:
         yield client, test_session, photo_root
     engine.dispose()
@@ -129,3 +130,109 @@ def test_globs_match_relative_paths_and_root_globstar() -> None:
     assert is_excluded("archive/nested", ["archive/**"], is_directory=True)
     assert is_excluded("exports", ["exports"], is_directory=True)
     assert not is_excluded("nested/image.jpg", ["*.tmp"])
+
+
+def test_library_scan_follows_configured_symlink_and_stops_cycles(
+    exclusion_app, monkeypatch
+) -> None:
+    _, test_session, photo_root = exclusion_app
+    external_root = photo_root.parent / "external-library"
+    nested = external_root / "nested"
+    nested.mkdir(parents=True)
+    from PIL import Image
+
+    Image.new("RGB", (80, 60), "green").save(nested / "image.jpg")
+    (nested / "back-link").symlink_to(external_root, target_is_directory=True)
+    linked_path = photo_root / "2009"
+    linked_path.symlink_to(external_root, target_is_directory=True)
+    monkeypatch.setattr(tasks.settings, "photo_library_symlink_root", str(external_root))
+    monkeypatch.setattr(tasks.process_photo, "apply_async", lambda *args, **kwargs: None)
+
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        db.add(source)
+        db.flush()
+        scan = Scan(source_id=source.id, status="queued")
+        db.add(scan)
+        db.commit()
+        source_id = source.id
+        scan_id = scan.id
+
+    tasks.scan_library.run(str(scan_id), str(source_id))
+
+    with test_session() as db:
+        photo = db.query(Photo).one()
+        scan = db.get(Scan, scan_id)
+        assert photo.file_path == str(linked_path / "nested" / "image.jpg")
+        assert photo.availability == "available"
+        assert scan.jobs_total == 1
+        assert scan.status == "queued"
+
+
+def test_unconfigured_external_symlink_fails_without_missing_reconciliation(
+    exclusion_app,
+) -> None:
+    _, test_session, photo_root = exclusion_app
+    external_root = photo_root.parent / "unconfigured-library"
+    external_root.mkdir()
+    (external_root / "image.jpg").write_bytes(b"not opened")
+    (photo_root / "linked").symlink_to(external_root, target_is_directory=True)
+
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        db.add(source)
+        db.flush()
+        existing = Photo(
+            source_id=source.id,
+            file_path=str(photo_root / "previous.jpg"),
+            file_name="previous.jpg",
+            availability="available",
+        )
+        scan = Scan(source_id=source.id, status="queued")
+        db.add_all([existing, scan])
+        db.commit()
+        existing_id = existing.id
+        source_id = source.id
+        scan_id = scan.id
+
+    tasks.scan_library.run(str(scan_id), str(source_id))
+
+    with test_session() as db:
+        assert db.get(Photo, existing_id).availability == "available"
+        scan = db.get(Scan, scan_id)
+        assert scan.status == "failed"
+        assert "outside the configured library roots" in scan.error
+
+
+def test_broken_library_symlink_fails_without_empty_scan_confirmation(
+    exclusion_app,
+) -> None:
+    _, test_session, photo_root = exclusion_app
+    (photo_root / "broken-link").symlink_to(
+        photo_root.parent / "missing-library-target", target_is_directory=True
+    )
+
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        db.add(source)
+        db.flush()
+        existing = Photo(
+            source_id=source.id,
+            file_path=str(photo_root / "previous.jpg"),
+            file_name="previous.jpg",
+            availability="available",
+        )
+        scan = Scan(source_id=source.id, status="queued")
+        db.add_all([existing, scan])
+        db.commit()
+        existing_id = existing.id
+        source_id = source.id
+        scan_id = scan.id
+
+    tasks.scan_library.run(str(scan_id), str(source_id))
+
+    with test_session() as db:
+        assert db.get(Photo, existing_id).availability == "available"
+        scan = db.get(Scan, scan_id)
+        assert scan.status == "failed"
+        assert "Library symlink is unavailable" in scan.error

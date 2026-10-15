@@ -18,6 +18,7 @@ Original files remain in their existing folders. The catalog and generated previ
   - Keep metadata and cached previews for missing photos; restore availability when the original returns.
 - Run the web UI, API, processing workers, database, and queue with Docker Compose.
 - Keep source photos read-only and keep extracted GPS coordinates local to the catalog.
+- Follow directory symlinks in the library only when their targets are under `data/photos` or the explicitly configured `PHOTO_LIBRARY_SYMLINK_ROOT`; external targets are mounted read-only at their host path in the API and worker containers. Cycles are skipped, and unavailable or unconfigured links fail the scan without missing-file reconciliation. Inbox scans do not follow symlinks.
 - Scan incoming photos separately from the library; identify exact byte-for-byte duplicates, flag unreadable images, and compare exact matches with their catalog originals.
 - Configure a persistent shared list of wildcard exclusions for library and inbox scans. Patterns match paths relative to each folder; patterns without `/` match path components at any depth, and excluded directories and their contents are skipped. Library records under excluded paths are not marked missing.
 
@@ -42,7 +43,7 @@ The app is local-first and single-user. Avoid adding multi-user accounts or chan
 
 ## Run locally
 
-1. Copy `.env.example` to `.env`; library, inbox, thumbnails/cache, PostgreSQL, and Redis default to `./data/photos`, `./data/inbox`, `./data/cache`, `./data/postgres`, and `./data/redis`. Change the corresponding path variables if needed, and choose a URL-safe local `POSTGRES_PASSWORD`. `./data/trash` is reserved for the future explicit move action.
+1. Copy `.env.example` to `.env`; library, inbox, thumbnails/cache, PostgreSQL, and Redis default to `./data/photos`, `./data/inbox`, `./data/cache`, `./data/postgres`, and `./data/redis`. Change the corresponding path variables if needed, and choose a URL-safe local `POSTGRES_PASSWORD`. If a library symlink points outside `data/photos`, set `PHOTO_LIBRARY_SYMLINK_ROOT` to an absolute host directory containing its target; that directory is mounted read-only at the same path in the API and worker containers. Keep inbox contents as regular files; inbox symlinks are not followed. `./data/trash` is reserved for the future explicit move action.
 2. Start the services with `docker compose up --build`.
 3. Open the web UI at <http://localhost:8080>. The API docs are at <http://localhost:8000/docs>.
 4. Select **Scan library** to catalog originals. Use the **Inbox** view and **Scan inbox** to find byte-identical originals and review incoming files; scanning does not modify inbox files or originals. Thumbnails and service data are stored under `./data`. Back up these host folders to preserve the catalog, queue state, and previews.
