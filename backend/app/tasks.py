@@ -1,10 +1,13 @@
 import hashlib
+import logging
 import os
-from datetime import datetime, timezone
+import threading
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import UUID, uuid4
 
 from celery import Celery
+from celery.signals import task_postrun, task_prerun, worker_ready, worker_shutdown
 from redis import Redis
 from sqlalchemy import case, delete, func, or_, select, update
 
@@ -37,6 +40,72 @@ celery_app.conf.update(
     worker_prefetch_multiplier=1,
 )
 control_redis = Redis.from_url(settings.control_redis_url, decode_responses=True)
+logger = logging.getLogger(__name__)
+_worker_heartbeat_threads: dict[str, threading.Event] = {}
+
+
+def _worker_key(hostname: str, kind: str) -> str:
+    return f"workers:{kind}:{hostname}"
+
+
+def _start_worker_heartbeat(sender, **_: object) -> None:
+    hostname = sender.hostname
+    if hostname in _worker_heartbeat_threads:
+        return
+    stop_event = threading.Event()
+    _worker_heartbeat_threads[hostname] = stop_event
+
+    def heartbeat() -> None:
+        heartbeat_key = _worker_key(hostname, "heartbeat")
+        while not stop_event.is_set():
+            try:
+                control_redis.hset(heartbeat_key, "heartbeat_at", utc_now().isoformat())
+                control_redis.expire(heartbeat_key, 7 * 24 * 60 * 60)
+            except Exception:
+                logger.exception("Could not publish heartbeat for worker %s", hostname)
+            stop_event.wait(10)
+
+    threading.Thread(target=heartbeat, name=f"heartbeat-{hostname}", daemon=True).start()
+
+
+def _stop_worker_heartbeat(sender, **_: object) -> None:
+    hostname = sender.hostname
+    stop_event = _worker_heartbeat_threads.pop(hostname, None)
+    if stop_event is not None:
+        stop_event.set()
+
+
+@task_prerun.connect
+def _record_active_task(task_id: str, task, **_: object) -> None:
+    hostname = task.request.hostname
+    if not hostname:
+        return
+    try:
+        key = _worker_key(hostname, "active")
+        control_redis.hset(
+            key,
+            mapping={"task_id": task_id, "task_name": task.name},
+        )
+        control_redis.expire(key, 4 * 60 * 60)
+    except Exception:
+        logger.exception("Could not record active task %s", task_id)
+
+
+@task_postrun.connect
+def _clear_active_task(task_id: str, task, **_: object) -> None:
+    hostname = task.request.hostname
+    if not hostname:
+        return
+    try:
+        key = _worker_key(hostname, "active")
+        if control_redis.hget(key, "task_id") == task_id:
+            control_redis.delete(key)
+    except Exception:
+        logger.exception("Could not clear active task %s", task_id)
+
+
+worker_ready.connect(_start_worker_heartbeat)
+worker_shutdown.connect(_stop_worker_heartbeat)
 
 
 def _sha256_file(path: Path) -> str:
@@ -220,6 +289,8 @@ def scan_library(self, scan_id: str, source_id: str) -> None:
                     photo.modified_at = modified_at
                     photo.availability = "available"
                     photo.last_seen_scan_id = scan_uuid
+                    if changed:
+                        photo.processing_error = None
 
                     if changed:
                         db.flush()
@@ -594,6 +665,7 @@ def process_photo(self, job_id: str) -> None:
             job.error = str(error)
             if photo:
                 photo.processing_status = "failed"
+                photo.processing_error = str(error)
             progress = db.execute(
                 update(Scan)
                 .where(Scan.id == scan_id)
@@ -621,6 +693,7 @@ def process_photo(self, job_id: str) -> None:
             setattr(photo, key, value)
         photo.thumbnail_path = str(thumbnail_path)
         photo.processing_status = "complete"
+        photo.processing_error = None
         job.status = "complete"
         progress = db.execute(
             update(Scan)

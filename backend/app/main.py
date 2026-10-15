@@ -1,5 +1,6 @@
 from contextlib import asynccontextmanager
-from datetime import date, datetime, time, timedelta
+from collections import defaultdict
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from uuid import UUID
 
@@ -29,8 +30,12 @@ from app.schemas import (
     InboxItemResult,
     InboxResult,
     InboxScanResult,
+    LibraryReport,
     PhotoResult,
+    RecentJob,
+    ReportBucket,
     ScanResult,
+    WorkerInfo,
     WorkerState,
 )
 from app.tasks import scan_inbox, scan_library
@@ -309,13 +314,150 @@ def inbox_thumbnail(item_id: UUID) -> FileResponse:
 def worker_state() -> WorkerState:
     try:
         paused = control_redis.get("workers:paused") == "1"
+        worker_rows: list[tuple[str, datetime, dict[str, str]]] = []
+        for key in control_redis.scan_iter("workers:heartbeat:*"):
+            hostname = key.rsplit(":", 1)[-1]
+            heartbeat = control_redis.hgetall(key)
+            if not heartbeat.get("heartbeat_at"):
+                continue
+            heartbeat_at = datetime.fromisoformat(heartbeat["heartbeat_at"])
+            if heartbeat_at.tzinfo is None:
+                heartbeat_at = heartbeat_at.replace(tzinfo=timezone.utc)
+            active = control_redis.hgetall(f"workers:active:{hostname}")
+            worker_rows.append((hostname, heartbeat_at, active))
     except Exception as error:
         raise HTTPException(status_code=503, detail=f"Worker control unavailable: {error}") from error
     with SessionLocal() as db:
         pending = db.scalar(
             select(func.count()).select_from(PhotoJob).where(PhotoJob.status == "queued")
         )
-    return WorkerState(paused=paused, pending_jobs=pending or 0)
+        processing = db.scalar(
+            select(func.count()).select_from(PhotoJob).where(PhotoJob.status == "processing")
+        )
+        recent_rows = db.execute(
+            select(PhotoJob, Photo.file_path)
+            .join(Photo, Photo.id == PhotoJob.photo_id)
+            .order_by(PhotoJob.created_at.desc())
+            .limit(50)
+        ).all()
+        recent_jobs = [
+            RecentJob(
+                id=job.id,
+                scan_id=job.scan_id,
+                photo_id=job.photo_id,
+                file_path=file_path,
+                status=job.status,
+                error=job.error,
+                created_at=job.created_at,
+            )
+            for job, file_path in recent_rows
+        ]
+        active_job_ids = []
+        for _, _, active in worker_rows:
+            try:
+                active_job_ids.append(UUID(active["task_id"]))
+            except (KeyError, ValueError):
+                continue
+        active_paths = {
+            str(job_id): file_path
+            for job_id, file_path in db.execute(
+                select(PhotoJob.id, Photo.file_path)
+                .join(Photo, Photo.id == PhotoJob.photo_id)
+                .where(PhotoJob.id.in_(active_job_ids))
+            )
+        } if active_job_ids else {}
+    workers = [
+        WorkerInfo(
+            name=hostname,
+            online=(utc_now() - heartbeat_at) <= timedelta(seconds=30),
+            heartbeat_at=heartbeat_at,
+            active_task=active.get("task_name"),
+            active_photo_path=active_paths.get(active.get("task_id", "")),
+        )
+        for hostname, heartbeat_at, active in worker_rows
+    ]
+    return WorkerState(
+        paused=paused,
+        pending_jobs=pending or 0,
+        processing_jobs=processing or 0,
+        workers=workers,
+        recent_jobs=recent_jobs,
+    )
+
+@app.get("/api/reports/library", response_model=LibraryReport)
+def library_report() -> LibraryReport:
+    groups: dict[str, defaultdict[str, list[int]]] = {
+        name: defaultdict(lambda: [0, 0])
+        for name in (
+            "by_root_folder",
+            "by_year",
+            "by_year_month",
+            "by_camera",
+            "by_location",
+            "by_file_type",
+        )
+    }
+    total_photos = 0
+    total_bytes = 0
+    root = settings.photo_root.resolve()
+    with SessionLocal() as db:
+        rows = db.execute(
+            select(
+                Photo.file_path,
+                Photo.file_size,
+                Photo.captured_at,
+                Photo.camera_make,
+                Photo.camera_model,
+                Photo.latitude,
+                Photo.longitude,
+            )
+        ).yield_per(2000)
+        for file_path, file_size, captured_at, make, model, latitude, longitude in rows:
+            total_photos += 1
+            size = file_size or 0
+            total_bytes += size
+            relative = _relative_catalog_path(file_path, root)
+            if relative is None:
+                first_component = "(outside library root)"
+            elif len(Path(relative).parts) > 1:
+                first_component = Path(relative).parts[0]
+            else:
+                first_component = "(library root)"
+            year = str(captured_at.year) if captured_at else "Unknown"
+            year_month = captured_at.strftime("%Y-%m") if captured_at else "Unknown"
+            camera = " ".join(part.strip() for part in (make, model) if part and part.strip())
+            location = "GPS present" if latitude is not None and longitude is not None else "GPS missing"
+            file_type = Path(file_path).suffix.lower() or "Unknown"
+            for name, value in (
+                ("by_root_folder", first_component),
+                ("by_year", year),
+                ("by_year_month", year_month),
+                ("by_camera", camera or "Unknown"),
+                ("by_location", location),
+                ("by_file_type", file_type),
+            ):
+                bucket = groups[name][value]
+                bucket[0] += 1
+                bucket[1] += size
+
+    def to_buckets(name: str) -> list[ReportBucket]:
+        return [
+            ReportBucket(name=label, photos=values[0], bytes=values[1])
+            for label, values in sorted(
+                groups[name].items(), key=lambda item: (-item[1][0], item[0].lower())
+            )
+        ]
+
+    return LibraryReport(
+        total_photos=total_photos,
+        total_bytes=total_bytes,
+        by_root_folder=to_buckets("by_root_folder"),
+        by_year=to_buckets("by_year"),
+        by_year_month=to_buckets("by_year_month"),
+        by_camera=to_buckets("by_camera"),
+        by_location=to_buckets("by_location"),
+        by_file_type=to_buckets("by_file_type"),
+    )
 
 
 @app.post("/api/workers/pause", response_model=WorkerState)

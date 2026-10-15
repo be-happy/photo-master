@@ -11,6 +11,8 @@ Original files remain in their existing folders. The catalog and generated previ
 - Extract photo metadata, including dimensions and available camera, lens, capture-date, and GPS data; generate thumbnails/previews.
 - Browse photos, inspect their details, and search/filter by file name, camera make/model, lens, and capture-date range.
 - Persist photo-processing jobs in a queue and control workers. Pausing workers lets current photos finish; queued photos remain pending.
+- Inspect worker heartbeats, online state, active photo jobs, queue counts, and recent processing outcomes in the Activity view. Failed processing errors are retained on catalog entries and shown in photo details.
+- Review a catalog-derived Library report with total photos and file size, plus photo-count and byte breakdowns by top-level folder, capture year/year-month, camera, GPS presence, and file type. Unknown metadata, library-root files, and catalog paths outside the configured library root are identified separately; the report does not rescan originals.
 - Track source and photo availability separately:
   - An inaccessible folder is marked offline; its photos are not marked missing just because the source cannot be reached.
   - A photo is marked missing only after a successful scan of an accessible source confirms the file is absent.
@@ -25,7 +27,7 @@ Original files remain in their existing folders. The catalog and generated previ
 ## Architecture
 
 - **Web UI:** catalog browsing, inbox review, exact-match comparison, metadata search, scan/queue status, and worker controls.
-- **API:** library and inbox scan lifecycle, catalog queries, photo details, and worker controls.
+- **API:** library and inbox scan lifecycle, catalog queries and reports, photo details, worker activity, and worker controls.
 - **Core processor/workers:** folder traversal, metadata extraction, preview generation, exact content hashing, and catalog updates. Process one library photo per job so workers can pause between photos.
 - **Database:** durable photo metadata, source state, scan/job state, and worker control state.
 - **Queue:** Redis/Celery persists pending work so it survives service restarts.
@@ -58,4 +60,4 @@ To run multiple workers, use `docker compose up --build --scale worker=2`. The p
 - Run one backend test: `docker compose --profile test run --build --rm backend-tests python -m pytest tests/test_processing.py -k test_create_thumbnail_resizes_and_writes_jpeg`
 - Build the web UI: `docker compose build web`
 
-Database schema is currently initialized from the application models; schema migrations are not implemented yet. Visual near-duplicate matching and inbox-to-trash actions are not implemented yet. Further planned work is tracked in [ROADMAP.md](ROADMAP.md).
+Database tables are initialized from application models. On startup, the API also adds the nullable photo-processing error column to an existing catalog when needed; general schema migrations are not implemented yet. Visual near-duplicate matching and inbox-to-trash actions are not implemented yet. Further planned work is tracked in [ROADMAP.md](ROADMAP.md).

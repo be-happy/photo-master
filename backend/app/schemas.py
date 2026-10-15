@@ -12,6 +12,7 @@ class PhotoResult(BaseModel):
     file_path: str
     availability: str
     processing_status: str
+    processing_error: str | None
     captured_at: datetime | None
     camera_make: str | None
     camera_model: str | None
@@ -30,9 +31,47 @@ class ScanResult(BaseModel):
     error: str | None
 
 
+class WorkerInfo(BaseModel):
+    name: str
+    online: bool
+    heartbeat_at: datetime
+    active_task: str | None
+    active_photo_path: str | None
+
+
+class RecentJob(BaseModel):
+    id: UUID
+    scan_id: UUID
+    photo_id: UUID
+    file_path: str
+    status: str
+    error: str | None
+    created_at: datetime
+
+
 class WorkerState(BaseModel):
     paused: bool
     pending_jobs: int
+    processing_jobs: int
+    workers: list[WorkerInfo]
+    recent_jobs: list[RecentJob]
+
+
+class ReportBucket(BaseModel):
+    name: str
+    photos: int
+    bytes: int
+
+
+class LibraryReport(BaseModel):
+    total_photos: int
+    total_bytes: int
+    by_root_folder: list[ReportBucket]
+    by_year: list[ReportBucket]
+    by_year_month: list[ReportBucket]
+    by_camera: list[ReportBucket]
+    by_location: list[ReportBucket]
+    by_file_type: list[ReportBucket]
 
 
 class InboxScanResult(BaseModel):

@@ -168,6 +168,34 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
 .comparison-grid figcaption { margin-bottom: 9px; color: var(--accent); font-size: 11px; font-weight: 600; }
 .comparison-grid img, .comparison-grid .comparison-unavailable { width: 100%; height: clamp(180px, 35vh, 380px); object-fit: contain; background: #11120f; }
 .comparison-grid figure p { margin: 9px 0 0; color: #b8baaf; font-size: 10px; line-height: 1.5; overflow-wrap: anywhere; }
+.activity-workspace, .report-workspace { display: grid; gap: 15px; }
+.activity-summary { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 18px; }
+.report-totals { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-bottom: 18px; }
+.activity-summary > div, .report-totals > div { padding: 15px; border: 1px solid var(--line); border-radius: 7px; background: #20211e; }
+.activity-summary strong, .report-totals strong { display: block; margin-bottom: 5px; color: #e8eadd; font: 600 19px Manrope, sans-serif; }
+.activity-summary span, .report-totals span { color: var(--muted); font-size: 10px; }
+.activity-card, .report-card { min-width: 0; padding: 16px; border: 1px solid var(--line); border-radius: 7px; background: #20211e; }
+.activity-card h3, .report-card h3 { margin: 0 0 12px; font: 600 13px Manrope, sans-serif; }
+.worker-grid, .job-list { display: grid; gap: 8px; }
+.worker-card, .job-row { min-width: 0; padding: 10px; border: 1px solid var(--line); border-radius: 5px; background: #191a17; color: #d1d4c9; font-size: 10px; }
+.worker-card-heading { display: flex; align-items: center; gap: 8px; }
+.worker-card-heading strong { overflow-wrap: anywhere; font-weight: 500; }
+.worker-card .status-dot.offline { background: #f0aa91; box-shadow: none; }
+.worker-online, .job-status { margin-left: auto; color: var(--accent); text-transform: capitalize; }
+.worker-offline, .job-status.failed { margin-left: auto; color: #f0aa91; }
+.worker-card p { margin: 8px 0 0; color: var(--muted); }
+.worker-card code, .job-row code { display: block; margin-top: 7px; color: #d1d4c9; line-height: 1.5; overflow-wrap: anywhere; white-space: pre-wrap; }
+.section-title { margin: 20px 0 10px; font: 600 13px Manrope, sans-serif; }
+.job-row { display: grid; grid-template-columns: minmax(0, 2fr) minmax(70px, .6fr); align-items: start; gap: 5px 12px; }
+.job-heading { display: flex; align-items: center; gap: 10px; }
+.job-heading time { margin-left: auto; color: var(--muted); }
+.job-row p { grid-column: 1 / -1; margin: 0; color: #f0aa91; line-height: 1.5; overflow-wrap: anywhere; }
+.job-error-detail { padding: 9px; border-left: 2px solid #c9775c; background: #30231f; color: #f0aa91 !important; }
+.report-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 13px; }
+.report-table { display: grid; gap: 5px; }
+.report-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 12px; padding: 7px 8px; border-radius: 4px; background: #191a17; color: #aeb1a5; font-size: 9px; }
+.report-row strong { overflow: hidden; color: #d1d4c9; font-size: 10px; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
+.muted-panel { margin: 0; color: var(--muted); font-size: 10px; }
 
 @media (max-width: 640px) {
   .top-actions { gap: 4px; }
@@ -175,4 +203,10 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
   .inbox-compare-content { padding: 19px 12px; }
   .exclusions-panel { grid-template-columns: 1fr; gap: 15px; padding: 14px; }
   .exclusion-actions { align-items: flex-end; }
+  .activity-summary, .report-totals { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .job-row { grid-template-columns: 1fr; gap: 6px; }
+  .job-row p { grid-column: auto; }
+  .report-grid { grid-template-columns: 1fr; }
+  .report-row { grid-template-columns: minmax(0, 1fr) auto; }
+  .report-row span:last-child { display: none; }
 }

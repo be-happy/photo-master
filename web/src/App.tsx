@@ -6,6 +6,7 @@ type Photo = {
   file_path: string;
   availability: "available" | "missing";
   processing_status: string;
+  processing_error: string | null;
   captured_at: string | null;
   camera_make: string | null;
   camera_model: string | null;
@@ -27,6 +28,40 @@ type Scan = {
 type WorkerState = {
   paused: boolean;
   pending_jobs: number;
+  processing_jobs: number;
+  workers: {
+    name: string;
+    online: boolean;
+    heartbeat_at: string;
+    active_task: string | null;
+    active_photo_path: string | null;
+  }[];
+  recent_jobs: {
+    id: string;
+    scan_id: string;
+    photo_id: string;
+    file_path: string;
+    status: string;
+    error: string | null;
+    created_at: string;
+  }[];
+};
+
+type ReportBucket = {
+  name: string;
+  photos: number;
+  bytes: number;
+};
+
+type LibraryReport = {
+  total_photos: number;
+  total_bytes: number;
+  by_root_folder: ReportBucket[];
+  by_year: ReportBucket[];
+  by_year_month: ReportBucket[];
+  by_camera: ReportBucket[];
+  by_location: ReportBucket[];
+  by_file_type: ReportBucket[];
 };
 
 type LibraryState = {
@@ -81,13 +116,51 @@ async function api<T>(path: string, options?: RequestInit): Promise<T> {
   return response.json() as Promise<T>;
 }
 
+function formatBytes(bytes: number): string {
+  if (bytes === 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  const unitIndex = Math.min(
+    Math.floor(Math.log(bytes) / Math.log(1024)),
+    units.length - 1,
+  );
+  return `${(bytes / 1024 ** unitIndex).toFixed(unitIndex === 0 ? 0 : 1)} ${units[unitIndex]}`;
+}
+
+function ReportTable({ title, buckets }: { title: string; buckets: ReportBucket[] }) {
+  return (
+    <section className="report-card">
+      <h3>{title}</h3>
+      {buckets.length === 0 ? (
+        <p className="muted-panel">No catalog data</p>
+      ) : (
+        <div className="report-table">
+          {buckets.map((bucket) => (
+            <div className="report-row" key={bucket.name}>
+              <strong title={bucket.name}>{bucket.name}</strong>
+              <span>{bucket.photos.toLocaleString()} photos</span>
+              <span>{formatBytes(bucket.bytes)}</span>
+            </div>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
+
 function App() {
   const [photos, setPhotos] = useState<Photo[]>([]);
   const [photosLoaded, setPhotosLoaded] = useState(false);
   const [inbox, setInbox] = useState<InboxState>({ scan: null, items: [] });
-  const [activeView, setActiveView] = useState<"library" | "inbox">("library");
+  const [activeView, setActiveView] = useState<"library" | "inbox" | "activity" | "report">("library");
   const [scans, setScans] = useState<Scan[]>([]);
-  const [workers, setWorkers] = useState<WorkerState>({ paused: false, pending_jobs: 0 });
+  const [workers, setWorkers] = useState<WorkerState>({
+    paused: false,
+    pending_jobs: 0,
+    processing_jobs: 0,
+    workers: [],
+    recent_jobs: [],
+  });
+  const [report, setReport] = useState<LibraryReport | null>(null);
   const [library, setLibrary] = useState<LibraryState | null>(null);
   const [selectedPhoto, setSelectedPhoto] = useState<Photo | null>(null);
   const [selectedInboxItem, setSelectedInboxItem] = useState<InboxItem | null>(null);
@@ -144,6 +217,30 @@ function App() {
         setNotice(error instanceof Error ? error.message : "Could not load scan exclusions.");
       });
   }, []);
+
+  useEffect(() => {
+    if (activeView !== "report") return;
+    let cancelled = false;
+    async function loadReport() {
+      try {
+        const result = await api<LibraryReport>("/reports/library");
+        if (!cancelled) {
+          setReport(result);
+          setNotice("");
+        }
+      } catch (error) {
+        if (!cancelled) {
+          setNotice(error instanceof Error ? error.message : "Could not load the library report.");
+        }
+      }
+    }
+    void loadReport();
+    const timer = window.setInterval(() => void loadReport(), 30000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [activeView]);
 
   async function saveExclusions(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -258,6 +355,18 @@ function App() {
             Inbox{inbox.scan ? ` · ${inbox.scan.total_items}` : ""}
           </button>
           <button
+            className={`button quiet view-tab ${activeView === "activity" ? "active" : ""}`}
+            onClick={() => setActiveView("activity")}
+          >
+            Activity
+          </button>
+          <button
+            className={`button quiet view-tab ${activeView === "report" ? "active" : ""}`}
+            onClick={() => setActiveView("report")}
+          >
+            Report
+          </button>
+          <button
             className={`button quiet view-tab ${exclusionsOpen ? "active" : ""}`}
             onClick={() => {
               if (!exclusionsOpen) setExclusionDraft(exclusionPatterns.join("\n"));
@@ -277,7 +386,7 @@ function App() {
             <button className="button primary" onClick={startScan} disabled={busy}>
               <span aria-hidden="true">＋</span> Scan library
             </button>
-          ) : (
+          ) : activeView === "inbox" ? (
             <button
               className="button primary"
               onClick={startInboxScan}
@@ -285,26 +394,46 @@ function App() {
             >
               <span aria-hidden="true">＋</span> Scan inbox
             </button>
-          )}
+          ) : null}
         </div>
       </header>
 
       <section className="intro">
         <div>
           <p className="eyebrow">
-            {activeView === "library" ? "YOUR PERSONAL PHOTO LIBRARY" : "INCOMING PHOTO REVIEW"}
+            {activeView === "library"
+              ? "YOUR PERSONAL PHOTO LIBRARY"
+              : activeView === "inbox"
+                ? "INCOMING PHOTO REVIEW"
+                : activeView === "activity"
+                  ? "PROCESSING ACTIVITY"
+                  : "LIBRARY INSIGHTS"}
           </p>
-          <h1>{activeView === "library" ? "Every photo, in view." : "Review before sorting."}</h1>
+          <h1>
+            {activeView === "library"
+              ? "Every photo, in view."
+              : activeView === "inbox"
+                ? "Review before sorting."
+                : activeView === "activity"
+                  ? "See what’s happening."
+                  : "Understand your collection."}
+          </h1>
           <p className="subtitle">
             {activeView === "library"
               ? "Browse previews and find the moment you remember."
-              : "Compare incoming files with originals before deciding what to do."}
+              : activeView === "inbox"
+                ? "Compare incoming files with originals before deciding what to do."
+                : activeView === "activity"
+                  ? "Worker health and photo processing details."
+                  : "Explore catalog size and metadata at a glance."}
           </p>
         </div>
-        <div className="library-stat">
-          <strong>{activeView === "library" ? photos.length : inbox.scan?.total_items ?? 0}</strong>
-          <span>{activeView === "library" ? "photos shown" : "inbox files"}</span>
-        </div>
+        {(activeView === "library" || activeView === "inbox") && (
+          <div className="library-stat">
+            <strong>{activeView === "library" ? photos.length : inbox.scan?.total_items ?? 0}</strong>
+            <span>{activeView === "library" ? "photos shown" : "inbox files"}</span>
+          </div>
+        )}
       </section>
 
       {exclusionsOpen && (
@@ -344,7 +473,90 @@ function App() {
 
       {notice && <div className="notice" role="alert">{notice}</div>}
 
-      {activeView === "library" ? (
+      {activeView === "activity" ? (
+        <section className="catalog-page">
+          <div className="catalog-header">
+            <div>
+              <h2>Activity & workers</h2>
+              <p>Worker heartbeats, active work, queue and recent photo-processing outcomes.</p>
+            </div>
+            <button className="button quiet" onClick={toggleWorkers} disabled={busy}>
+              {workers.paused ? "Resume workers" : "Pause workers"}
+            </button>
+          </div>
+          <div className="activity-summary">
+            <div><strong>{workers.workers.filter((worker) => worker.online).length}</strong><span>workers online</span></div>
+            <div><strong>{workers.processing_jobs}</strong><span>processing</span></div>
+            <div><strong>{workers.pending_jobs}</strong><span>queued</span></div>
+            <div><strong>{workers.recent_jobs.filter((job) => job.status === "failed").length}</strong><span>recent failures</span></div>
+          </div>
+          <h3 className="section-title">Workers</h3>
+          {workers.workers.length === 0 ? (
+            <p className="muted-panel">No worker heartbeat has been received yet.</p>
+          ) : (
+            <div className="worker-grid">
+              {workers.workers.map((worker) => (
+                <article className="worker-card" key={worker.name}>
+                  <div className="worker-card-heading">
+                    <span className={`status-dot ${worker.online ? "" : "offline"}`} />
+                    <strong>{worker.name}</strong>
+                    <span className={worker.online ? "worker-online" : "worker-offline"}>
+                      {worker.online ? "Online" : "Offline"}
+                    </span>
+                  </div>
+                  <p>Last heartbeat {new Date(worker.heartbeat_at).toLocaleString()}</p>
+                  <p>{worker.active_task ? `Active: ${worker.active_task}` : "No active task"}</p>
+                  {worker.active_photo_path && <code>{worker.active_photo_path}</code>}
+                </article>
+              ))}
+            </div>
+          )}
+          <h3 className="section-title">Recent processing jobs</h3>
+          {workers.recent_jobs.length === 0 ? (
+            <p className="muted-panel">No photo jobs have been recorded yet.</p>
+          ) : (
+            <div className="job-list">
+              {workers.recent_jobs.map((job) => (
+                <article className={`job-row ${job.status === "failed" ? "job-failed" : ""}`} key={job.id}>
+                  <div className="job-heading">
+                    <span className={`job-status ${job.status}`}>{job.status.replaceAll("_", " ")}</span>
+                    <time>{new Date(job.created_at).toLocaleString()}</time>
+                  </div>
+                  <code>{job.file_path}</code>
+                  {job.error && <p>{job.error}</p>}
+                </article>
+              ))}
+            </div>
+          )}
+        </section>
+      ) : activeView === "report" ? (
+        <section className="catalog-page">
+          <div className="catalog-header">
+            <div>
+              <h2>Library report</h2>
+              <p>Catalog metadata summary; this report does not rescan originals.</p>
+            </div>
+          </div>
+          {!report ? (
+            <p className="muted-panel">Loading library report…</p>
+          ) : (
+            <>
+              <div className="report-totals">
+                <div><strong>{report.total_photos.toLocaleString()}</strong><span>photos</span></div>
+                <div><strong>{formatBytes(report.total_bytes)}</strong><span>total file size</span></div>
+              </div>
+              <div className="report-grid">
+                <ReportTable title="Top-level folder" buckets={report.by_root_folder} />
+                <ReportTable title="Capture year" buckets={report.by_year} />
+                <ReportTable title="Capture year-month" buckets={report.by_year_month} />
+                <ReportTable title="Camera" buckets={report.by_camera} />
+                <ReportTable title="Location" buckets={report.by_location} />
+                <ReportTable title="File type" buckets={report.by_file_type} />
+              </div>
+            </>
+          )}
+        </section>
+      ) : activeView === "library" ? (
       <section className="workspace">
         <aside className="sidebar">
           <form onSubmit={search}>
@@ -588,6 +800,9 @@ function App() {
             <div className="lightbox-info">
               <h2>{selectedPhoto.file_name}</h2>
               <p>{selectedPhoto.file_path}</p>
+              {selectedPhoto.processing_error && (
+                <p className="job-error-detail">{selectedPhoto.processing_error}</p>
+              )}
               <div className="detail-row">
                 <span>{selectedPhoto.captured_at ? new Date(selectedPhoto.captured_at).toLocaleString() : "Date unknown"}</span>
                 <span>{[selectedPhoto.camera_make, selectedPhoto.camera_model].filter(Boolean).join(" ") || "Camera unknown"}</span>

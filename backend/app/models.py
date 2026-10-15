@@ -63,6 +63,7 @@ class Photo(Base):
     modified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     availability: Mapped[str] = mapped_column(String(20), default="available", index=True)
     processing_status: Mapped[str] = mapped_column(String(20), default="queued")
+    processing_error: Mapped[str | None] = mapped_column(Text)
     thumbnail_path: Mapped[str | None] = mapped_column(String(4096))
     captured_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=False), index=True)
     camera_make: Mapped[str | None] = mapped_column(String(255))
