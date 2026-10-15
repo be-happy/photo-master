@@ -48,11 +48,14 @@ async def lifespan(_: FastAPI):
 app = FastAPI(title="Photo Master API", lifespan=lifespan)
 
 EXCLUSION_SETTING_KEY = "scan_exclusion_patterns"
+DEFAULT_EXCLUSION_PATTERNS = [".git"]
 
 
 def _get_exclusion_patterns(db) -> list[str]:
     setting = db.get(AppSetting, EXCLUSION_SETTING_KEY)
-    return setting.value.splitlines() if setting and setting.value else []
+    if setting is None:
+        return DEFAULT_EXCLUSION_PATTERNS.copy()
+    return setting.value.splitlines() if setting.value else []
 
 
 def _scan_exclusion_patterns(db, scan_type: str, scan_id: UUID) -> list[str]:

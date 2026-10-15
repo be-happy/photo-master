@@ -1,5 +1,5 @@
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
@@ -61,6 +61,44 @@ def test_scan_start_snapshots_shared_exclusions(exclusion_app, monkeypatch) -> N
             ("library", "*.tmp\narchive"),
             ("inbox", "*.tmp\narchive"),
         }
+
+
+def test_git_is_excluded_by_default_from_library_and_inbox(exclusion_app, monkeypatch) -> None:
+    client, test_session, photo_root = exclusion_app
+    monkeypatch.setattr(main.scan_library, "apply_async", lambda args: None)
+    monkeypatch.setattr(main.scan_inbox, "apply_async", lambda args: None)
+    assert client.get("/api/settings/exclusions").json()["patterns"] == [".git"]
+
+    library_response = client.post("/api/scans")
+    inbox_response = client.post("/api/inbox/scans")
+    assert library_response.status_code == 202
+    assert inbox_response.status_code == 202
+    with test_session() as db:
+        snapshots = db.query(ScanExclusion).all()
+        assert {(row.scan_type, row.patterns) for row in snapshots} == {
+            ("library", ".git"),
+            ("inbox", ".git"),
+        }
+
+    from PIL import Image
+
+    git_dir = photo_root / ".git"
+    git_dir.mkdir()
+    Image.new("RGB", (80, 60), "black").save(git_dir / "hidden.jpg")
+    visible_dir = photo_root / "photos"
+    visible_dir.mkdir()
+    Image.new("RGB", (80, 60), "white").save(visible_dir / "visible.jpg")
+    monkeypatch.setattr(tasks.process_photo, "apply_async", lambda *args, **kwargs: None)
+
+    with test_session() as db:
+        scan = db.get(Scan, UUID(library_response.json()["id"]))
+        source_id = scan.source_id
+        scan_id = scan.id
+
+    tasks.scan_library.run(str(scan_id), str(source_id))
+
+    with test_session() as db:
+        assert [photo.file_name for photo in db.query(Photo).all()] == ["visible.jpg"]
 
 
 def test_library_excluded_photo_is_not_marked_missing(exclusion_app) -> None:

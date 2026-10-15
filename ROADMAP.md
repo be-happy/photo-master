@@ -7,7 +7,7 @@ This document tracks completed and planned work. Checked items are complete. See
 - [x] Deliver the initial photo catalog with folder scanning, metadata search, previews, and source/photo availability tracking.
 - [x] Run the web UI, API, database, and queue with Docker Compose; verify startup, health checks, tests, and worker pause/resume.
 - [x] Add a read-only inbox scan, cached exact-file hashes, unreadable-image classification, and side-by-side comparison for byte-identical originals.
-- [x] Add persistent wildcard exclusions shared by library and inbox scans, with scan-time snapshots and safe library missing-file reconciliation.
+- [x] Add persistent wildcard exclusions shared by library and inbox scans, with scan-time snapshots, safe library missing-file reconciliation, and `.git` excluded by default.
 - [x] Follow configured external directory symlinks in library scans with read-only mounts and cycle protection; treat unavailable or unconfigured links as incomplete scans, and leave inbox scans limited to regular files.
 
 ## Near term
