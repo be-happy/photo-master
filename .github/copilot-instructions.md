@@ -41,16 +41,15 @@ See [README.md](../README.md) for implemented behavior and setup; see [ROADMAP.m
 
 ## Workflow for project and feature work
 
-For substantive project or feature work, use this sequence, adapting it to the size of the change:
+For new ideas and substantive feature work, follow this approval-gated sequence:
 
-1. Explore the repository and relevant documentation; establish the current behavior and constraints.
-2. Define the problem, intended users and use cases, scope, and acceptance criteria. Clarify meaningful ambiguities before implementation.
-3. Develop the ideas into a roadmap or implementation approach, including architecture, data/storage and external-service choices, UX and edge cases, security and privacy, and deployment/release needs when relevant.
-4. Implement the agreed scope.
-5. Run the applicable tests and quality checks (including targeted single-test commands where useful), and review the resulting changes.
-6. Update README.md and other directly relevant documentation to match the delivered behavior and setup; keep future work in ROADMAP.md.
-7. Commit the completed, validated changes unless the user says otherwise.
+1. Explore enough of the repository and current behavior to understand the idea and relevant constraints. Present the idea, scope, important options, and meaningful tradeoffs; do not edit the roadmap or implement yet.
+2. Wait for the user's confirmation of the idea.
+3. After confirmation, update or draft ROADMAP.md with the agreed scope, approach, and acceptance criteria. Present the roadmap change and wait for the user's confirmation before implementation.
+4. Implement the confirmed roadmap item. Add or update tests and run applicable quality checks; review the resulting changes.
+5. Update README.md to reflect implemented behavior and update ROADMAP.md to mark completed work and keep remaining work accurate.
+6. Commit the completed, validated changes unless the user says otherwise.
 
-Do not force planning overhead onto trivial edits. Keep the roadmap proportional, make assumptions explicit, and do not claim completion until the requested behavior is implemented and verified.
+Do not skip either confirmation gate or proceed with implementation while waiting for approval. Clarify meaningful ambiguities before presenting the idea or roadmap. Keep planning proportional, and do not impose this sequence on trivial edits or direct fixes the user has already specified in full.
 
 As the repository gains code, keep this file current with the actual architecture, standard commands, and project-specific patterns.
