@@ -19,6 +19,7 @@ Original files remain in their existing folders. The catalog and generated previ
 - Run the web UI, API, processing workers, database, and queue with Docker Compose.
 - Keep source photos read-only and keep extracted GPS coordinates local to the catalog.
 - Scan incoming photos separately from the library; identify exact byte-for-byte duplicates, flag unreadable images, and compare exact matches with their catalog originals.
+- Configure a persistent shared list of wildcard exclusions for library and inbox scans. Patterns match paths relative to each folder; patterns without `/` match path components at any depth, and excluded directories and their contents are skipped. Library records under excluded paths are not marked missing.
 
 ## Architecture
 
@@ -45,6 +46,7 @@ The app is local-first and single-user. Avoid adding multi-user accounts or chan
 2. Start the services with `docker compose up --build`.
 3. Open the web UI at <http://localhost:8080>. The API docs are at <http://localhost:8000/docs>.
 4. Select **Scan library** to catalog originals. Use the **Inbox** view and **Scan inbox** to find byte-identical originals and review incoming files; scanning does not modify inbox files or originals. Thumbnails and service data are stored under `./data`. Back up these host folders to preserve the catalog, queue state, and previews.
+5. Use **Exclusions** to edit the shared scan pattern list (one glob per line). For example, `*.tmp` excludes matching names at any depth, `**/.DS_Store` excludes matching relative paths, and `exports/` skips that directory and its contents. Blank lines and lines beginning with `#` are ignored. Changes apply to scans started after saving; each scan keeps its own pattern snapshot.
 
 To run multiple workers, use `docker compose up --build --scale worker=2`. The pause control applies to all workers and takes effect between photos.
 

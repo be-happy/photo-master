@@ -1,7 +1,9 @@
 from datetime import datetime
 from uuid import UUID
 
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
+
+from app.exclusions import normalize_exclusion_patterns
 
 
 class PhotoResult(BaseModel):
@@ -63,3 +65,19 @@ class InboxItemResult(BaseModel):
 class InboxResult(BaseModel):
     scan: InboxScanResult | None
     items: list[InboxItemResult]
+
+
+class ExclusionPatterns(BaseModel):
+    patterns: list[str]
+
+    @field_validator("patterns")
+    @classmethod
+    def validate_patterns(cls, value: list[str]) -> list[str]:
+        try:
+            return normalize_exclusion_patterns(value)
+        except ValueError as error:
+            raise ValueError(str(error)) from error
+
+
+class ExclusionPatternSettings(BaseModel):
+    patterns: list[str]

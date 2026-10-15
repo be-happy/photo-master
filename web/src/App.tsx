@@ -65,6 +65,10 @@ type InboxState = {
   items: InboxItem[];
 };
 
+type ExclusionSettings = {
+  patterns: string[];
+};
+
 async function api<T>(path: string, options?: RequestInit): Promise<T> {
   const response = await fetch(`/api${path}`, {
     ...options,
@@ -94,6 +98,10 @@ function App() {
   const [includeMissing, setIncludeMissing] = useState(false);
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
+  const [exclusionPatterns, setExclusionPatterns] = useState<string[]>([]);
+  const [exclusionDraft, setExclusionDraft] = useState("");
+  const [exclusionsOpen, setExclusionsOpen] = useState(false);
+  const [savingExclusions, setSavingExclusions] = useState(false);
 
   const refresh = useCallback(async (loadPhotos = true) => {
     try {
@@ -125,6 +133,35 @@ function App() {
     const timer = window.setInterval(() => void refresh(false), 5000);
     return () => window.clearInterval(timer);
   }, [refresh]);
+
+  useEffect(() => {
+    api<ExclusionSettings>("/settings/exclusions")
+      .then(({ patterns }) => {
+        setExclusionPatterns(patterns);
+        setExclusionDraft(patterns.join("\n"));
+      })
+      .catch((error: unknown) => {
+        setNotice(error instanceof Error ? error.message : "Could not load scan exclusions.");
+      });
+  }, []);
+
+  async function saveExclusions(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setSavingExclusions(true);
+    try {
+      const result = await api<ExclusionSettings>("/settings/exclusions", {
+        method: "PUT",
+        body: JSON.stringify({ patterns: exclusionDraft.split(/\r?\n/) }),
+      });
+      setExclusionPatterns(result.patterns);
+      setExclusionDraft(result.patterns.join("\n"));
+      setNotice("Exclusion patterns saved. They apply to scans started from now on.");
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "Could not save scan exclusions.");
+    } finally {
+      setSavingExclusions(false);
+    }
+  }
 
   async function search(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -220,6 +257,15 @@ function App() {
           >
             Inbox{inbox.scan ? ` · ${inbox.scan.total_items}` : ""}
           </button>
+          <button
+            className={`button quiet view-tab ${exclusionsOpen ? "active" : ""}`}
+            onClick={() => {
+              if (!exclusionsOpen) setExclusionDraft(exclusionPatterns.join("\n"));
+              setExclusionsOpen(!exclusionsOpen);
+            }}
+          >
+            Exclusions{exclusionPatterns.length ? ` · ${exclusionPatterns.length}` : ""}
+          </button>
           <span className={`worker-indicator ${workers.paused ? "paused" : ""}`}>
             <span className="status-dot" />
             {workers.paused ? "Workers paused" : "Processing enabled"}
@@ -260,6 +306,41 @@ function App() {
           <span>{activeView === "library" ? "photos shown" : "inbox files"}</span>
         </div>
       </section>
+
+      {exclusionsOpen && (
+        <section className="exclusions-panel" aria-label="Shared scan exclusions">
+          <div>
+            <h2>Shared scan exclusions</h2>
+            <p>
+              Applied to both library and inbox scans started after saving. Patterns match
+              paths relative to each folder; patterns without a slash match path components
+              at any depth. Matching directories and their contents are skipped.
+            </p>
+            <p className="exclusion-examples">
+              Examples: <code>*.tmp</code>, <code>**/.DS_Store</code>, <code>exports/</code>
+            </p>
+          </div>
+          <form onSubmit={saveExclusions}>
+            <label className="field-label" htmlFor="exclusion-patterns">
+              One wildcard pattern per line
+            </label>
+            <textarea
+              id="exclusion-patterns"
+              className="exclusion-input"
+              value={exclusionDraft}
+              onChange={(event) => setExclusionDraft(event.target.value)}
+              placeholder={"*.tmp\n**/.DS_Store\nexports/"}
+              rows={5}
+            />
+            <div className="exclusion-actions">
+              <span>Supports * and ? wildcards; blank lines and lines starting with # are ignored.</span>
+              <button className="button primary" type="submit" disabled={savingExclusions}>
+                {savingExclusions ? "Saving…" : "Save patterns"}
+              </button>
+            </div>
+          </form>
+        </section>
+      )}
 
       {notice && <div className="notice" role="alert">{notice}</div>}
 

@@ -6,12 +6,26 @@ from uuid import UUID
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse
 from redis import Redis
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import func, or_, select
 
 from app.config import get_settings
 from app.db import SessionLocal, init_db
-from app.models import InboxItem, InboxMatch, InboxScan, Photo, PhotoJob, Scan, Source, utc_now
+from app.exclusions import is_excluded
+from app.models import (
+    AppSetting,
+    InboxItem,
+    InboxMatch,
+    InboxScan,
+    Photo,
+    PhotoJob,
+    Scan,
+    ScanExclusion,
+    Source,
+    utc_now,
+)
 from app.schemas import (
+    ExclusionPatternSettings,
+    ExclusionPatterns,
     InboxItemResult,
     InboxResult,
     InboxScanResult,
@@ -33,10 +47,54 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(title="Photo Master API", lifespan=lifespan)
 
+EXCLUSION_SETTING_KEY = "scan_exclusion_patterns"
+
+
+def _get_exclusion_patterns(db) -> list[str]:
+    setting = db.get(AppSetting, EXCLUSION_SETTING_KEY)
+    return setting.value.splitlines() if setting and setting.value else []
+
+
+def _scan_exclusion_patterns(db, scan_type: str, scan_id: UUID) -> list[str]:
+    snapshot = db.scalar(
+        select(ScanExclusion).where(
+            ScanExclusion.scan_type == scan_type,
+            ScanExclusion.scan_id == scan_id,
+        )
+    )
+    return snapshot.patterns.splitlines() if snapshot and snapshot.patterns else []
+
+
+def _relative_catalog_path(file_path: str, root: Path) -> str | None:
+    try:
+        return Path(file_path).relative_to(root).as_posix()
+    except ValueError:
+        return None
+
 
 @app.get("/api/health")
 def health() -> dict[str, str]:
     return {"status": "ok"}
+
+
+@app.get("/api/settings/exclusions", response_model=ExclusionPatternSettings)
+def get_exclusions() -> ExclusionPatternSettings:
+    with SessionLocal() as db:
+        return ExclusionPatternSettings(patterns=_get_exclusion_patterns(db))
+
+
+@app.put("/api/settings/exclusions", response_model=ExclusionPatternSettings)
+def update_exclusions(request: ExclusionPatterns) -> ExclusionPatternSettings:
+    with SessionLocal() as db:
+        setting = db.get(AppSetting, EXCLUSION_SETTING_KEY)
+        value = "\n".join(request.patterns)
+        if setting is None:
+            setting = AppSetting(key=EXCLUSION_SETTING_KEY, value=value)
+            db.add(setting)
+        else:
+            setting.value = value
+        db.commit()
+        return ExclusionPatternSettings(patterns=value.splitlines() if value else [])
 
 
 @app.post("/api/scans", response_model=ScanResult, status_code=202)
@@ -55,6 +113,15 @@ def start_scan() -> ScanResult:
             db.flush()
         scan = Scan(source_id=source.id, status="queued")
         db.add(scan)
+        db.flush()
+        patterns = _get_exclusion_patterns(db)
+        db.add(
+            ScanExclusion(
+                scan_type="library",
+                scan_id=scan.id,
+                patterns="\n".join(patterns),
+            )
+        )
         db.commit()
         db.refresh(scan)
         try:
@@ -96,15 +163,24 @@ def confirm_empty_scan(scan_id: UUID) -> ScanResult:
                 status_code=409,
                 detail="A newer scan exists; confirm only the latest empty scan",
             )
-        db.execute(
-            update(Photo)
-            .where(
-                Photo.source_id == scan.source_id,
-                Photo.last_seen_scan_id != scan.id,
-            )
-            .values(availability="missing")
-        )
         source = db.get(Source, scan.source_id)
+        patterns = _scan_exclusion_patterns(db, "library", scan.id)
+        photos = db.scalars(
+            select(Photo).where(
+                Photo.source_id == scan.source_id,
+                or_(
+                    Photo.last_seen_scan_id.is_(None),
+                    Photo.last_seen_scan_id != scan.id,
+                ),
+            )
+        ).all()
+        for photo in photos:
+            relative_path = _relative_catalog_path(
+                photo.file_path, Path(source.root_path) if source else Path("/")
+            )
+            if relative_path is not None and is_excluded(relative_path, patterns):
+                continue
+            photo.availability = "missing"
         if source:
             source.status = "online"
         scan.status = "completed"
@@ -137,6 +213,15 @@ def start_inbox_scan() -> InboxScanResult:
             raise HTTPException(status_code=409, detail="An inbox scan is already in progress")
         scan = InboxScan(status="queued")
         db.add(scan)
+        db.flush()
+        patterns = _get_exclusion_patterns(db)
+        db.add(
+            ScanExclusion(
+                scan_type="inbox",
+                scan_id=scan.id,
+                patterns="\n".join(patterns),
+            )
+        )
         db.commit()
         db.refresh(scan)
         try:

@@ -34,6 +34,23 @@ class Scan(Base):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
+class AppSetting(Base):
+    __tablename__ = "app_settings"
+
+    key: Mapped[str] = mapped_column(String(100), primary_key=True)
+    value: Mapped[str] = mapped_column(Text, default="")
+
+
+class ScanExclusion(Base):
+    __tablename__ = "scan_exclusions"
+    __table_args__ = (UniqueConstraint("scan_type", "scan_id"),)
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
+    scan_type: Mapped[str] = mapped_column(String(20))
+    scan_id: Mapped[UUID] = mapped_column(Uuid, index=True)
+    patterns: Mapped[str] = mapped_column(Text, default="")
+
+
 class Photo(Base):
     __tablename__ = "photos"
     __table_args__ = (UniqueConstraint("source_id", "file_path"),)

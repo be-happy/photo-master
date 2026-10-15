@@ -10,7 +10,15 @@ from sqlalchemy.pool import StaticPool
 
 from app import main, tasks
 from app.db import Base
-from app.models import InboxItem, InboxMatch, InboxScan, Photo, PhotoFingerprint, Source
+from app.models import (
+    InboxItem,
+    InboxMatch,
+    InboxScan,
+    Photo,
+    PhotoFingerprint,
+    ScanExclusion,
+    Source,
+)
 
 
 @pytest.fixture
@@ -106,3 +114,65 @@ def test_inbox_scan_endpoint_prevents_parallel_scans(inbox_client, monkeypatch) 
     assert first.status_code == 202
     assert first.json()["status"] == "queued"
     assert second.status_code == 409
+
+
+def test_inbox_scan_applies_saved_file_and_directory_exclusions(inbox_client) -> None:
+    client, test_session, _, inbox_root = inbox_client
+    hidden_dir = inbox_root / "exports" / "nested"
+    hidden_dir.mkdir(parents=True)
+    Image.new("RGB", (80, 60), "red").save(hidden_dir / "hidden.jpg")
+    keep_image = Image.new("RGB", (80, 60), "blue")
+    keep_image.save(inbox_root / "keep.jpg")
+    keep_image.save(inbox_root / "ignored-copy.jpg")
+    (inbox_root / "notes.tmp").write_text("excluded")
+    excluded_original_dir = inbox_root.parent / "photos" / "exports"
+    excluded_original_dir.mkdir(parents=True)
+    keep_image.save(excluded_original_dir / "original.jpg")
+
+    response = client.put(
+        "/api/settings/exclusions",
+        json={"patterns": ["exports/", "ignored-*.jpg", "*.tmp", "# ignored"]},
+    )
+    assert response.status_code == 200
+    assert response.json()["patterns"] == ["exports", "ignored-*.jpg", "*.tmp"]
+    assert client.get("/api/settings/exclusions").json()["patterns"] == [
+        "exports",
+        "ignored-*.jpg",
+        "*.tmp",
+    ]
+
+    with test_session() as db:
+        source = Source(root_path=str(inbox_root.parent / "photos"))
+        db.add(source)
+        db.flush()
+        db.add(
+            Photo(
+                source_id=source.id,
+                file_path=str(excluded_original_dir / "original.jpg"),
+                file_name="original.jpg",
+                file_size=(excluded_original_dir / "original.jpg").stat().st_size,
+                availability="available",
+            )
+        )
+        scan = InboxScan(status="queued")
+        db.add(scan)
+        db.flush()
+        db.add(
+            ScanExclusion(
+                scan_type="inbox",
+                scan_id=scan.id,
+                patterns="\n".join(response.json()["patterns"]),
+            )
+        )
+        db.commit()
+        scan_id = scan.id
+
+    tasks.scan_inbox.run(str(scan_id))
+
+    with test_session() as db:
+        scan = db.get(InboxScan, scan_id)
+        items = db.scalars(select(InboxItem).where(InboxItem.scan_id == scan_id)).all()
+        assert scan.status == "completed"
+        assert scan.total_items == 1
+        assert [item.relative_path for item in items] == ["keep.jpg"]
+        assert items[0].status == "unmatched"

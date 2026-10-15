@@ -6,10 +6,11 @@ from uuid import UUID, uuid4
 
 from celery import Celery
 from redis import Redis
-from sqlalchemy import case, delete, func, select, update
+from sqlalchemy import case, delete, func, or_, select, update
 
 from app.config import get_settings
 from app.db import SessionLocal
+from app.exclusions import is_excluded
 from app.models import (
     InboxItem,
     InboxMatch,
@@ -18,6 +19,7 @@ from app.models import (
     PhotoFingerprint,
     PhotoJob,
     Scan,
+    ScanExclusion,
     Source,
     utc_now,
 )
@@ -45,6 +47,23 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _scan_exclusion_patterns(db, scan_type: str, scan_id: UUID) -> list[str]:
+    snapshot = db.scalar(
+        select(ScanExclusion).where(
+            ScanExclusion.scan_type == scan_type,
+            ScanExclusion.scan_id == scan_id,
+        )
+    )
+    return snapshot.patterns.splitlines() if snapshot and snapshot.patterns else []
+
+
+def _relative_catalog_path(path: str, root: Path) -> str | None:
+    try:
+        return Path(path).relative_to(root).as_posix()
+    except ValueError:
+        return None
+
+
 @celery_app.task(bind=True, name="app.scan_library", max_retries=0)
 def scan_library(self, scan_id: str, source_id: str) -> None:
     scan_uuid = UUID(scan_id)
@@ -57,6 +76,7 @@ def scan_library(self, scan_id: str, source_id: str) -> None:
         source = db.get(Source, source_uuid)
         if scan is None or source is None:
             raise ValueError(f"Scan {scan_id} or source {source_id} no longer exists")
+        patterns = _scan_exclusion_patterns(db, "library", scan_uuid)
         scan.status = "scanning"
         source.root_path = str(root)
         db.commit()
@@ -82,15 +102,40 @@ def scan_library(self, scan_id: str, source_id: str) -> None:
             source = db.get(Source, source_uuid)
             if scan is None or source is None:
                 raise ValueError(f"Scan {scan_id} or source {source_id} no longer exists")
-            previous_photo_count = db.scalar(
-                select(func.count()).select_from(Photo).where(Photo.source_id == source_uuid)
-            ) or 0
+            previous_photos = db.scalars(
+                select(Photo).where(Photo.source_id == source_uuid)
+            ).all()
+            previous_photo_count = 0
+            for photo in previous_photos:
+                relative_path = _relative_catalog_path(photo.file_path, root)
+                if relative_path is None or not is_excluded(relative_path, patterns):
+                    previous_photo_count += 1
             discovered_files = 0
 
-            for directory, _, filenames in os.walk(root, onerror=on_walk_error):
+            for directory, dirnames, filenames in os.walk(
+                root, topdown=True, onerror=on_walk_error
+            ):
+                directory_path = Path(directory)
+                if directory_path != root:
+                    relative_directory = directory_path.relative_to(root).as_posix()
+                    if is_excluded(relative_directory, patterns, is_directory=True):
+                        dirnames[:] = []
+                        continue
+                dirnames[:] = [
+                    dirname
+                    for dirname in dirnames
+                    if not is_excluded(
+                        (directory_path / dirname).relative_to(root).as_posix(),
+                        patterns,
+                        is_directory=True,
+                    )
+                ]
                 for filename in filenames:
                     path = Path(directory) / filename
                     if path.suffix.lower() not in SUPPORTED_EXTENSIONS:
+                        continue
+                    relative_path = path.relative_to(root).as_posix()
+                    if is_excluded(relative_path, patterns):
                         continue
                     discovered_files += 1
                     stat = path.stat()
@@ -149,6 +194,10 @@ def scan_library(self, scan_id: str, source_id: str) -> None:
                         db.commit()
 
             source.last_scan_at = utc_now()
+            for photo in previous_photos:
+                relative_path = _relative_catalog_path(photo.file_path, root)
+                if relative_path is not None and is_excluded(relative_path, patterns):
+                    photo.last_seen_scan_id = scan_uuid
             if discovered_files == 0 and previous_photo_count > 0:
                 source.status = "needs_confirmation"
                 scan.status = "confirm_empty"
@@ -165,7 +214,10 @@ def scan_library(self, scan_id: str, source_id: str) -> None:
                 update(Photo)
                 .where(
                     Photo.source_id == source_uuid,
-                    Photo.last_seen_scan_id != scan_uuid,
+                    or_(
+                        Photo.last_seen_scan_id.is_(None),
+                        Photo.last_seen_scan_id != scan_uuid,
+                    ),
                 )
                 .values(availability="missing")
             )
@@ -218,6 +270,7 @@ def scan_inbox(self, scan_id: str) -> None:
         scan = db.get(InboxScan, scan_uuid)
         if scan is None:
             raise ValueError(f"Inbox scan {scan_id} no longer exists")
+        patterns = _scan_exclusion_patterns(db, "inbox", scan_uuid)
         scan.status = "scanning"
         db.commit()
 
@@ -239,6 +292,8 @@ def scan_inbox(self, scan_id: str) -> None:
                 try:
                     path = path.resolve()
                     path.relative_to(photo_root)
+                    if is_excluded(path.relative_to(photo_root).as_posix(), patterns):
+                        continue
                     stat = path.stat()
                     if not path.is_file():
                         continue
@@ -295,12 +350,31 @@ def scan_inbox(self, scan_id: str) -> None:
             scan = db.get(InboxScan, scan_uuid)
             if scan is None:
                 raise ValueError(f"Inbox scan {scan_id} no longer exists")
-            for directory, _, filenames in os.walk(inbox_root, onerror=on_walk_error):
+            for directory, dirnames, filenames in os.walk(
+                inbox_root, topdown=True, onerror=on_walk_error
+            ):
+                directory_path = Path(directory)
+                if directory_path != inbox_root:
+                    relative_directory = directory_path.relative_to(inbox_root).as_posix()
+                    if is_excluded(relative_directory, patterns, is_directory=True):
+                        dirnames[:] = []
+                        continue
+                dirnames[:] = [
+                    dirname
+                    for dirname in dirnames
+                    if not is_excluded(
+                        (directory_path / dirname).relative_to(inbox_root).as_posix(),
+                        patterns,
+                        is_directory=True,
+                    )
+                ]
                 for filename in filenames:
                     path = Path(directory) / filename
                     if path.suffix.lower() not in SUPPORTED_EXTENSIONS:
                         continue
                     relative_path = path.relative_to(inbox_root).as_posix()
+                    if is_excluded(relative_path, patterns):
+                        continue
                     item = db.scalar(
                         select(InboxItem).where(InboxItem.relative_path == relative_path)
                     )
