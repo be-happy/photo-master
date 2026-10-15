@@ -21,12 +21,20 @@ from app.models import (
     Photo,
     PhotoFingerprint,
     PhotoJob,
+    PhotoVisualBucket,
     Scan,
     ScanExclusion,
     Source,
     utc_now,
 )
-from app.processing import SUPPORTED_EXTENSIONS, create_thumbnail, extract_metadata
+from app.processing import (
+    SUPPORTED_EXTENSIONS,
+    create_thumbnail,
+    extract_metadata,
+    visual_fingerprint,
+    visual_hash_bands,
+    visual_hash_distance,
+)
 
 settings = get_settings()
 celery_app = Celery(
@@ -114,6 +122,50 @@ def _sha256_file(path: Path) -> str:
         for chunk in iter(lambda: file.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _index_visual_fingerprint(db, photo_id: UUID, value: str) -> None:
+    db.execute(delete(PhotoVisualBucket).where(PhotoVisualBucket.photo_id == photo_id))
+    db.add_all(
+        PhotoVisualBucket(photo_id=photo_id, band=band, value=bucket)
+        for band, bucket in visual_hash_bands(value)
+    )
+
+
+def _visual_candidates(db, value: str) -> list[tuple[Photo, int]]:
+    values_by_band: dict[int, set[int]] = {}
+    for band, bucket in visual_hash_bands(value):
+        values_by_band.setdefault(band, set()).add(bucket)
+    candidate_ids = db.scalars(
+        select(PhotoVisualBucket.photo_id)
+        .join(Photo, Photo.id == PhotoVisualBucket.photo_id)
+        .where(
+            Photo.availability == "available",
+            or_(
+                *[
+                    (PhotoVisualBucket.band == band)
+                    & (PhotoVisualBucket.value.in_(values))
+                    for band, values in values_by_band.items()
+                ]
+            ),
+        )
+        .distinct()
+    ).all()
+    if not candidate_ids:
+        return []
+    rows = db.execute(
+        select(Photo, PhotoFingerprint.visual_hash)
+        .join(PhotoFingerprint, PhotoFingerprint.photo_id == Photo.id)
+        .where(Photo.id.in_(candidate_ids))
+    ).all()
+    candidates = []
+    for photo, fingerprint in rows:
+        if fingerprint is None:
+            continue
+        distance = visual_hash_distance(value, fingerprint)
+        if distance <= 3:
+            candidates.append((photo, distance))
+    return sorted(candidates, key=lambda candidate: (candidate[1], candidate[0].file_path))[:5]
 
 
 def _scan_exclusion_patterns(db, scan_type: str, scan_id: UUID) -> list[str]:
@@ -431,33 +483,45 @@ def scan_inbox(self, scan_id: str) -> None:
                     if not path.is_file():
                         continue
                     fingerprint = fingerprints.get(photo.id)
-                    if (
-                        fingerprint
-                        and fingerprint.file_size == stat.st_size
-                        and fingerprint.modified_ns == stat.st_mtime_ns
-                    ):
-                        digest = fingerprint.sha256
-                    else:
+                    refresh_hash = (
+                        fingerprint is None
+                        or fingerprint.file_size != stat.st_size
+                        or fingerprint.modified_ns != stat.st_mtime_ns
+                    )
+                    if refresh_hash:
                         digest = _sha256_file(path)
-                        after_hash = path.stat()
-                        if (after_hash.st_size, after_hash.st_mtime_ns) != (
-                            stat.st_size,
-                            stat.st_mtime_ns,
-                        ):
-                            continue
-                        if fingerprint is None:
-                            fingerprint = PhotoFingerprint(
-                                photo_id=photo.id,
-                                file_size=stat.st_size,
-                                modified_ns=stat.st_mtime_ns,
-                                sha256=digest,
-                            )
-                            db.add(fingerprint)
-                            fingerprints[photo.id] = fingerprint
-                        else:
-                            fingerprint.file_size = stat.st_size
-                            fingerprint.modified_ns = stat.st_mtime_ns
-                            fingerprint.sha256 = digest
+                    else:
+                        digest = fingerprint.sha256
+                    refresh_visual = refresh_hash or fingerprint.visual_hash is None
+                    visual_hash = (
+                        visual_fingerprint(path)
+                        if refresh_visual
+                        else fingerprint.visual_hash
+                    )
+                    after_fingerprint = path.stat()
+                    if (after_fingerprint.st_size, after_fingerprint.st_mtime_ns) != (
+                        stat.st_size,
+                        stat.st_mtime_ns,
+                    ):
+                        continue
+                    if fingerprint is None:
+                        fingerprint = PhotoFingerprint(
+                            photo_id=photo.id,
+                            file_size=stat.st_size,
+                            modified_ns=stat.st_mtime_ns,
+                            sha256=digest,
+                            visual_hash=visual_hash,
+                        )
+                        db.add(fingerprint)
+                        fingerprints[photo.id] = fingerprint
+                    else:
+                        fingerprint.file_size = stat.st_size
+                        fingerprint.modified_ns = stat.st_mtime_ns
+                        fingerprint.sha256 = digest
+                        if refresh_visual:
+                            fingerprint.visual_hash = visual_hash
+                    if refresh_visual and visual_hash:
+                        _index_visual_fingerprint(db, photo.id, visual_hash)
                     exact_hashes.setdefault(digest, []).append(photo.id)
                     if index % 250 == 0:
                         db.commit()
@@ -477,7 +541,13 @@ def scan_inbox(self, scan_id: str) -> None:
     def on_walk_error(error: OSError) -> None:
         raise error
 
-    counts = {"total_items": 0, "exact_matches": 0, "unmatched": 0, "damaged": 0}
+    counts = {
+        "total_items": 0,
+        "exact_matches": 0,
+        "possible_matches": 0,
+        "unmatched": 0,
+        "damaged": 0,
+    }
     try:
         with SessionLocal() as db:
             scan = db.get(InboxScan, scan_uuid)
@@ -524,6 +594,7 @@ def scan_inbox(self, scan_id: str) -> None:
                     item.file_name = path.name
                     item.error = None
                     item.sha256 = None
+                    item.visual_hash = None
                     db.execute(
                         delete(InboxMatch).where(InboxMatch.inbox_item_id == item.id)
                     )
@@ -547,6 +618,7 @@ def scan_inbox(self, scan_id: str) -> None:
                         item.status = "damaged"
                         item.error = f"Could not read file: {error}"
                         item.thumbnail_path = None
+                        item.visual_hash = None
                         if thumbnail_path.exists():
                             thumbnail_path.unlink()
                         for key in (
@@ -566,6 +638,13 @@ def scan_inbox(self, scan_id: str) -> None:
                     try:
                         metadata = extract_metadata(resolved_path)
                         create_thumbnail(resolved_path, thumbnail_path)
+                        item.visual_hash = visual_fingerprint(resolved_path)
+                        final_stat = resolved_path.stat()
+                        if (final_stat.st_size, final_stat.st_mtime_ns) != (
+                            stat.st_size,
+                            stat.st_mtime_ns,
+                        ):
+                            raise OSError("File changed while it was being analyzed")
                         for key, value in metadata.items():
                             setattr(item, key, value)
                         item.thumbnail_path = str(thumbnail_path)
@@ -573,6 +652,7 @@ def scan_inbox(self, scan_id: str) -> None:
                         if thumbnail_path.exists():
                             thumbnail_path.unlink()
                         item.thumbnail_path = None
+                        item.visual_hash = None
                         item.error = f"Image could not be decoded: {error}"
                         for key in (
                             "captured_at",
@@ -588,13 +668,36 @@ def scan_inbox(self, scan_id: str) -> None:
                     if matches:
                         item.status = "exact_duplicate"
                         db.add_all(
-                            InboxMatch(inbox_item_id=item.id, photo_id=photo_id)
+                            InboxMatch(
+                                inbox_item_id=item.id,
+                                photo_id=photo_id,
+                                match_type="exact",
+                            )
                             for photo_id in matches
                         )
                         counts["exact_matches"] += 1
                     elif item.thumbnail_path:
-                        item.status = "unmatched"
-                        counts["unmatched"] += 1
+                        db.flush()
+                        candidates = (
+                            _visual_candidates(db, item.visual_hash)
+                            if item.visual_hash
+                            else []
+                        )
+                        if candidates:
+                            item.status = "possible_match"
+                            db.add_all(
+                                InboxMatch(
+                                    inbox_item_id=item.id,
+                                    photo_id=photo.id,
+                                    match_type="visual",
+                                    distance=distance,
+                                )
+                                for photo, distance in candidates
+                            )
+                            counts["possible_matches"] += 1
+                        else:
+                            item.status = "unmatched"
+                            counts["unmatched"] += 1
                     else:
                         item.status = "damaged"
                         counts["damaged"] += 1

@@ -35,6 +35,7 @@ from app.schemas import (
     RecentJob,
     ReportBucket,
     ScanResult,
+    VisualMatchResult,
     WorkerInfo,
     WorkerState,
 )
@@ -261,19 +262,37 @@ def inbox_items(
         ).all()
         item_ids = [item.id for item in items]
         matches_by_item: dict[UUID, list[PhotoResult]] = {}
+        visual_matches_by_item: dict[UUID, list[VisualMatchResult]] = {}
         if item_ids:
             matches = db.execute(
-                select(InboxMatch.inbox_item_id, Photo)
+                select(
+                    InboxMatch.inbox_item_id,
+                    InboxMatch.match_type,
+                    InboxMatch.distance,
+                    Photo,
+                )
                 .join(Photo, Photo.id == InboxMatch.photo_id)
                 .where(InboxMatch.inbox_item_id.in_(item_ids))
-                .order_by(Photo.file_path)
+                .order_by(InboxMatch.match_type, InboxMatch.distance, Photo.file_path)
             ).all()
-            for item_id, photo in matches:
-                matches_by_item.setdefault(item_id, []).append(
-                    PhotoResult.model_validate(photo, from_attributes=True)
-                )
+            for item_id, match_type, distance, photo in matches:
+                photo_result = PhotoResult.model_validate(photo, from_attributes=True)
+                if match_type == "visual" and distance is not None:
+                    visual_matches_by_item.setdefault(item_id, []).append(
+                        VisualMatchResult(photo=photo_result, distance=distance)
+                    )
+                else:
+                    matches_by_item.setdefault(item_id, []).append(photo_result)
+        possible_matches = db.scalar(
+            select(func.count()).select_from(InboxItem).where(
+                InboxItem.scan_id == scan.id,
+                InboxItem.status == "possible_match",
+            )
+        )
+        scan_result = InboxScanResult.model_validate(scan, from_attributes=True)
+        scan_result.possible_matches = possible_matches or 0
         return InboxResult(
-            scan=InboxScanResult.model_validate(scan, from_attributes=True),
+            scan=scan_result,
             items=[
                 InboxItemResult(
                     id=item.id,
@@ -292,6 +311,7 @@ def inbox_items(
                     width=item.width,
                     height=item.height,
                     matches=matches_by_item.get(item.id, []),
+                    visual_matches=visual_matches_by_item.get(item.id, []),
                 )
                 for item in items
             ],

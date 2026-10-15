@@ -1,7 +1,16 @@
 from datetime import datetime, timezone
 from uuid import UUID, uuid4
 
-from sqlalchemy import BigInteger, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import (
+    BigInteger,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.types import Uuid
 
@@ -96,6 +105,19 @@ class PhotoFingerprint(Base):
     file_size: Mapped[int] = mapped_column(BigInteger)
     modified_ns: Mapped[int] = mapped_column(BigInteger)
     sha256: Mapped[str] = mapped_column(String(64), index=True)
+    visual_hash: Mapped[str | None] = mapped_column(String(135))
+
+
+class PhotoVisualBucket(Base):
+    __tablename__ = "photo_visual_buckets"
+    __table_args__ = (Index("ix_photo_visual_buckets_lookup", "band", "value"),)
+
+    photo_id: Mapped[UUID] = mapped_column(
+        ForeignKey("photo_fingerprints.photo_id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    band: Mapped[int] = mapped_column(Integer, primary_key=True)
+    value: Mapped[int] = mapped_column(Integer, primary_key=True)
 
 
 class InboxMatch(Base):
@@ -108,6 +130,7 @@ class InboxMatch(Base):
         ForeignKey("photos.id", ondelete="CASCADE"), primary_key=True
     )
     match_type: Mapped[str] = mapped_column(String(24), default="exact")
+    distance: Mapped[int | None] = mapped_column(Integer)
 
 
 class InboxScan(Base):
@@ -135,6 +158,7 @@ class InboxItem(Base):
     file_size: Mapped[int] = mapped_column(BigInteger, default=0)
     modified_ns: Mapped[int] = mapped_column(BigInteger, default=0)
     sha256: Mapped[str | None] = mapped_column(String(64), index=True)
+    visual_hash: Mapped[str | None] = mapped_column(String(135))
     status: Mapped[str] = mapped_column(String(24), default="unmatched", index=True)
     error: Mapped[str | None] = mapped_column(Text)
     thumbnail_path: Mapped[str | None] = mapped_column(String(4096))

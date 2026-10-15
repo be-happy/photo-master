@@ -75,7 +75,7 @@ type InboxItem = {
   relative_path: string;
   file_name: string;
   file_size: number;
-  status: "exact_duplicate" | "unmatched" | "damaged";
+  status: "exact_duplicate" | "possible_match" | "unmatched" | "damaged";
   error: string | null;
   thumbnail_available: boolean;
   captured_at: string | null;
@@ -85,6 +85,7 @@ type InboxItem = {
   width: number | null;
   height: number | null;
   matches: Photo[];
+  visual_matches: { photo: Photo; distance: number }[];
 };
 
 type InboxState = {
@@ -93,6 +94,7 @@ type InboxState = {
     status: string;
     total_items: number;
     exact_matches: number;
+    possible_matches: number;
     unmatched: number;
     damaged: number;
     error: string | null;
@@ -713,7 +715,7 @@ function App() {
               </span>
               {inbox.scan && (
                 <span>
-                  {inbox.scan.exact_matches} exact · {inbox.scan.unmatched} unmatched · {inbox.scan.damaged} damaged
+                  {inbox.scan.exact_matches} exact · {inbox.scan.possible_matches} possible · {inbox.scan.unmatched} unmatched · {inbox.scan.damaged} damaged
                 </span>
               )}
             </div>
@@ -754,7 +756,9 @@ function App() {
                       <span className="damaged-placeholder">Image unreadable</span>
                     )}
                     <span className={`inbox-badge ${item.status}`}>
-                      {item.status.replaceAll("_", " ")}
+                      {item.status === "possible_match"
+                        ? "possible visual match"
+                        : item.status.replaceAll("_", " ")}
                     </span>
                   </button>
                   <div className="photo-info">
@@ -762,15 +766,23 @@ function App() {
                     <span>
                       {item.matches.length > 0
                         ? `${item.matches.length} byte-identical original${item.matches.length === 1 ? "" : "s"}`
+                        : item.visual_matches.length > 0
+                          ? `${item.visual_matches.length} possible visual match${item.visual_matches.length === 1 ? "" : "es"}`
                         : item.error ?? `${Math.ceil(item.file_size / 1024)} KB`}
                     </span>
                     <button
                       className="text-button compare-button"
                       type="button"
                       onClick={() => setSelectedInboxItem(item)}
-                      disabled={item.matches.length === 0}
+                      disabled={item.matches.length === 0 && item.visual_matches.length === 0}
                     >
-                      {item.matches.length > 0 ? "Compare with original →" : "No exact match"}
+                      {item.matches.length > 0
+                        ? "Compare with exact original →"
+                        : item.visual_matches.length > 0
+                          ? "Compare possible matches →"
+                          : item.error
+                            ? "Image unreadable"
+                            : "No exact or visual match"}
                     </button>
                   </div>
                 </article>
@@ -867,6 +879,22 @@ function App() {
                   </p>
                 </figure>
               ))}
+              {selectedInboxItem.visual_matches.map(({ photo, distance }) => (
+                <figure key={photo.id}>
+                  <figcaption>Possible visual match · distance {distance}/64</figcaption>
+                  <img src={`/api/photos/${photo.id}/thumbnail`} alt={photo.file_name} />
+                  <p>{photo.file_path}</p>
+                  <p>{photo.width && photo.height ? `${photo.width} × ${photo.height}` : "Dimensions unknown"}</p>
+                  <p>
+                    {[photo.camera_make, photo.camera_model].filter(Boolean).join(" ") || "Camera metadata unavailable"}
+                  </p>
+                </figure>
+              ))}
+              {selectedInboxItem.matches.length === 0 &&
+                selectedInboxItem.visual_matches.length === 0 &&
+                !selectedInboxItem.thumbnail_available && (
+                  <p className="muted-panel">This image could not be decoded, so no visual comparison is available.</p>
+                )}
             </div>
           </section>
         </div>

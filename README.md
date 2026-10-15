@@ -22,13 +22,14 @@ Original files remain in their existing folders. The catalog and generated previ
 - Keep source photos read-only and keep extracted GPS coordinates local to the catalog.
 - Follow directory symlinks in the library only when their targets are under `data/photos` or the explicitly configured `PHOTO_LIBRARY_SYMLINK_ROOT`; external targets are mounted read-only at their host path in the API and worker containers. Cycles are skipped, and unavailable or unconfigured links fail the scan without missing-file reconciliation. Inbox scans do not follow symlinks.
 - Scan incoming photos separately from the library; identify exact byte-for-byte duplicates, flag unreadable images, and compare exact matches with their catalog originals.
+- Show ranked possible visual matches for resized, rotated, or flipped inbox photos. Visual similarity is a manual-review hint, not proof of identity; exact SHA-256 matches remain separately labeled, and no originals are changed automatically.
 - Configure a persistent shared list of wildcard exclusions for library and inbox scans, with `.git` excluded by default. Patterns match paths relative to each folder; patterns without `/` match path components at any depth, and excluded directories and their contents are skipped. Library records under excluded paths are not marked missing. Users can edit or remove the default in the Exclusions editor.
 
 ## Architecture
 
-- **Web UI:** catalog browsing, inbox review, exact-match comparison, metadata search, scan/queue status, and worker controls.
+- **Web UI:** catalog browsing, inbox review with exact and possible-visual-match comparison, metadata search, scan/queue status, and worker controls.
 - **API:** library and inbox scan lifecycle, catalog queries and reports, photo details, worker activity, and worker controls.
-- **Core processor/workers:** folder traversal, metadata extraction, preview generation, exact content hashing, and catalog updates. Process one library photo per job so workers can pause between photos.
+- **Core processor/workers:** folder traversal, metadata extraction, preview generation, exact content hashing, visual fingerprints with indexed candidate lookup, and catalog updates. Process one library photo per job so workers can pause between photos.
 - **Database:** durable photo metadata, source state, scan/job state, and worker control state.
 - **Queue:** Redis/Celery persists pending work so it survives service restarts.
 - **File access and persistence:** mount `./data/photos` read-only and `./data/inbox` read-only during review. Store generated thumbnails and cache files under `./data/cache`, PostgreSQL data under `./data/postgres`, and Redis data under `./data/redis`. `./data/trash` is reserved for a future explicit review action. These are host folders, independent of Docker-managed volumes.
@@ -48,7 +49,7 @@ The app is local-first and single-user. Avoid adding multi-user accounts or chan
 1. Copy `.env.example` to `.env`; library, inbox, thumbnails/cache, PostgreSQL, and Redis default to `./data/photos`, `./data/inbox`, `./data/cache`, `./data/postgres`, and `./data/redis`. Change the corresponding path variables if needed, and choose a URL-safe local `POSTGRES_PASSWORD`. If a library symlink points outside `data/photos`, set `PHOTO_LIBRARY_SYMLINK_ROOT` to an absolute host directory containing its target; that directory is mounted read-only at the same path in the API and worker containers. Keep inbox contents as regular files; inbox symlinks are not followed. `./data/trash` is reserved for the future explicit move action.
 2. Start the services with `docker compose up --build`.
 3. Open the web UI at <http://localhost:8080>. The API docs are at <http://localhost:8000/docs>.
-4. Select **Scan library** to catalog originals. Use the **Inbox** view and **Scan inbox** to find byte-identical originals and review incoming files; scanning does not modify inbox files or originals. Thumbnails and service data are stored under `./data`. Back up these host folders to preserve the catalog, queue state, and previews.
+4. Select **Scan library** to catalog originals. Use the **Inbox** view and **Scan inbox** to find byte-identical originals and review possible visual matches for transformed images; candidates require manual comparison, and scanning does not modify inbox files or originals. Thumbnails and service data are stored under `./data`. Back up these host folders to preserve the catalog, queue state, and previews.
 5. Use **Exclusions** to edit the shared scan pattern list (one glob per line). `.git` is excluded by default from both library and inbox scans; remove it from the saved list if that’s not wanted. Other examples: `*.tmp` excludes matching names at any depth, `**/.DS_Store` excludes matching relative paths, and `exports/` skips that directory and its contents. Blank lines and lines beginning with `#` are ignored. Changes apply to scans started after saving; each scan keeps its own pattern snapshot.
 
 To run multiple workers, use `docker compose up --build --scale worker=2`. The pause control applies to all workers and takes effect between photos.
@@ -60,4 +61,4 @@ To run multiple workers, use `docker compose up --build --scale worker=2`. The p
 - Run one backend test: `docker compose --profile test run --build --rm backend-tests python -m pytest tests/test_processing.py -k test_create_thumbnail_resizes_and_writes_jpeg`
 - Build the web UI: `docker compose build web`
 
-Database tables are initialized from application models. On startup, the API also adds the nullable photo-processing error column to an existing catalog when needed; general schema migrations are not implemented yet. Visual near-duplicate matching and inbox-to-trash actions are not implemented yet. Further planned work is tracked in [ROADMAP.md](ROADMAP.md).
+Database tables are initialized from application models. On startup, the API adds the nullable photo-processing error, visual-fingerprint, and match-distance columns and creates the visual fingerprint bucket index for an existing catalog when needed; general schema migrations are not implemented yet. Inbox-to-trash actions are not implemented yet. Further planned work is tracked in [ROADMAP.md](ROADMAP.md).

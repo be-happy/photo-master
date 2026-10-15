@@ -15,9 +15,9 @@ This document tracks completed and planned work. Checked items are complete. See
 - [x] Add an Activity/workers view showing worker online state and heartbeat, active photo/job, queue totals, and recent job successes/failures with file paths and error details.
 - [x] Add a Library report view summarizing cataloged metadata without rescanning originals: total photos and bytes, breakdowns by top-level folder (including library-root files), capture year, capture year-month, camera, GPS present/missing, and file type; include unknown metadata buckets and byte totals for each breakdown.
 - [x] Preserve per-photo processing errors in the catalog/API so an individual corrupt or truncated file is inspectable without obscuring the rest of a scan's results.
+- [x] Add indexed visual near-match candidates for inbox images. Persist eight orientation-aware perceptual hashes, rank the closest candidates despite resizing, rotation, or flipping, and show them for manual comparison without conflating them with exact matches or modifying originals.
 - [ ] Add integration coverage for rescans, inaccessible sources, missing-and-returning originals, empty-scan confirmation, queue recovery, and worker pause behavior.
 - [ ] Shard thumbnail files into UUID-prefix subdirectories to avoid a flat directory for large catalogs.
-- [ ] Add orientation/resize/flip-resistant visual matching and rank likely original candidates for manual review.
 - [ ] Add an inbox action to move reviewed files to `data/trash`, preserve relative paths, prevent overwrites, record actions, and support restore.
 - [ ] Refine scan progress, search and preview details, error reporting, and responsive layout based on use.
 

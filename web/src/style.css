@@ -156,6 +156,7 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
 .inbox-card .photo-info strong { line-height: 1.5; }
 .inbox-badge { position: absolute; bottom: 7px; left: 7px; padding: 5px 7px; border-radius: 4px; color: #d8e3c3; background: #181a16e8; font-size: 8px; text-transform: capitalize; }
 .inbox-badge.exact_duplicate { color: #c6e27a; }
+.inbox-badge.possible_match { color: #edcf9a; }
 .inbox-badge.damaged { color: #f0aa91; }
 .damaged-placeholder, .comparison-unavailable { display: grid; width: 100%; height: 100%; place-items: center; color: #f0aa91; background: #30231f; font-size: 11px; }
 .compare-button { margin: 3px 0 0; text-align: left; }

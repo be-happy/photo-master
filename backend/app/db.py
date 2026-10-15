@@ -23,6 +23,7 @@ def init_db() -> None:
 
     Base.metadata.create_all(bind=engine)
     ensure_photo_processing_error_column(engine)
+    ensure_visual_fingerprint_columns(engine)
 
 
 def ensure_photo_processing_error_column(bind: Engine) -> None:
@@ -30,3 +31,20 @@ def ensure_photo_processing_error_column(bind: Engine) -> None:
     if "processing_error" not in columns:
         with bind.begin() as connection:
             connection.execute(text("ALTER TABLE photos ADD COLUMN processing_error TEXT"))
+
+
+def ensure_visual_fingerprint_columns(bind: Engine) -> None:
+    columns_to_add = (
+        ("photo_fingerprints", "visual_hash", "VARCHAR(135)"),
+        ("inbox_items", "visual_hash", "VARCHAR(135)"),
+        ("inbox_matches", "distance", "INTEGER"),
+    )
+    for table_name, column_name, column_type in columns_to_add:
+        columns = {column["name"] for column in inspect(bind).get_columns(table_name)}
+        if column_name not in columns:
+            with bind.begin() as connection:
+                connection.execute(
+                    text(
+                        f"ALTER TABLE {table_name} ADD COLUMN {column_name} {column_type}"
+                    )
+                )

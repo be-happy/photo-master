@@ -79,9 +79,15 @@ class InboxScanResult(BaseModel):
     status: str
     total_items: int
     exact_matches: int
+    possible_matches: int = 0
     unmatched: int
     damaged: int
     error: str | None
+
+
+class VisualMatchResult(BaseModel):
+    photo: PhotoResult
+    distance: int
 
 
 class InboxItemResult(BaseModel):
@@ -99,6 +105,7 @@ class InboxItemResult(BaseModel):
     width: int | None
     height: int | None
     matches: list[PhotoResult]
+    visual_matches: list[VisualMatchResult]
 
 
 class InboxResult(BaseModel):

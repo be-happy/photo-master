@@ -1,16 +1,31 @@
 from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.pool import StaticPool
 
-from app.db import ensure_photo_processing_error_column
+from app.db import ensure_photo_processing_error_column, ensure_visual_fingerprint_columns
 
 
-def test_processing_error_column_is_added_to_existing_photo_table() -> None:
+def test_startup_columns_are_added_to_existing_tables() -> None:
     engine = create_engine("sqlite://", poolclass=StaticPool)
     with engine.begin() as connection:
         connection.execute(text("CREATE TABLE photos (id VARCHAR(36) PRIMARY KEY)"))
+        connection.execute(
+            text("CREATE TABLE photo_fingerprints (photo_id VARCHAR(36) PRIMARY KEY)")
+        )
+        connection.execute(text("CREATE TABLE inbox_items (id VARCHAR(36) PRIMARY KEY)"))
+        connection.execute(
+            text("CREATE TABLE inbox_matches (inbox_item_id VARCHAR(36), photo_id VARCHAR(36))")
+        )
 
     ensure_photo_processing_error_column(engine)
+    ensure_visual_fingerprint_columns(engine)
 
-    columns = {column["name"] for column in inspect(engine).get_columns("photos")}
-    assert "processing_error" in columns
+    photo_columns = {column["name"] for column in inspect(engine).get_columns("photos")}
+    assert "processing_error" in photo_columns
+    for table_name in ("photo_fingerprints", "inbox_items"):
+        columns = {column["name"] for column in inspect(engine).get_columns(table_name)}
+        assert "visual_hash" in columns
+    match_columns = {
+        column["name"] for column in inspect(engine).get_columns("inbox_matches")
+    }
+    assert "distance" in match_columns
     engine.dispose()

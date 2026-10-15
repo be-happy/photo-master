@@ -8,6 +8,19 @@ from pillow_heif import register_heif_opener
 register_heif_opener()
 
 SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".heic"}
+_HASH_SIZE = 64
+_HASH_BANDS = 4
+_HASH_BAND_BITS = _HASH_SIZE // _HASH_BANDS
+_VISUAL_ORIENTATIONS = (
+    None,
+    Image.Transpose.ROTATE_90,
+    Image.Transpose.ROTATE_180,
+    Image.Transpose.ROTATE_270,
+    Image.Transpose.FLIP_LEFT_RIGHT,
+    Image.Transpose.FLIP_TOP_BOTTOM,
+    Image.Transpose.TRANSPOSE,
+    Image.Transpose.TRANSVERSE,
+)
 
 
 def _gps_coordinate(value: Any, reference: str) -> float | None:
@@ -62,3 +75,45 @@ def create_thumbnail(source: Path, destination: Path, size: tuple[int, int] = (6
         elif image.mode == "L":
             image = image.convert("RGB")
         image.save(destination, format="JPEG", quality=85, optimize=True)
+
+
+def visual_fingerprint(path: Path) -> str:
+    with Image.open(path) as source:
+        image = ImageOps.exif_transpose(source).convert("L")
+        hashes = []
+        for orientation in _VISUAL_ORIENTATIONS:
+            transformed = image if orientation is None else image.transpose(orientation)
+            oriented = transformed.resize((9, 8), Image.Resampling.LANCZOS)
+            pixels = list(oriented.getdata())
+            value = 0
+            for row in range(8):
+                for column in range(8):
+                    value = (value << 1) | (
+                        pixels[row * 9 + column] > pixels[row * 9 + column + 1]
+                    )
+            hashes.append(value)
+    return ":".join(f"{value:016x}" for value in hashes)
+
+
+def visual_hash_distance(first: str, second: str) -> int:
+    first_hashes = [int(value, 16) for value in first.split(":")]
+    second_hashes = [int(value, 16) for value in second.split(":")]
+    return min(
+        (left ^ right).bit_count()
+        for left in first_hashes
+        for right in second_hashes
+    )
+
+
+def visual_hash_bands(value: str) -> tuple[tuple[int, int], ...]:
+    mask = (1 << _HASH_BAND_BITS) - 1
+    return tuple(
+        sorted(
+            {
+                (band, (fingerprint >> (band * _HASH_BAND_BITS)) & mask)
+                for variant in value.split(":")
+                for fingerprint in (int(variant, 16),)
+                for band in range(_HASH_BANDS)
+            }
+        )
+    )
