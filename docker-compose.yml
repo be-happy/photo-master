@@ -34,6 +34,7 @@ services:
       CONTROL_REDIS_URL: redis://redis:6379/1
       PHOTO_ROOT: /photos
       PHOTO_LIBRARY_SYMLINK_ROOT: ${PHOTO_LIBRARY_SYMLINK_ROOT:-}
+      PHOTO_LIBRARY_SYMLINK_ROOT_2: ${PHOTO_LIBRARY_SYMLINK_ROOT_2:-}
       INBOX_ROOT: /inbox
       TRASH_ROOT: /trash
       PREVIEW_ROOT: /app-data/previews
@@ -44,6 +45,10 @@ services:
       - type: bind
         source: ${PHOTO_LIBRARY_SYMLINK_ROOT:-./data/photos}
         target: ${PHOTO_LIBRARY_SYMLINK_ROOT:-/photo-master-unconfigured-symlink-root}
+        read_only: true
+      - type: bind
+        source: ${PHOTO_LIBRARY_SYMLINK_ROOT_2:-./data/photos}
+        target: ${PHOTO_LIBRARY_SYMLINK_ROOT_2:-/photo-master-unconfigured-symlink-root-2}
         read_only: true
     ports:
       - "127.0.0.1:8000:8000"
@@ -69,6 +74,7 @@ services:
       CONTROL_REDIS_URL: redis://redis:6379/1
       PHOTO_ROOT: /photos
       PHOTO_LIBRARY_SYMLINK_ROOT: ${PHOTO_LIBRARY_SYMLINK_ROOT:-}
+      PHOTO_LIBRARY_SYMLINK_ROOT_2: ${PHOTO_LIBRARY_SYMLINK_ROOT_2:-}
       INBOX_ROOT: /inbox
       PREVIEW_ROOT: /app-data/previews
     volumes:
@@ -76,6 +82,10 @@ services:
       - type: bind
         source: ${PHOTO_LIBRARY_SYMLINK_ROOT:-./data/photos}
         target: ${PHOTO_LIBRARY_SYMLINK_ROOT:-/photo-master-unconfigured-symlink-root}
+        read_only: true
+      - type: bind
+        source: ${PHOTO_LIBRARY_SYMLINK_ROOT_2:-./data/photos}
+        target: ${PHOTO_LIBRARY_SYMLINK_ROOT_2:-/photo-master-unconfigured-symlink-root-2}
         read_only: true
       - ${PHOTO_INBOX_PATH:-./data/inbox}:/inbox:ro
       - ${PHOTO_CACHE_PATH:-./data/cache}:/app-data

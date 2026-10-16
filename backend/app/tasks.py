@@ -193,15 +193,26 @@ def _is_within(path: Path, root: Path) -> bool:
         return False
 
 
+def _external_library_roots() -> tuple[Path, ...]:
+    return tuple(
+        Path(root).resolve()
+        for root in (
+            settings.photo_library_symlink_root,
+            settings.photo_library_symlink_root_2,
+        )
+        if root
+    )
+
+
 def _resolve_library_symlink(
-    link_path: Path, root: Path, external_root: Path | None
+    link_path: Path, root: Path, external_roots: tuple[Path, ...]
 ) -> Path:
     try:
         target = link_path.resolve(strict=True)
     except OSError as error:
         raise OSError(f"Library symlink is unavailable: {link_path}: {error}") from error
-    if not _is_within(target, root) and not (
-        external_root is not None and _is_within(target, external_root)
+    if not _is_within(target, root) and not any(
+        _is_within(target, external_root) for external_root in external_roots
     ):
         raise OSError(
             f"Library symlink target is outside the configured library roots: {link_path}"
@@ -214,11 +225,7 @@ def scan_library(self, scan_id: str, source_id: str) -> None:
     scan_uuid = UUID(scan_id)
     source_uuid = UUID(source_id)
     root = settings.photo_root.resolve()
-    external_root = (
-        Path(settings.photo_library_symlink_root).resolve()
-        if settings.photo_library_symlink_root
-        else None
-    )
+    external_roots = _external_library_roots()
     discovered_jobs = 0
 
     with SessionLocal() as db:
@@ -271,9 +278,9 @@ def scan_library(self, scan_id: str, source_id: str) -> None:
                 if resolved_directory in visited_directories:
                     dirnames[:] = []
                     continue
-                if not _is_within(resolved_directory, root) and not (
-                    external_root is not None
-                    and _is_within(resolved_directory, external_root)
+                if not _is_within(resolved_directory, root) and not any(
+                    _is_within(resolved_directory, external_root)
+                    for external_root in external_roots
                 ):
                     raise OSError(
                         f"Library directory is outside the configured roots: {directory_path}"
@@ -291,7 +298,7 @@ def scan_library(self, scan_id: str, source_id: str) -> None:
                     if is_excluded(relative_child, patterns, is_directory=True):
                         continue
                     if child_path.is_symlink():
-                        target = _resolve_library_symlink(child_path, root, external_root)
+                        target = _resolve_library_symlink(child_path, root, external_roots)
                         if not target.is_dir():
                             raise OSError(f"Library symlink is not a directory: {child_path}")
                         if target in visited_directories:
@@ -301,7 +308,7 @@ def scan_library(self, scan_id: str, source_id: str) -> None:
                 for filename in filenames:
                     path = Path(directory) / filename
                     if path.is_symlink():
-                        target = _resolve_library_symlink(path, root, external_root)
+                        target = _resolve_library_symlink(path, root, external_roots)
                         if target.is_dir():
                             raise OSError(f"Library directory symlink was not traversed: {path}")
                     if path.suffix.lower() not in SUPPORTED_EXTENSIONS:
@@ -440,11 +447,7 @@ def scan_inbox(self, scan_id: str) -> None:
     scan_uuid = UUID(scan_id)
     inbox_root = settings.inbox_root.resolve()
     photo_root = settings.photo_root.resolve()
-    external_root = (
-        Path(settings.photo_library_symlink_root).resolve()
-        if settings.photo_library_symlink_root
-        else None
-    )
+    external_roots = _external_library_roots()
     exact_hashes: dict[str, list[UUID]] = {}
 
     with SessionLocal() as db:
@@ -475,8 +478,9 @@ def scan_inbox(self, scan_id: str) -> None:
                     if relative_path is None or is_excluded(relative_path, patterns):
                         continue
                     path = catalog_path.resolve(strict=True)
-                    if not _is_within(path, photo_root) and not (
-                        external_root is not None and _is_within(path, external_root)
+                    if not _is_within(path, photo_root) and not any(
+                        _is_within(path, external_root)
+                        for external_root in external_roots
                     ):
                         continue
                     stat = path.stat()

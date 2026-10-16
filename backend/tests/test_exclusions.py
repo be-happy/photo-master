@@ -30,6 +30,7 @@ def exclusion_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(main.settings, "photo_root", photo_root)
     monkeypatch.setattr(tasks.settings, "photo_root", photo_root)
     monkeypatch.setattr(tasks.settings, "photo_library_symlink_root", "")
+    monkeypatch.setattr(tasks.settings, "photo_library_symlink_root_2", "")
     with TestClient(main.app) as client:
         yield client, test_session, photo_root
     engine.dispose()
@@ -177,13 +178,21 @@ def test_library_scan_follows_configured_symlink_and_stops_cycles(
     external_root = photo_root.parent / "external-library"
     nested = external_root / "nested"
     nested.mkdir(parents=True)
+    second_external_root = photo_root.parent / "second-external-library"
+    second_external_root.mkdir()
     from PIL import Image
 
     Image.new("RGB", (80, 60), "green").save(nested / "image.jpg")
+    Image.new("RGB", (80, 60), "blue").save(second_external_root / "second.jpg")
     (nested / "back-link").symlink_to(external_root, target_is_directory=True)
     linked_path = photo_root / "2009"
     linked_path.symlink_to(external_root, target_is_directory=True)
+    second_linked_path = photo_root / "2010"
+    second_linked_path.symlink_to(second_external_root, target_is_directory=True)
     monkeypatch.setattr(tasks.settings, "photo_library_symlink_root", str(external_root))
+    monkeypatch.setattr(
+        tasks.settings, "photo_library_symlink_root_2", str(second_external_root)
+    )
     monkeypatch.setattr(tasks.process_photo, "apply_async", lambda *args, **kwargs: None)
 
     with test_session() as db:
@@ -199,11 +208,14 @@ def test_library_scan_follows_configured_symlink_and_stops_cycles(
     tasks.scan_library.run(str(scan_id), str(source_id))
 
     with test_session() as db:
-        photo = db.query(Photo).one()
+        photos = db.query(Photo).order_by(Photo.file_path).all()
         scan = db.get(Scan, scan_id)
-        assert photo.file_path == str(linked_path / "nested" / "image.jpg")
-        assert photo.availability == "available"
-        assert scan.jobs_total == 1
+        assert [photo.file_path for photo in photos] == [
+            str(linked_path / "nested" / "image.jpg"),
+            str(second_linked_path / "second.jpg"),
+        ]
+        assert all(photo.availability == "available" for photo in photos)
+        assert scan.jobs_total == 2
         assert scan.status == "queued"
 
 

@@ -9,6 +9,7 @@ This document tracks completed and planned work. Checked items are complete. See
 - [x] Add a read-only inbox scan, cached exact-file hashes, unreadable-image classification, and side-by-side comparison for byte-identical originals.
 - [x] Add persistent wildcard exclusions shared by library and inbox scans, with scan-time snapshots, safe library missing-file reconciliation, and `.git` excluded by default.
 - [x] Follow configured external directory symlinks in library scans with read-only mounts and cycle protection; treat unavailable or unconfigured links as incomplete scans, and leave inbox scans limited to regular files.
+- [x] Support multiple configured external library symlink roots, each mounted read-only in the API and worker, so libraries can link to separate mounted host volumes.
 
 ## Near term
 

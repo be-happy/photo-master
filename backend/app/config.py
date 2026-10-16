@@ -10,6 +10,7 @@ class Settings(BaseSettings):
     control_redis_url: str = "redis://localhost:6379/1"
     photo_root: Path = Path("./data/photos")
     photo_library_symlink_root: str = ""
+    photo_library_symlink_root_2: str = ""
     inbox_root: Path = Path("./data/inbox")
     trash_root: Path = Path("./data/trash")
     preview_root: Path = Path("./data/cache/previews")

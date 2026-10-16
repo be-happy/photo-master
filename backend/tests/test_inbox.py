@@ -55,6 +55,7 @@ def inbox_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(tasks.settings, "preview_root", preview_root)
     monkeypatch.setattr(tasks.settings, "trash_root", trash_root)
     monkeypatch.setattr(tasks.settings, "photo_library_symlink_root", "")
+    monkeypatch.setattr(tasks.settings, "photo_library_symlink_root_2", "")
     monkeypatch.setattr(main.settings, "preview_root", preview_root)
     monkeypatch.setattr(main.settings, "trash_root", trash_root)
     with TestClient(main.app) as client:
@@ -226,7 +227,7 @@ def test_inbox_matches_originals_found_through_library_symlink(inbox_client) -> 
     link_path.symlink_to(external_root, target_is_directory=True)
     incoming = inbox_root / "copy.jpg"
     incoming.write_bytes(original_path.read_bytes())
-    tasks.settings.photo_library_symlink_root = str(external_root)
+    tasks.settings.photo_library_symlink_root_2 = str(external_root)
 
     with test_session() as db:
         source = Source(root_path=str(photo_root))
