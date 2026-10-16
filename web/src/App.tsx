@@ -183,6 +183,7 @@ function App() {
   const [includeMissing, setIncludeMissing] = useState(false);
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
+  const [skipTrashConfirmation, setSkipTrashConfirmation] = useState(false);
   const [exclusionPatterns, setExclusionPatterns] = useState<string[]>([]);
   const [exclusionDraft, setExclusionDraft] = useState("");
   const [exclusionsOpen, setExclusionsOpen] = useState(false);
@@ -230,6 +231,16 @@ function App() {
       .catch((error: unknown) => {
         setNotice(error instanceof Error ? error.message : "Could not load scan exclusions.");
       });
+  }, []);
+
+  useEffect(() => {
+    try {
+      setSkipTrashConfirmation(
+        window.localStorage.getItem("photo-master.skip-trash-confirmation") === "true",
+      );
+    } catch {
+      setNotice("Could not read the saved Trash confirmation preference.");
+    }
   }, []);
 
   useEffect(() => {
@@ -320,6 +331,7 @@ function App() {
 
   async function moveInboxItemToTrash(item: InboxItem) {
     if (
+      !skipTrashConfirmation &&
       !window.confirm(
         `Move incoming file "${item.relative_path}" to Trash? The matched library original will not be changed.`,
       )
@@ -351,6 +363,43 @@ function App() {
       setBusy(false);
     }
   }
+
+  function updateSkipTrashConfirmation(enabled: boolean) {
+    try {
+      window.localStorage.setItem("photo-master.skip-trash-confirmation", String(enabled));
+      setSkipTrashConfirmation(enabled);
+      setNotice("");
+    } catch {
+      setNotice("Could not save the Trash confirmation preference in this browser.");
+    }
+  }
+
+  useEffect(() => {
+    function handleTrashShortcut(event: KeyboardEvent) {
+      const item = selectedInboxItem;
+      const target = event.target;
+      const editingText =
+        target instanceof HTMLElement &&
+        target.matches("input, textarea, select, [contenteditable='true']");
+      if (
+        !(event.ctrlKey || event.metaKey) ||
+        event.altKey ||
+        event.shiftKey ||
+        event.key.toLowerCase() !== "x" ||
+        editingText ||
+        !item ||
+        (item.status !== "exact_duplicate" && item.status !== "possible_match")
+      ) {
+        return;
+      }
+      event.preventDefault();
+      if (busy || event.repeat) return;
+      void moveInboxItemToTrash(item);
+    }
+
+    window.addEventListener("keydown", handleTrashShortcut);
+    return () => window.removeEventListener("keydown", handleTrashShortcut);
+  }, [selectedInboxItem, busy, skipTrashConfirmation]);
 
   async function toggleWorkers() {
     setBusy(true);
@@ -1014,15 +1063,30 @@ function App() {
             {selectedInboxItem.status === "exact_duplicate" ||
             selectedInboxItem.status === "possible_match" ? (
               <div className="trash-action">
-                <p>Move only this incoming file. The matched library original will remain untouched.</p>
-                <button
-                  className="button primary"
-                  type="button"
-                  onClick={() => void moveInboxItemToTrash(selectedInboxItem)}
-                  disabled={busy}
-                >
-                  Move incoming file to Trash
-                </button>
+                <div>
+                  <p>Move only this incoming file. The matched library original will remain untouched.</p>
+                  <label className="trash-confirmation-option">
+                    <input
+                      type="checkbox"
+                      checked={skipTrashConfirmation}
+                      onChange={(event) =>
+                        updateSkipTrashConfirmation(event.target.checked)
+                      }
+                    />
+                    <span>Skip confirmation next time (remember in this browser)</span>
+                  </label>
+                </div>
+                <div className="trash-action-controls">
+                  <button
+                    className="button primary"
+                    type="button"
+                    onClick={() => void moveInboxItemToTrash(selectedInboxItem)}
+                    disabled={busy}
+                  >
+                    Move incoming file to Trash
+                  </button>
+                  <span className="trash-shortcut-hint">Ctrl+X / ⌘X</span>
+                </div>
               </div>
             ) : null}
           </section>
