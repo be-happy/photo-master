@@ -123,15 +123,17 @@ def _safe_file_path(root: Path, relative_path: str, *, create_parents: bool) -> 
     parent = root
     for part in parts[:-1]:
         parent = parent / part
-        if parent.is_symlink():
-            raise ValueError("Refusing to move files through a symbolic link")
-        if parent.exists():
-            if not parent.is_dir():
-                raise ValueError("A path component is not a directory")
-        elif create_parents:
+        try:
+            parent_stat = parent.lstat()
+        except FileNotFoundError:
+            if not create_parents:
+                raise FileNotFoundError("The file's parent folder no longer exists") from None
             parent.mkdir()
-        else:
-            raise FileNotFoundError("The file's parent folder no longer exists")
+            parent_stat = parent.lstat()
+        if stat.S_ISLNK(parent_stat.st_mode):
+            raise ValueError("Refusing to move files through a symbolic link")
+        if not stat.S_ISDIR(parent_stat.st_mode):
+            raise ValueError("A path component is not a directory")
         if parent.resolve(strict=True) != parent:
             raise ValueError("Refusing to move files through a symbolic link")
     return parent / parts[-1]
@@ -518,15 +520,52 @@ def list_trash(
     offset: int = Query(default=0, ge=0),
 ) -> list[TrashItemResult]:
     with SessionLocal() as db:
+        try:
+            trash_root = settings.trash_root.resolve(strict=True)
+            if not trash_root.is_dir():
+                raise NotADirectoryError(f"Trash folder is unavailable: {trash_root}")
+        except OSError as error:
+            raise HTTPException(
+                status_code=503,
+                detail=f"Could not inspect Trash folder: {error}",
+            ) from error
+
         rows = db.execute(
             select(InboxFileAction, InboxItem)
             .join(InboxItem, InboxItem.id == InboxFileAction.inbox_item_id)
             .where(InboxFileAction.status == "trashed")
             .order_by(InboxFileAction.created_at.desc())
-            .offset(offset)
-            .limit(limit)
         ).all()
-        return [_trash_result(action, item) for action, item in rows]
+        active_rows: list[tuple[InboxFileAction, InboxItem]] = []
+        changed = False
+        for action, item in rows:
+            try:
+                path = _safe_file_path(
+                    trash_root, action.relative_path, create_parents=False
+                )
+                path_stat = path.lstat()
+            except FileNotFoundError:
+                action.status = "removed"
+                action.error = None
+                changed = True
+                continue
+            except (OSError, ValueError) as error:
+                raise HTTPException(
+                    status_code=503,
+                    detail=f"Could not inspect trashed file {action.relative_path}: {error}",
+                ) from error
+            if not stat.S_ISREG(path_stat.st_mode):
+                action.status = "removed"
+                action.error = None
+                changed = True
+                continue
+            active_rows.append((action, item))
+        if changed:
+            db.commit()
+        return [
+            _trash_result(action, item)
+            for action, item in active_rows[offset : offset + limit]
+        ]
 
 
 @app.post("/api/trash/{action_id}/restore", response_model=TrashItemResult)

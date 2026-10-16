@@ -393,3 +393,81 @@ def test_trash_rejects_unmatched_inbox_files_and_path_traversal(inbox_client) ->
     assert client.post(f"/api/inbox/items/{unsafe_id}/trash").status_code == 400
     assert outside.read_bytes() == b"leave this file alone"
     assert not main.settings.trash_root.exists() or list(main.settings.trash_root.iterdir()) == []
+
+
+def test_trash_refresh_marks_manually_removed_files(inbox_client) -> None:
+    client, test_session, _, _ = inbox_client
+    trashed_file = main.settings.trash_root / "trip" / "removed.jpg"
+    trashed_file.parent.mkdir(parents=True)
+    trashed_file.write_bytes(b"moved file")
+    with test_session() as db:
+        scan = InboxScan(status="completed")
+        db.add(scan)
+        db.flush()
+        item = InboxItem(
+            scan_id=scan.id,
+            relative_path="trip/removed.jpg",
+            file_name="removed.jpg",
+            status="possible_match",
+        )
+        db.add(item)
+        db.flush()
+        action = InboxFileAction(
+            inbox_item_id=item.id,
+            relative_path="trip/removed.jpg",
+            status="trashed",
+        )
+        db.add(action)
+        db.commit()
+        action_id = action.id
+
+    visible_trash = client.get("/api/trash")
+    assert visible_trash.status_code == 200
+    assert [entry["action_id"] for entry in visible_trash.json()] == [str(action_id)]
+
+    trashed_file.unlink()
+    refreshed_trash = client.get("/api/trash")
+
+    assert refreshed_trash.status_code == 200
+    assert refreshed_trash.json() == []
+    with test_session() as db:
+        assert db.get(InboxFileAction, action_id).status == "removed"
+    assert client.post(f"/api/trash/{action_id}/restore").status_code == 409
+
+
+def test_trash_refresh_keeps_records_when_parent_path_is_unsafe(inbox_client) -> None:
+    client, test_session, _, _ = inbox_client
+    trash_root = main.settings.trash_root
+    trash_root.mkdir()
+    external_directory = trash_root.parent / "external-trash"
+    external_directory.mkdir()
+    external_file = external_directory / "kept.jpg"
+    external_file.write_bytes(b"outside trash")
+    (trash_root / "linked").symlink_to(external_directory, target_is_directory=True)
+    with test_session() as db:
+        scan = InboxScan(status="completed")
+        db.add(scan)
+        db.flush()
+        item = InboxItem(
+            scan_id=scan.id,
+            relative_path="linked/kept.jpg",
+            file_name="kept.jpg",
+            status="possible_match",
+        )
+        db.add(item)
+        db.flush()
+        action = InboxFileAction(
+            inbox_item_id=item.id,
+            relative_path="linked/kept.jpg",
+            status="trashed",
+        )
+        db.add(action)
+        db.commit()
+        action_id = action.id
+
+    response = client.get("/api/trash")
+
+    assert response.status_code == 503
+    with test_session() as db:
+        assert db.get(InboxFileAction, action_id).status == "trashed"
+    assert external_file.read_bytes() == b"outside trash"

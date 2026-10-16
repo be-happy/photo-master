@@ -21,6 +21,7 @@ This document tracks completed and planned work. Checked items are complete. See
 - [ ] Shard thumbnail files into UUID-prefix subdirectories to avoid a flat directory for large catalogs.
 - [x] Add a reviewed-inbox action to move the incoming file to `data/trash` while leaving matched library originals untouched; preserve relative paths, prevent overwrites, record actions, and support restore.
 - [x] Add a remembered skip-confirmation option and contextual Ctrl+X/Cmd+X shortcut for moving the open reviewed inbox candidate to Trash.
+- [x] Reconcile recorded Trash actions against files on disk whenever the Trash API is refreshed, so manual removals update the Trash list and badge on the next UI poll.
 - [ ] Refine scan progress, search and preview details, error reporting, and responsive layout based on use.
 
 ## Before regular use
