@@ -63,8 +63,16 @@ def inbox_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     engine.dispose()
 
 
-def test_inbox_scan_classifies_exact_unmatched_and_damaged_files(inbox_client) -> None:
+def test_inbox_scan_classifies_exact_unmatched_and_damaged_files(
+    inbox_client, monkeypatch
+) -> None:
     client, test_session, photo_root, inbox_root = inbox_client
+    progress_updates = []
+    monkeypatch.setattr(
+        tasks,
+        "_update_active_task",
+        lambda _task_id, _task, **updates: progress_updates.append(updates),
+    )
     original = photo_root / "original.jpg"
     _visual_fixture().save(original, quality=95)
     original_bytes = original.read_bytes()
@@ -123,6 +131,23 @@ def test_inbox_scan_classifies_exact_unmatched_and_damaged_files(inbox_client) -
         assert visual_match.photo_id == photo.id
         assert visual_match.match_type == "visual"
         assert visual_match.distance <= 3
+
+    assert any(
+        update.get("current_path", "").startswith(str(inbox_root))
+        for update in progress_updates
+    )
+    catalog_progress = next(
+        update
+        for update in progress_updates
+        if "inbox_catalog_photos_total" in update
+        and update["inbox_catalog_photos_checked"] == 1
+    )
+    assert catalog_progress["inbox_catalog_photos_total"] == 1
+    assert progress_updates[-1]["inbox_items_checked"] == 4
+    assert progress_updates[-1]["inbox_exact_matches"] == 1
+    assert progress_updates[-1]["inbox_possible_matches"] == 1
+    assert progress_updates[-1]["inbox_unmatched"] == 1
+    assert progress_updates[-1]["inbox_damaged"] == 1
 
     response = client.get("/api/inbox")
     assert response.status_code == 200

@@ -114,15 +114,20 @@ def _record_active_task(task_id: str, task, **_: object) -> None:
 
 
 def _set_active_task_stage(task_id: str, task, stage: str) -> None:
+    _update_active_task(task_id, task, stage=stage)
+
+
+def _update_active_task(task_id: str, task, **updates: str | int) -> None:
     hostname = task.request.hostname
     if not hostname:
         return
     try:
         key = _active_task_key(hostname, task_id)
         if control_redis.hget(key, "task_id") == task_id:
-            control_redis.hset(key, "stage", stage)
+            control_redis.hset(key, mapping=updates)
+            control_redis.expire(key, 4 * 60 * 60)
     except Exception:
-        logger.exception("Could not update stage for active task %s", task_id)
+        logger.exception("Could not update active task %s", task_id)
 
 
 @task_postrun.connect
@@ -346,6 +351,13 @@ def scan_library(self, scan_id: str, source_id: str) -> None:
                     if is_excluded(relative_path, patterns):
                         continue
                     discovered_files += 1
+                    _update_active_task(
+                        self.request.id or scan_id,
+                        self,
+                        current_path=str(path),
+                        library_files_discovered=discovered_files,
+                        library_jobs_queued=discovered_jobs,
+                    )
                     stat = path.stat()
                     modified_at = datetime.fromtimestamp(stat.st_mtime, timezone.utc)
                     photo = db.scalar(
@@ -405,6 +417,13 @@ def scan_library(self, scan_id: str, source_id: str) -> None:
 
             _set_active_task_stage(
                 self.request.id or scan_id, self, "Reconciling missing photos"
+            )
+            _update_active_task(
+                self.request.id or scan_id,
+                self,
+                current_path="",
+                library_files_discovered=discovered_files,
+                library_jobs_queued=discovered_jobs,
             )
             source.last_scan_at = utc_now()
             for photo in previous_photos:
@@ -504,7 +523,21 @@ def scan_inbox(self, scan_id: str) -> None:
                 fingerprint.photo_id: fingerprint
                 for fingerprint in db.scalars(select(PhotoFingerprint)).all()
             }
+            _update_active_task(
+                self.request.id or scan_id,
+                self,
+                current_path="",
+                inbox_catalog_photos_checked=0,
+                inbox_catalog_photos_total=len(photos),
+            )
             for index, photo in enumerate(photos, start=1):
+                _update_active_task(
+                    self.request.id or scan_id,
+                    self,
+                    current_path=photo.file_path,
+                    inbox_catalog_photos_checked=index - 1,
+                    inbox_catalog_photos_total=len(photos),
+                )
                 catalog_path = Path(photo.file_path)
                 try:
                     relative_path = _relative_catalog_path(str(catalog_path), photo_root)
@@ -565,6 +598,13 @@ def scan_inbox(self, scan_id: str) -> None:
                 except (OSError, ValueError):
                     continue
             db.commit()
+            _update_active_task(
+                self.request.id or scan_id,
+                self,
+                current_path="",
+                inbox_catalog_photos_checked=len(photos),
+                inbox_catalog_photos_total=len(photos),
+            )
         except Exception as error:
             with SessionLocal() as failed_db:
                 failed_scan = failed_db.get(InboxScan, scan_uuid)
@@ -587,6 +627,16 @@ def scan_inbox(self, scan_id: str) -> None:
     }
     try:
         _set_active_task_stage(self.request.id or scan_id, self, "Scanning inbox files")
+        _update_active_task(
+            self.request.id or scan_id,
+            self,
+            current_path="",
+            inbox_items_checked=0,
+            inbox_exact_matches=0,
+            inbox_possible_matches=0,
+            inbox_unmatched=0,
+            inbox_damaged=0,
+        )
         with SessionLocal() as db:
             scan = db.get(InboxScan, scan_uuid)
             if scan is None:
@@ -616,6 +666,16 @@ def scan_inbox(self, scan_id: str) -> None:
                     relative_path = path.relative_to(inbox_root).as_posix()
                     if is_excluded(relative_path, patterns):
                         continue
+                    _update_active_task(
+                        self.request.id or scan_id,
+                        self,
+                        current_path=str(path),
+                        inbox_items_checked=counts["total_items"],
+                        inbox_exact_matches=counts["exact_matches"],
+                        inbox_possible_matches=counts["possible_matches"],
+                        inbox_unmatched=counts["unmatched"],
+                        inbox_damaged=counts["damaged"],
+                    )
                     item = db.scalar(
                         select(InboxItem).where(InboxItem.relative_path == relative_path)
                     )
@@ -748,6 +808,16 @@ def scan_inbox(self, scan_id: str) -> None:
                         scan.damaged = counts["damaged"]
                         db.commit()
 
+            _update_active_task(
+                self.request.id or scan_id,
+                self,
+                current_path="",
+                inbox_items_checked=counts["total_items"],
+                inbox_exact_matches=counts["exact_matches"],
+                inbox_possible_matches=counts["possible_matches"],
+                inbox_unmatched=counts["unmatched"],
+                inbox_damaged=counts["damaged"],
+            )
             scan.total_items = counts["total_items"]
             scan.exact_matches = counts["exact_matches"]
             scan.unmatched = counts["unmatched"]

@@ -37,6 +37,10 @@ This document tracks completed and planned work. Checked items are complete. See
   - Show scan progress (completed versus total photos) where it can be determined reliably.
   - Make offline workers and stale active-task telemetry visibly distinct; clear active details when a task finishes.
   - Update the view using the existing polling cadence, avoid estimated completion times, and cover concurrent telemetry, formatting, and cleanup with tests.
+- [x] Show detailed progress for active library and Inbox scans:
+  - Report each scan's substage and current file path, plus live counters for discovered/queued library photos and Inbox images checked by match outcome.
+  - Show catalog-fingerprint preparation progress against the known catalog count; do not add an extra filesystem pass merely to estimate Inbox totals.
+  - Distinguish scan traversal/reconciliation from photo-processing job completion, batch transient counters while keeping the current path fresh, and show no ETA.
 - [ ] Refine scan progress, search and preview details, error reporting, and responsive layout based on use.
 
 ## Before regular use

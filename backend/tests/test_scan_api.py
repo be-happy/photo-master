@@ -272,6 +272,11 @@ def test_worker_task_telemetry_stage_updates_and_clears(monkeypatch) -> None:
 
     tasks._set_active_task_stage("task-1", active_task, "Generating preview")
     assert fake_redis.values[first_key]["stage"] == "Generating preview"
+    tasks._update_active_task(
+        "task-1", active_task, current_path="/photos/current.jpg", library_files_discovered=7
+    )
+    assert fake_redis.values[first_key]["current_path"] == "/photos/current.jpg"
+    assert fake_redis.values[first_key]["library_files_discovered"] == 7
     tasks._set_active_task_stage("task-2", active_task, "Stale task")
     assert fake_redis.values[first_key]["stage"] == "Generating preview"
 
@@ -299,13 +304,24 @@ def test_worker_activity_reports_concurrent_tasks(test_client, monkeypatch) -> N
             "task_name": "app.process_photo",
             "started_at": started_at,
             "stage": "Reading photo metadata",
+            "current_path": "/photos/current.jpg",
+            "library_files_discovered": "321",
+            "library_jobs_queued": "42",
         },
         "workers:active:worker-one:task-2": {
             "task_id": "task-2",
-            "task_name": "app.scan_library",
+            "task_name": "app.scan_inbox",
             "started_at": started_at,
-            "stage": "Scanning library files",
+            "stage": "Scanning inbox files",
             "scan_id": str(uuid4()),
+            "current_path": "/inbox/in-progress.jpg",
+            "inbox_catalog_photos_checked": "125",
+            "inbox_catalog_photos_total": "900",
+            "inbox_items_checked": "36",
+            "inbox_exact_matches": "12",
+            "inbox_possible_matches": "7",
+            "inbox_unmatched": "15",
+            "inbox_damaged": "2",
         },
     }
 
@@ -332,10 +348,20 @@ def test_worker_activity_reports_concurrent_tasks(test_client, monkeypatch) -> N
     assert response.status_code == 200
     tasks_reported = response.json()["workers"][0]["active_tasks"]
     assert {task["task_id"] for task in tasks_reported} == {"task-1", "task-2"}
-    assert {task["task_name"] for task in tasks_reported} == {
-        "app.process_photo",
-        "app.scan_library",
-    }
+    tasks_by_id = {task["task_id"]: task for task in tasks_reported}
+    assert tasks_by_id["task-1"]["active_photo_path"] == "/photos/current.jpg"
+    assert tasks_by_id["task-1"]["active_library_files_discovered"] == 321
+    assert tasks_by_id["task-1"]["active_library_jobs_queued"] == 42
+    inbox_task = tasks_by_id["task-2"]
+    assert inbox_task["task_name"] == "app.scan_inbox"
+    assert inbox_task["active_photo_path"] == "/inbox/in-progress.jpg"
+    assert inbox_task["active_inbox_catalog_photos_checked"] == 125
+    assert inbox_task["active_inbox_catalog_photos_total"] == 900
+    assert inbox_task["active_inbox_items_checked"] == 36
+    assert inbox_task["active_inbox_exact_matches"] == 12
+    assert inbox_task["active_inbox_possible_matches"] == 7
+    assert inbox_task["active_inbox_unmatched"] == 15
+    assert inbox_task["active_inbox_damaged"] == 2
 
 
 def test_worker_activity_includes_library_scan_progress(test_client, monkeypatch) -> None:

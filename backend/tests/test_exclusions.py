@@ -64,7 +64,9 @@ def test_scan_start_snapshots_shared_exclusions(exclusion_app, monkeypatch) -> N
         }
 
 
-def test_git_is_excluded_by_default_from_library_and_inbox(exclusion_app, monkeypatch) -> None:
+def test_git_is_excluded_by_default_from_library_and_inbox(
+    exclusion_app, monkeypatch
+) -> None:
     client, test_session, photo_root = exclusion_app
     monkeypatch.setattr(main.scan_library, "apply_async", lambda args: None)
     monkeypatch.setattr(main.scan_inbox, "apply_async", lambda args: None)
@@ -90,6 +92,12 @@ def test_git_is_excluded_by_default_from_library_and_inbox(exclusion_app, monkey
     visible_dir.mkdir()
     Image.new("RGB", (80, 60), "white").save(visible_dir / "visible.jpg")
     monkeypatch.setattr(tasks.process_photo, "apply_async", lambda *args, **kwargs: None)
+    progress_updates = []
+    monkeypatch.setattr(
+        tasks,
+        "_update_active_task",
+        lambda _task_id, _task, **updates: progress_updates.append(updates),
+    )
 
     with test_session() as db:
         scan = db.get(Scan, UUID(library_response.json()["id"]))
@@ -100,6 +108,13 @@ def test_git_is_excluded_by_default_from_library_and_inbox(exclusion_app, monkey
 
     with test_session() as db:
         assert [photo.file_name for photo in db.query(Photo).all()] == ["visible.jpg"]
+    assert any(
+        update.get("current_path") == str(visible_dir / "visible.jpg")
+        and update.get("library_files_discovered") == 1
+        for update in progress_updates
+    )
+    assert progress_updates[-1]["library_jobs_queued"] == 1
+    assert progress_updates[-1]["library_files_discovered"] == 1
 
 
 def test_library_excluded_photo_is_not_marked_missing(exclusion_app) -> None:

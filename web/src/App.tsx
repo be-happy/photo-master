@@ -42,6 +42,15 @@ type WorkerState = {
       active_scan_status: string | null;
       active_scan_jobs_finished: number | null;
       active_scan_jobs_total: number | null;
+      active_library_files_discovered: number | null;
+      active_library_jobs_queued: number | null;
+      active_inbox_catalog_photos_checked: number | null;
+      active_inbox_catalog_photos_total: number | null;
+      active_inbox_items_checked: number | null;
+      active_inbox_exact_matches: number | null;
+      active_inbox_possible_matches: number | null;
+      active_inbox_unmatched: number | null;
+      active_inbox_damaged: number | null;
     }[];
   }[];
   recent_jobs: {
@@ -764,10 +773,37 @@ function App() {
                             Library scan: {task.active_scan_status.replaceAll("_", " ")}
                             {task.active_scan_jobs_total
                               ? ` · ${task.active_scan_jobs_finished ?? 0}/${task.active_scan_jobs_total} photo jobs finished`
-                              : " · discovering photos"}
+                              : task.active_library_files_discovered
+                                ? " · no new photo jobs queued"
+                                : " · discovering photos"}
                           </p>
                         )}
-                        {task.active_photo_path && <code>{task.active_photo_path}</code>}
+                        {(task.active_library_files_discovered !== null ||
+                          task.active_library_jobs_queued !== null) && (
+                          <p>
+                            Library photos discovered: {task.active_library_files_discovered ?? 0}
+                            {" · "}photo jobs queued: {task.active_library_jobs_queued ?? 0}
+                          </p>
+                        )}
+                        {task.active_inbox_catalog_photos_total !== null && (
+                          <p>
+                            Catalog fingerprints checked:{" "}
+                            {task.active_inbox_catalog_photos_checked ?? 0}/
+                            {task.active_inbox_catalog_photos_total}
+                          </p>
+                        )}
+                        {task.active_inbox_items_checked !== null && (
+                          <p>
+                            Inbox images checked: {task.active_inbox_items_checked}
+                            {" · "}exact: {task.active_inbox_exact_matches ?? 0}
+                            {" · "}possible: {task.active_inbox_possible_matches ?? 0}
+                            {" · "}unmatched: {task.active_inbox_unmatched ?? 0}
+                            {" · "}damaged: {task.active_inbox_damaged ?? 0}
+                          </p>
+                        )}
+                        {task.active_photo_path && (
+                          <p>Current file: <code>{task.active_photo_path}</code></p>
+                        )}
                         {!worker.online && (
                           <p className="worker-stale-label">
                             This activity may be stale; no heartbeat has arrived recently.

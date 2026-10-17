@@ -40,6 +40,15 @@ class WorkerTaskInfo(BaseModel):
     active_scan_status: str | None
     active_scan_jobs_finished: int | None
     active_scan_jobs_total: int | None
+    active_library_files_discovered: int | None
+    active_library_jobs_queued: int | None
+    active_inbox_catalog_photos_checked: int | None
+    active_inbox_catalog_photos_total: int | None
+    active_inbox_items_checked: int | None
+    active_inbox_exact_matches: int | None
+    active_inbox_possible_matches: int | None
+    active_inbox_unmatched: int | None
+    active_inbox_damaged: int | None
 
 
 class WorkerInfo(BaseModel):

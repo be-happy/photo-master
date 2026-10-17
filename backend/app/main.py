@@ -791,19 +791,25 @@ def worker_state() -> WorkerState:
             job_details = active_job_details.get(active_task_id)
             scan_progress = active_scan_progress.get(active.get("scan_id", ""))
             if job_details:
-                active_photo_path, jobs_finished, jobs_total, scan_status = job_details
+                job_photo_path, jobs_finished, jobs_total, scan_status = job_details
             elif scan_progress:
-                active_photo_path = None
+                job_photo_path = None
                 jobs_finished, jobs_total, scan_status = scan_progress
             else:
-                active_photo_path = None
+                job_photo_path = None
                 jobs_finished = jobs_total = scan_status = None
+            active_photo_path = active.get("current_path") or job_photo_path
             try:
                 active_started_at = datetime.fromisoformat(active["started_at"])
                 if active_started_at.tzinfo is None:
                     active_started_at = active_started_at.replace(tzinfo=timezone.utc)
             except (KeyError, ValueError):
                 active_started_at = None
+
+            def active_count(name: str) -> int | None:
+                value = active.get(name)
+                return int(value) if value and value.isdecimal() else None
+
             task_results.append(
                 WorkerTaskInfo(
                     task_id=active_task_id,
@@ -814,6 +820,23 @@ def worker_state() -> WorkerState:
                     active_scan_status=scan_status,
                     active_scan_jobs_finished=jobs_finished,
                     active_scan_jobs_total=jobs_total,
+                    active_library_files_discovered=active_count(
+                        "library_files_discovered"
+                    ),
+                    active_library_jobs_queued=active_count("library_jobs_queued"),
+                    active_inbox_catalog_photos_checked=active_count(
+                        "inbox_catalog_photos_checked"
+                    ),
+                    active_inbox_catalog_photos_total=active_count(
+                        "inbox_catalog_photos_total"
+                    ),
+                    active_inbox_items_checked=active_count("inbox_items_checked"),
+                    active_inbox_exact_matches=active_count("inbox_exact_matches"),
+                    active_inbox_possible_matches=active_count(
+                        "inbox_possible_matches"
+                    ),
+                    active_inbox_unmatched=active_count("inbox_unmatched"),
+                    active_inbox_damaged=active_count("inbox_damaged"),
                 )
             )
         workers.append(
