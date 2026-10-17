@@ -1,4 +1,4 @@
-import { FormEvent, useCallback, useEffect, useState } from "react";
+import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 
 type Photo = {
   id: string;
@@ -88,6 +88,19 @@ type LibraryReport = {
   by_camera: ReportBucket[];
   by_location: ReportBucket[];
   by_file_type: ReportBucket[];
+};
+
+type LibraryFilters = {
+  query: string;
+  camera: string;
+  cameraBucket: string;
+  dateFrom: string;
+  dateTo: string;
+  captureDateUnknown: boolean;
+  rootFolder: string;
+  fileType: string;
+  gps: "" | "present" | "missing";
+  includeMissing: boolean;
 };
 
 type UnsupportedFileBucket = {
@@ -207,7 +220,17 @@ function formatElapsed(startedAt: string): string {
   return `${hours}h ${minutes % 60}m`;
 }
 
-function ReportTable({ title, buckets }: { title: string; buckets: ReportBucket[] }) {
+function ReportTable({
+  title,
+  buckets,
+  onSelect,
+  disabled,
+}: {
+  title: string;
+  buckets: ReportBucket[];
+  onSelect: (bucket: ReportBucket) => void;
+  disabled: boolean;
+}) {
   return (
     <section className="report-card">
       <h3>{title}</h3>
@@ -216,11 +239,18 @@ function ReportTable({ title, buckets }: { title: string; buckets: ReportBucket[
       ) : (
         <div className="report-table">
           {buckets.map((bucket) => (
-            <div className="report-row" key={bucket.name}>
+            <button
+              className="report-row report-bucket-button"
+              key={bucket.name}
+              type="button"
+              disabled={disabled}
+              aria-label={`Show ${bucket.photos.toLocaleString()} photos for ${bucket.name} in Library`}
+              onClick={() => onSelect(bucket)}
+            >
               <strong title={bucket.name}>{bucket.name}</strong>
               <span>{bucket.photos.toLocaleString()} photos</span>
               <span>{formatBytes(bucket.bytes)}</span>
-            </div>
+            </button>
           ))}
         </div>
       )}
@@ -230,7 +260,8 @@ function ReportTable({ title, buckets }: { title: string; buckets: ReportBucket[
 
 function App() {
   const [photos, setPhotos] = useState<Photo[]>([]);
-  const [photosLoaded, setPhotosLoaded] = useState(false);
+  const photosLoaded = useRef(false);
+  const lastPhotoQuery = useRef("include_missing=false");
   const [inbox, setInbox] = useState<InboxState>({ scan: null, items: [] });
   const [trash, setTrash] = useState<TrashItem[]>([]);
   const [activeView, setActiveView] = useState<"library" | "inbox" | "trash" | "activity" | "report">("library");
@@ -255,8 +286,13 @@ function App() {
   const [inboxReviewSession, setInboxReviewSession] = useState<InboxReviewSession | null>(null);
   const [query, setQuery] = useState("");
   const [camera, setCamera] = useState("");
+  const [cameraBucket, setCameraBucket] = useState("");
   const [dateFrom, setDateFrom] = useState("");
   const [dateTo, setDateTo] = useState("");
+  const [captureDateUnknown, setCaptureDateUnknown] = useState(false);
+  const [rootFolder, setRootFolder] = useState("");
+  const [fileType, setFileType] = useState("");
+  const [gps, setGps] = useState<"" | "present" | "missing">("");
   const [includeMissing, setIncludeMissing] = useState(false);
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
@@ -269,8 +305,8 @@ function App() {
   const refresh = useCallback(async (loadPhotos = true) => {
     try {
       const [photoResult, inboxResult, trashResult, scanResult, workerResult, libraryResult] = await Promise.all([
-        loadPhotos || !photosLoaded
-          ? api<Photo[]>(`/photos?include_missing=${includeMissing}`)
+        loadPhotos || !photosLoaded.current
+          ? api<Photo[]>(`/photos?${lastPhotoQuery.current}`)
           : Promise.resolve(null),
         api<InboxState>("/inbox"),
         api<TrashItem[]>("/trash"),
@@ -280,7 +316,7 @@ function App() {
       ]);
       if (photoResult !== null) {
         setPhotos(photoResult);
-        setPhotosLoaded(true);
+        photosLoaded.current = true;
       }
       setInbox(inboxResult);
       setTrash(trashResult);
@@ -291,7 +327,7 @@ function App() {
     } catch (error) {
       setNotice(error instanceof Error ? error.message : "Could not load the catalog.");
     }
-  }, [includeMissing, photosLoaded]);
+  }, []);
 
   useEffect(() => {
     void refresh();
@@ -401,23 +437,129 @@ function App() {
     }
   }
 
-  async function search(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const params = new URLSearchParams({ include_missing: String(includeMissing) });
-    if (query) params.set("q", query);
-    if (camera) params.set("camera", camera);
-    if (dateFrom) params.set("date_from", dateFrom);
-    if (dateTo) params.set("date_to", dateTo);
+  async function loadLibraryFilters(filters: LibraryFilters) {
+    const params = new URLSearchParams({
+      include_missing: String(filters.includeMissing),
+    });
+    if (filters.query) params.set("q", filters.query);
+    if (filters.cameraBucket) {
+      params.set("camera_bucket", filters.cameraBucket);
+    } else if (filters.camera) {
+      params.set("camera", filters.camera);
+    }
+    if (filters.dateFrom) params.set("date_from", filters.dateFrom);
+    if (filters.dateTo) params.set("date_to", filters.dateTo);
+    if (filters.captureDateUnknown) params.set("capture_date_unknown", "true");
+    if (filters.rootFolder) params.set("root_folder", filters.rootFolder);
+    if (filters.fileType) params.set("file_type", filters.fileType);
+    if (filters.gps) params.set("gps", filters.gps);
+    lastPhotoQuery.current = params.toString();
     setBusy(true);
     try {
       setPhotos(await api<Photo[]>(`/photos?${params.toString()}`));
-      setPhotosLoaded(true);
+      photosLoaded.current = true;
       setNotice("");
     } catch (error) {
-      setNotice(error instanceof Error ? error.message : "Search failed.");
+      setNotice(error instanceof Error ? error.message : "Could not load Library results.");
     } finally {
       setBusy(false);
     }
+  }
+
+  async function search(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    await loadLibraryFilters({
+      query,
+      camera,
+      cameraBucket,
+      dateFrom,
+      dateTo,
+      captureDateUnknown,
+      rootFolder,
+      fileType,
+      gps,
+      includeMissing,
+    });
+  }
+
+  function openReportBucket(
+    category: "root_folder" | "year" | "year_month" | "camera" | "gps" | "file_type",
+    value: string,
+  ) {
+    const filters: LibraryFilters = {
+      query: "",
+      camera: "",
+      cameraBucket: "",
+      dateFrom: "",
+      dateTo: "",
+      captureDateUnknown: false,
+      rootFolder: "",
+      fileType: "",
+      gps: "",
+      includeMissing: true,
+    };
+    if (category === "root_folder") {
+      filters.rootFolder = value;
+    } else if (category === "year" || category === "year_month") {
+      if (value === "Unknown") {
+        filters.captureDateUnknown = true;
+      } else if (category === "year") {
+        filters.dateFrom = `${value}-01-01`;
+        filters.dateTo = `${value}-12-31`;
+      } else {
+        const [yearText, monthText] = value.split("-");
+        const year = Number(yearText);
+        const month = Number(monthText);
+        const monthEnd = new Date(Date.UTC(year, month, 0)).getUTCDate();
+        filters.dateFrom = `${yearText}-${monthText}-01`;
+        filters.dateTo = `${yearText}-${monthText}-${String(monthEnd).padStart(2, "0")}`;
+      }
+    } else if (category === "camera") {
+      filters.cameraBucket = value;
+    } else if (category === "gps") {
+      filters.gps = value === "GPS present" ? "present" : "missing";
+    } else {
+      filters.fileType = value;
+    }
+
+    setQuery(filters.query);
+    setCamera(filters.camera);
+    setCameraBucket(filters.cameraBucket);
+    setDateFrom(filters.dateFrom);
+    setDateTo(filters.dateTo);
+    setCaptureDateUnknown(filters.captureDateUnknown);
+    setRootFolder(filters.rootFolder);
+    setFileType(filters.fileType);
+    setGps(filters.gps);
+    setIncludeMissing(filters.includeMissing);
+    setActiveView("library");
+    void loadLibraryFilters(filters);
+  }
+
+  function clearLibraryFilters() {
+    const filters: LibraryFilters = {
+      query: "",
+      camera: "",
+      cameraBucket: "",
+      dateFrom: "",
+      dateTo: "",
+      captureDateUnknown: false,
+      rootFolder: "",
+      fileType: "",
+      gps: "",
+      includeMissing: false,
+    };
+    setQuery(filters.query);
+    setCamera(filters.camera);
+    setCameraBucket(filters.cameraBucket);
+    setDateFrom(filters.dateFrom);
+    setDateTo(filters.dateTo);
+    setCaptureDateUnknown(filters.captureDateUnknown);
+    setRootFolder(filters.rootFolder);
+    setFileType(filters.fileType);
+    setGps(filters.gps);
+    setIncludeMissing(filters.includeMissing);
+    void loadLibraryFilters(filters);
   }
 
   async function startScan() {
@@ -952,12 +1094,42 @@ function App() {
                 <div><strong>{formatBytes(report.total_bytes)}</strong><span>total file size</span></div>
               </div>
               <div className="report-grid">
-                <ReportTable title="Top-level folder" buckets={report.by_root_folder} />
-                <ReportTable title="Capture year" buckets={report.by_year} />
-                <ReportTable title="Capture year-month" buckets={report.by_year_month} />
-                <ReportTable title="Camera" buckets={report.by_camera} />
-                <ReportTable title="Location" buckets={report.by_location} />
-                <ReportTable title="File type" buckets={report.by_file_type} />
+                <ReportTable
+                  title="Top-level folder"
+                  buckets={report.by_root_folder}
+                  disabled={busy}
+                  onSelect={(bucket) => openReportBucket("root_folder", bucket.name)}
+                />
+                <ReportTable
+                  title="Capture year"
+                  buckets={report.by_year}
+                  disabled={busy}
+                  onSelect={(bucket) => openReportBucket("year", bucket.name)}
+                />
+                <ReportTable
+                  title="Capture year-month"
+                  buckets={report.by_year_month}
+                  disabled={busy}
+                  onSelect={(bucket) => openReportBucket("year_month", bucket.name)}
+                />
+                <ReportTable
+                  title="Camera"
+                  buckets={report.by_camera}
+                  disabled={busy}
+                  onSelect={(bucket) => openReportBucket("camera", bucket.name)}
+                />
+                <ReportTable
+                  title="Location"
+                  buckets={report.by_location}
+                  disabled={busy}
+                  onSelect={(bucket) => openReportBucket("gps", bucket.name)}
+                />
+                <ReportTable
+                  title="File type"
+                  buckets={report.by_file_type}
+                  disabled={busy}
+                  onSelect={(bucket) => openReportBucket("file_type", bucket.name)}
+                />
               </div>
             </>
           )}
@@ -1152,9 +1324,83 @@ function App() {
               id="camera"
               className="text-input"
               value={camera}
-              onChange={(event) => setCamera(event.target.value)}
+              onChange={(event) => {
+                setCamera(event.target.value);
+                setCameraBucket("");
+              }}
               placeholder="Camera make or model"
             />
+
+            {report && (
+              <label className="field-label" htmlFor="camera-bucket">
+                Exact report camera
+                <select
+                  id="camera-bucket"
+                  className="text-input"
+                  value={cameraBucket}
+                  onChange={(event) => {
+                    setCameraBucket(event.target.value);
+                    if (event.target.value) setCamera("");
+                  }}
+                >
+                  <option value="">Any camera bucket</option>
+                  {report.by_camera.map((bucket) => (
+                    <option value={bucket.name} key={bucket.name}>{bucket.name}</option>
+                  ))}
+                </select>
+              </label>
+            )}
+
+            {report && (
+              <>
+                <label className="field-label" htmlFor="root-folder">
+                  Top-level folder
+                  <select
+                    id="root-folder"
+                    className="text-input"
+                    value={rootFolder}
+                    onChange={(event) => setRootFolder(event.target.value)}
+                  >
+                    <option value="">All folders</option>
+                    {report.by_root_folder.map((bucket) => (
+                      <option value={bucket.name} key={bucket.name}>{bucket.name}</option>
+                    ))}
+                  </select>
+                </label>
+                <label className="field-label" htmlFor="file-type">
+                  File type
+                  <select
+                    id="file-type"
+                    className="text-input"
+                    value={fileType}
+                    onChange={(event) => setFileType(event.target.value)}
+                  >
+                    <option value="">All file types</option>
+                    {report.by_file_type.map((bucket) => (
+                      <option value={bucket.name} key={bucket.name}>{bucket.name}</option>
+                    ))}
+                  </select>
+                </label>
+                <label className="field-label" htmlFor="gps-filter">
+                  GPS location
+                  <select
+                    id="gps-filter"
+                    className="text-input"
+                    value={gps}
+                    onChange={(event) => {
+                      const value = event.target.value;
+                      if (value === "" || value === "present" || value === "missing") {
+                        setGps(value);
+                      }
+                    }}
+                  >
+                    <option value="">Any GPS status</option>
+                    <option value="present">GPS present</option>
+                    <option value="missing">GPS missing</option>
+                  </select>
+                </label>
+              </>
+            )}
 
             <div className="date-row">
               <div>
@@ -1164,7 +1410,10 @@ function App() {
                   className="text-input"
                   type="date"
                   value={dateFrom}
-                  onChange={(event) => setDateFrom(event.target.value)}
+                  onChange={(event) => {
+                    setDateFrom(event.target.value);
+                    setCaptureDateUnknown(false);
+                  }}
                 />
               </div>
               <div>
@@ -1174,10 +1423,28 @@ function App() {
                   className="text-input"
                   type="date"
                   value={dateTo}
-                  onChange={(event) => setDateTo(event.target.value)}
+                  onChange={(event) => {
+                    setDateTo(event.target.value);
+                    setCaptureDateUnknown(false);
+                  }}
                 />
               </div>
             </div>
+
+            <label className="check-row">
+              <input
+                type="checkbox"
+                checked={captureDateUnknown}
+                onChange={(event) => {
+                  setCaptureDateUnknown(event.target.checked);
+                  if (event.target.checked) {
+                    setDateFrom("");
+                    setDateTo("");
+                  }
+                }}
+              />
+              <span>Capture date unknown</span>
+            </label>
 
             <label className="check-row">
               <input
@@ -1189,6 +1456,14 @@ function App() {
             </label>
             <button className="button filter-button" type="submit" disabled={busy}>
               Apply filters
+            </button>
+            <button
+              className="button quiet filter-button"
+              type="button"
+              onClick={clearLibraryFilters}
+              disabled={busy}
+            >
+              Clear filters
             </button>
           </form>
 

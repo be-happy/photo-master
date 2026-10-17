@@ -15,6 +15,11 @@ This document tracks completed and planned work. Checked items are complete. See
 
 - [x] Add an Activity/workers view showing worker online state and heartbeat, active photo/job, queue totals, and recent job successes/failures with file paths and error details.
 - [x] Add a Library report view summarizing cataloged metadata without rescanning originals: total photos and bytes, breakdowns by top-level folder (including library-root files), capture year, capture year-month, camera, GPS present/missing, and file type; include unknown metadata buckets and byte totals for each breakdown.
+- [x] Link Library report results to prefiltered Library results:
+  - Make each photo-report bucket navigable to the Library view with that bucket's filter applied.
+  - Extend Library search and its API to filter by top-level folder, capture year/year-month, camera, GPS presence, and file type, while preserving the existing free-text, date-range, and missing-photo filters.
+  - Ensure unknown-metadata, library-root, and outside-root buckets are handled consistently with the report's grouping rules.
+  - Keep unsupported-file inventory path inspection separate; those entries are not catalog photo results.
 - [x] Preserve per-photo processing errors in the catalog/API so an individual corrupt or truncated file is inspectable without obscuring the rest of a scan's results.
 - [x] Add indexed visual near-match candidates for inbox images. Persist eight orientation-aware perceptual hashes, rank the closest candidates despite resizing, rotation, or flipping, and show them for manual comparison without conflating them with exact matches or modifying originals.
 - [ ] Add integration coverage for rescans, inaccessible sources, missing-and-returning originals, empty-scan confirmation, queue recovery, and worker pause behavior.

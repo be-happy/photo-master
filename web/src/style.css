@@ -214,6 +214,9 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
 .report-table { display: grid; gap: 5px; }
 .report-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 12px; padding: 7px 8px; border-radius: 4px; background: #191a17; color: #aeb1a5; font-size: 9px; }
 .report-row strong { overflow: hidden; color: #d1d4c9; font-size: 10px; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
+.report-bucket-button { width: 100%; border: 0; text-align: left; cursor: pointer; }
+.report-bucket-button:hover { background: #252721; }
+.report-bucket-button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .unsupported-inventory { display: grid; gap: 12px; margin-top: 20px; }
 .unsupported-inventory > .catalog-header { margin-bottom: 0; }
 .unsupported-inventory .catalog-header h2 { margin-bottom: 4px; }

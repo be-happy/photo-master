@@ -332,6 +332,101 @@ def test_library_report_groups_photo_attributes(test_client, monkeypatch) -> Non
     }
 
 
+def test_photo_search_filters_match_library_report_buckets(
+    test_client, monkeypatch, tmp_path
+) -> None:
+    client, test_session = test_client
+    photo_root = tmp_path / "photos"
+    photo_root.mkdir()
+    monkeypatch.setattr(main.settings, "photo_root", photo_root)
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        db.add(source)
+        db.flush()
+        db.add_all(
+            [
+                Photo(
+                    source_id=source.id,
+                    file_path=str(photo_root / "2020" / "a.jpg"),
+                    file_name="a.jpg",
+                    captured_at=datetime(2020, 5, 2),
+                    camera_make=" Acme ",
+                    camera_model=" One ",
+                    latitude=1,
+                    longitude=2,
+                ),
+                Photo(
+                    source_id=source.id,
+                    file_path=str(photo_root / "2020" / "no-camera.png"),
+                    file_name="no-camera.png",
+                    captured_at=datetime(2020, 5, 20),
+                    camera_make=" ",
+                    camera_model=None,
+                    latitude=1,
+                ),
+                Photo(
+                    source_id=source.id,
+                    file_path=str(photo_root / ".hidden"),
+                    file_name=".hidden",
+                    availability="missing",
+                ),
+                Photo(
+                    source_id=source.id,
+                    file_path=str(tmp_path / "outside.jpg"),
+                    file_name="outside.jpg",
+                    availability="missing",
+                    captured_at=datetime(2021, 1, 1),
+                    camera_make="Other",
+                    camera_model="Two",
+                ),
+                Photo(
+                    source_id=source.id,
+                    file_path=str(tmp_path / "Photos" / "case.jpg"),
+                    file_name="case.jpg",
+                ),
+            ]
+        )
+        db.commit()
+
+    def paths(params: str) -> set[str]:
+        response = client.get(f"/api/photos?include_missing=true&{params}")
+        assert response.status_code == 200
+        return {Path(photo["file_path"]).name for photo in response.json()}
+
+    assert paths("root_folder=2020") == {"a.jpg", "no-camera.png"}
+    assert paths("root_folder=%28library%20root%29") == {".hidden"}
+    assert paths("root_folder=%28outside%20library%20root%29") == {
+        "outside.jpg",
+        "case.jpg",
+    }
+    assert paths("file_type=.jpg") == {"a.jpg", "outside.jpg", "case.jpg"}
+    assert paths("file_type=Unknown") == {".hidden"}
+    assert paths("camera_bucket=Acme%20One") == {"a.jpg"}
+    assert paths("camera_bucket=Unknown") == {"no-camera.png", ".hidden", "case.jpg"}
+    assert paths("capture_date_unknown=true") == {".hidden", "case.jpg"}
+    assert paths("date_from=2020-05-01&date_to=2020-05-31") == {
+        "a.jpg",
+        "no-camera.png",
+    }
+    assert paths("date_from=2020-05-01&date_to=2020-05-31&root_folder=2020") == {
+        "a.jpg",
+        "no-camera.png",
+    }
+    assert paths("gps=present") == {"a.jpg"}
+    assert paths("gps=missing") == {
+        "no-camera.png",
+        ".hidden",
+        "outside.jpg",
+        "case.jpg",
+    }
+    assert paths("file_type=.jpg&limit=1&offset=1") == {"a.jpg"}
+    available_types = client.get("/api/photos?include_missing=false&file_type=.jpg")
+    assert {Path(photo["file_path"]).name for photo in available_types.json()} == {
+        "a.jpg",
+        "case.jpg",
+    }
+
+
 def test_worker_activity_includes_worker_heartbeat_and_recent_errors(test_client, monkeypatch) -> None:
     client, test_session = test_client
 

@@ -13,7 +13,7 @@ from uuid import UUID
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse
 from redis import Redis
-from sqlalchemy import delete, func, or_, select
+from sqlalchemy import delete, func, not_, or_, select
 
 from app.config import get_settings
 from app.db import SessionLocal, init_db
@@ -1218,8 +1218,13 @@ def resume_workers() -> WorkerState:
 def search_photos(
     q: str | None = None,
     camera: str | None = None,
+    camera_bucket: str | None = None,
     date_from: date | None = None,
     date_to: date | None = None,
+    capture_date_unknown: bool = False,
+    root_folder: str | None = None,
+    file_type: str | None = None,
+    gps: Literal["present", "missing"] | None = None,
     include_missing: bool = False,
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
@@ -1241,16 +1246,66 @@ def search_photos(
         statement = statement.where(
             or_(Photo.camera_make.ilike(f"%{camera}%"), Photo.camera_model.ilike(f"%{camera}%"))
         )
+    if camera_bucket is not None:
+        camera_value = func.nullif(
+            func.trim(
+                func.trim(func.coalesce(Photo.camera_make, ""))
+                + " "
+                + func.trim(func.coalesce(Photo.camera_model, ""))
+            ),
+            "",
+        )
+        if camera_bucket == "Unknown":
+            statement = statement.where(camera_value.is_(None))
+        else:
+            statement = statement.where(camera_value == camera_bucket)
     if date_from:
         statement = statement.where(Photo.captured_at >= datetime.combine(date_from, time.min))
     if date_to:
         statement = statement.where(
             Photo.captured_at < datetime.combine(date_to + timedelta(days=1), time.min)
         )
+    if capture_date_unknown:
+        statement = statement.where(Photo.captured_at.is_(None))
+    if root_folder is not None:
+        root_prefix = f"{settings.photo_root.resolve().as_posix().rstrip('/')}/"
+        path_in_library = (
+            func.substr(Photo.file_path, 1, len(root_prefix)) == root_prefix
+        )
+        if root_folder == "(outside library root)":
+            statement = statement.where(not_(path_in_library))
+        elif root_folder == "(library root)":
+            slash_count = func.length(Photo.file_path) - func.length(
+                func.replace(Photo.file_path, "/", "")
+            )
+            root_slash_count = root_prefix.count("/")
+            statement = statement.where(
+                path_in_library,
+                slash_count == root_slash_count,
+            )
+        else:
+            folder_prefix = f"{root_prefix}{root_folder}/"
+            statement = statement.where(
+                func.substr(Photo.file_path, 1, len(folder_prefix)) == folder_prefix
+            )
+    if gps == "present":
+        statement = statement.where(
+            Photo.latitude.is_not(None), Photo.longitude.is_not(None)
+        )
+    elif gps == "missing":
+        statement = statement.where(
+            or_(Photo.latitude.is_(None), Photo.longitude.is_(None))
+        )
     statement = statement.order_by(Photo.captured_at.desc().nullslast(), Photo.file_name)
-    statement = statement.offset(offset).limit(limit)
     with SessionLocal() as db:
-        photos = db.scalars(statement).all()
+        if file_type is not None:
+            photos = [
+                photo
+                for photo in db.scalars(statement).all()
+                if (Path(photo.file_path).suffix.lower() or "Unknown") == file_type
+            ][offset : offset + limit]
+        else:
+            photos = db.scalars(statement.offset(offset).limit(limit)).all()
         return [PhotoResult.model_validate(photo, from_attributes=True) for photo in photos]
 
 
