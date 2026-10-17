@@ -151,6 +151,60 @@ def test_inbox_scan_endpoint_prevents_parallel_scans(inbox_client, monkeypatch) 
     assert second.status_code == 409
 
 
+def test_inbox_items_can_page_exact_and_possible_matches_for_a_scan(inbox_client) -> None:
+    client, test_session, _, inbox_root = inbox_client
+    relative_paths = (
+        "a-exact.jpg",
+        "b-exact.jpg",
+        "c-possible.jpg",
+        "d-possible.jpg",
+        "e-unmatched.jpg",
+    )
+    for path in relative_paths:
+        (inbox_root / path).write_bytes(b"inbox file")
+    with test_session() as db:
+        scan = InboxScan(status="completed")
+        db.add(scan)
+        db.flush()
+        db.add_all(
+            [
+                InboxItem(
+                    scan_id=scan.id,
+                    relative_path=path,
+                    file_name=path,
+                    status=status,
+                )
+                for path, status in (
+                    ("a-exact.jpg", "exact_duplicate"),
+                    ("b-exact.jpg", "exact_duplicate"),
+                    ("c-possible.jpg", "possible_match"),
+                    ("d-possible.jpg", "possible_match"),
+                    ("e-unmatched.jpg", "unmatched"),
+                )
+            ]
+        )
+        db.commit()
+        scan_id = scan.id
+
+    exact_page = client.get(
+        f"/api/inbox?scan_id={scan_id}&status=exact_duplicate&limit=1&offset=1"
+    )
+    possible_page = client.get(
+        f"/api/inbox?scan_id={scan_id}&status=possible_match&limit=1&offset=1"
+    )
+
+    assert exact_page.status_code == 200
+    assert [item["relative_path"] for item in exact_page.json()["items"]] == [
+        "b-exact.jpg"
+    ]
+    assert exact_page.json()["scan"]["exact_matches"] == 2
+    assert exact_page.json()["scan"]["possible_matches"] == 2
+    assert possible_page.status_code == 200
+    assert [item["relative_path"] for item in possible_page.json()["items"]] == [
+        "d-possible.jpg"
+    ]
+
+
 def test_inbox_scan_applies_saved_file_and_directory_exclusions(inbox_client) -> None:
     client, test_session, _, inbox_root = inbox_client
     hidden_dir = inbox_root / "exports" / "nested"

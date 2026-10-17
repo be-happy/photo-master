@@ -7,6 +7,7 @@ from pathlib import Path, PurePosixPath
 import shutil
 import stat
 import tempfile
+from typing import Literal
 from uuid import UUID
 
 from fastapi import FastAPI, HTTPException, Query
@@ -418,24 +419,35 @@ def start_inbox_scan() -> InboxScanResult:
 def inbox_items(
     limit: int = Query(default=200, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
+    scan_id: UUID | None = None,
+    status: Literal["exact_duplicate", "possible_match"] | None = None,
 ) -> InboxResult:
     with SessionLocal() as db:
         _reconcile_inbox_items(db)
-        scan = db.scalar(select(InboxScan).order_by(InboxScan.created_at.desc()).limit(1))
+        scan = (
+            db.get(InboxScan, scan_id)
+            if scan_id is not None
+            else db.scalar(
+                select(InboxScan).order_by(InboxScan.created_at.desc()).limit(1)
+            )
+        )
         if scan is None:
+            if scan_id is not None:
+                raise HTTPException(status_code=404, detail="Inbox scan not found")
             return InboxResult(scan=None, items=[])
         active_item_ids = InboxItem.id.not_in(
             select(InboxFileAction.inbox_item_id).where(
                 InboxFileAction.status.in_(("moving", "trashed", "restoring"))
             )
         )
-        items = db.scalars(
+        items_query = (
             select(InboxItem)
             .where(InboxItem.scan_id == scan.id, active_item_ids)
             .order_by(InboxItem.relative_path)
-            .offset(offset)
-            .limit(limit)
-        ).all()
+        )
+        if status is not None:
+            items_query = items_query.where(InboxItem.status == status)
+        items = db.scalars(items_query.offset(offset).limit(limit)).all()
         item_ids = [item.id for item in items]
         matches_by_item: dict[UUID, list[PhotoResult]] = {}
         visual_matches_by_item: dict[UUID, list[VisualMatchResult]] = {}

@@ -88,6 +88,15 @@ type InboxItem = {
   visual_matches: { photo: Photo; distance: number }[];
 };
 
+type InboxReviewStatus = "exact_duplicate" | "possible_match";
+
+type InboxReviewSession = {
+  scanId: string;
+  status: InboxReviewStatus;
+  items: InboxItem[];
+  index: number;
+};
+
 type InboxState = {
   scan: {
     id: string;
@@ -176,6 +185,7 @@ function App() {
   const [library, setLibrary] = useState<LibraryState | null>(null);
   const [selectedPhoto, setSelectedPhoto] = useState<Photo | null>(null);
   const [selectedInboxItem, setSelectedInboxItem] = useState<InboxItem | null>(null);
+  const [inboxReviewSession, setInboxReviewSession] = useState<InboxReviewSession | null>(null);
   const [query, setQuery] = useState("");
   const [camera, setCamera] = useState("");
   const [dateFrom, setDateFrom] = useState("");
@@ -329,6 +339,89 @@ function App() {
     }
   }
 
+  async function startInboxReview(status: InboxReviewStatus) {
+    const scan = inbox.scan;
+    if (!scan || scan.status !== "completed") return;
+
+    setBusy(true);
+    try {
+      const items: InboxItem[] = [];
+      const pageSize = 500;
+      let offset = 0;
+      while (true) {
+        const params = new URLSearchParams({
+          limit: String(pageSize),
+          offset: String(offset),
+          scan_id: scan.id,
+          status,
+        });
+        const page = await api<InboxState>(`/inbox?${params.toString()}`);
+        if (page.scan?.id !== scan.id) {
+          throw new Error("The Inbox scan changed while loading comparison candidates.");
+        }
+        items.push(...page.items);
+        if (page.items.length < pageSize) break;
+        offset += page.items.length;
+      }
+
+      if (items.length === 0) {
+        await refresh(false);
+        setNotice("No candidates remain in this match category.");
+        return;
+      }
+      setInboxReviewSession({ scanId: scan.id, status, items, index: 0 });
+      setSelectedInboxItem(items[0]);
+      setNotice("");
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "Could not load comparison candidates.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function openInboxItem(item: InboxItem) {
+    setInboxReviewSession(null);
+    setSelectedInboxItem(item);
+  }
+
+  function advanceInboxReview(): boolean {
+    if (!inboxReviewSession) return false;
+    const nextIndex = inboxReviewSession.index + 1;
+    if (nextIndex >= inboxReviewSession.items.length) {
+      setInboxReviewSession(null);
+      setSelectedInboxItem(null);
+      return true;
+    }
+    setInboxReviewSession({ ...inboxReviewSession, index: nextIndex });
+    setSelectedInboxItem(inboxReviewSession.items[nextIndex]);
+    return false;
+  }
+
+  function skipInboxReviewItem() {
+    const finished = advanceInboxReview();
+    setNotice(
+      finished
+        ? "Comparison session complete. Skipped files remain in the Inbox."
+        : "Skipped this file. It remains in the Inbox.",
+    );
+  }
+
+  function stopInboxReview() {
+    if (busy) return;
+    setInboxReviewSession(null);
+    setSelectedInboxItem(null);
+    setNotice("Comparison session stopped. Unreviewed files remain in the Inbox.");
+  }
+
+  function closeInboxComparison() {
+    if (busy) return;
+    if (inboxReviewSession) {
+      stopInboxReview();
+      return;
+    }
+    setSelectedInboxItem(null);
+  }
+
   async function moveInboxItemToTrash(item: InboxItem) {
     if (
       !skipTrashConfirmation &&
@@ -341,9 +434,18 @@ function App() {
     setBusy(true);
     try {
       await api<TrashItem>(`/inbox/items/${item.id}/trash`, { method: "POST" });
-      setSelectedInboxItem(null);
       await refresh(false);
-      setNotice(`Moved ${item.relative_path} to Trash.`);
+      if (inboxReviewSession?.items[inboxReviewSession.index]?.id === item.id) {
+        const finished = advanceInboxReview();
+        setNotice(
+          finished
+            ? `Moved ${item.relative_path} to Trash. Comparison session complete.`
+            : `Moved ${item.relative_path} to Trash.`,
+        );
+      } else {
+        setSelectedInboxItem(null);
+        setNotice(`Moved ${item.relative_path} to Trash.`);
+      }
     } catch (error) {
       setNotice(error instanceof Error ? error.message : "Could not move the inbox file to Trash.");
     } finally {
@@ -878,8 +980,36 @@ function App() {
                   : "Inbox has not been scanned"}
               </span>
               {inbox.scan && (
-                <span>
-                  {inbox.scan.exact_matches} exact · {inbox.scan.possible_matches} possible · {inbox.scan.unmatched} unmatched · {inbox.scan.damaged} damaged
+                <span className="inbox-scan-counts">
+                  {inbox.scan.status === "completed" && inbox.scan.exact_matches > 0 ? (
+                    <button
+                      className="scan-count-button"
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void startInboxReview("exact_duplicate")}
+                    >
+                      {inbox.scan.exact_matches} exact
+                    </button>
+                  ) : (
+                    <span>{inbox.scan.exact_matches} exact</span>
+                  )}
+                  {" · "}
+                  {inbox.scan.status === "completed" && inbox.scan.possible_matches > 0 ? (
+                    <button
+                      className="scan-count-button"
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void startInboxReview("possible_match")}
+                    >
+                      {inbox.scan.possible_matches} possible
+                    </button>
+                  ) : (
+                    <span>{inbox.scan.possible_matches} possible</span>
+                  )}
+                  {" · "}
+                  <span>{inbox.scan.unmatched} unmatched</span>
+                  {" · "}
+                  <span>{inbox.scan.damaged} damaged</span>
                 </span>
               )}
             </div>
@@ -911,7 +1041,7 @@ function App() {
                   <button
                     className="photo-frame preview-button"
                     type="button"
-                    onClick={() => setSelectedInboxItem(item)}
+                    onClick={() => openInboxItem(item)}
                     aria-label={`Review ${item.relative_path}`}
                   >
                     {item.thumbnail_available ? (
@@ -937,7 +1067,7 @@ function App() {
                     <button
                       className="text-button compare-button"
                       type="button"
-                      onClick={() => setSelectedInboxItem(item)}
+                      onClick={() => openInboxItem(item)}
                       disabled={item.matches.length === 0 && item.visual_matches.length === 0}
                     >
                       {item.matches.length > 0
@@ -998,18 +1128,22 @@ function App() {
         </div>
       )}
       {selectedInboxItem && (
-        <div className="lightbox" role="presentation" onClick={() => setSelectedInboxItem(null)}>
+        <div className="lightbox" role="presentation" onClick={closeInboxComparison}>
           <section
             className="inbox-compare-content"
             role="dialog"
             aria-modal="true"
-            aria-label={`Compare ${selectedInboxItem.file_name}`}
+            aria-label={
+              inboxReviewSession
+                ? `Inbox ${inboxReviewSession.status === "exact_duplicate" ? "exact" : "possible match"} comparison`
+                : `Compare ${selectedInboxItem.file_name}`
+            }
             onClick={(event) => event.stopPropagation()}
           >
             <button
               className="lightbox-close"
               type="button"
-              onClick={() => setSelectedInboxItem(null)}
+              onClick={closeInboxComparison}
               aria-label="Close comparison"
             >
               ×
@@ -1019,6 +1153,32 @@ function App() {
               <p>{selectedInboxItem.relative_path} · {selectedInboxItem.status.replaceAll("_", " ")}</p>
               {selectedInboxItem.error && <p className="scan-error">{selectedInboxItem.error}</p>}
             </div>
+            {inboxReviewSession && (
+              <div className="review-session-toolbar">
+                <span>
+                  {inboxReviewSession.index + 1} of {inboxReviewSession.items.length} ·{" "}
+                  {inboxReviewSession.status === "exact_duplicate" ? "Exact matches" : "Possible matches"}
+                </span>
+                <div>
+                  <button
+                    className="button quiet"
+                    type="button"
+                    onClick={skipInboxReviewItem}
+                    disabled={busy}
+                  >
+                    Skip
+                  </button>
+                  <button
+                    className="button quiet"
+                    type="button"
+                    onClick={stopInboxReview}
+                    disabled={busy}
+                  >
+                    Stop
+                  </button>
+                </div>
+              </div>
+            )}
             <div className="comparison-grid">
               <figure>
                 <figcaption>Incoming</figcaption>

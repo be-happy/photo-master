@@ -27,6 +27,11 @@ This document tracks completed and planned work. Checked items are complete. See
   - Remove Inbox records only when their path no longer identifies a regular file, along with dependent match and file-action history; preserve records involved in an in-progress move or restore.
   - Remove stale Trash action records when their trashed file is absent or is no longer a regular file, so neither view displays phantom entries.
   - Cover missing files, inaccessible folders, dependent-record cleanup, and in-progress actions with API tests.
+- [x] Add sequential Inbox comparison sessions from the completed scan's exact-match and possible-match counts:
+  - Make each nonzero count clickable and open a session containing every candidate of that category, with progress through the session.
+  - Provide **Skip** to advance without changing the file or database record, and **Stop** to exit while leaving unreviewed candidates untouched.
+  - Keep individual comparisons from the Inbox grid and the existing explicit Move to Trash action; after a successful trash action, continue to the next session candidate.
+  - Support pagination so the session covers all candidates represented by the count, and verify both categories and session actions.
 - [ ] Refine scan progress, search and preview details, error reporting, and responsive layout based on use.
 
 ## Before regular use
