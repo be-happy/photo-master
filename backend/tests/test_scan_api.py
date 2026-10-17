@@ -1,5 +1,6 @@
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -8,7 +9,7 @@ from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from app import main
+from app import main, tasks
 from app.db import Base
 from app.models import Photo, PhotoJob, Scan, Source
 
@@ -47,6 +48,7 @@ def test_confirm_empty_scan_marks_unseen_photo_missing(test_client) -> None:
         db.add(photo)
         db.commit()
         scan_id = scan.id
+        celery_task_id = uuid4()
         photo_id = photo.id
 
     response = client.post(f"/api/scans/{scan_id}/confirm-empty")
@@ -166,13 +168,22 @@ def test_worker_activity_includes_worker_heartbeat_and_recent_errors(test_client
             return None
 
         def scan_iter(self, pattern):
-            return ["workers:heartbeat:worker-one"]
+            if pattern == "workers:heartbeat:*":
+                return ["workers:heartbeat:worker-one"]
+            if pattern == "workers:active:worker-one:*":
+                return [f"workers:active:worker-one:{job_id}"]
+            return []
 
         def hgetall(self, key):
             if key == "workers:heartbeat:worker-one":
                 return {"heartbeat_at": datetime.now(timezone.utc).isoformat()}
-            if key == "workers:active:worker-one":
-                return {"task_name": "app.process_photo", "task_id": str(job_id)}
+            if key == f"workers:active:worker-one:{job_id}":
+                return {
+                    "task_name": "app.process_photo",
+                    "task_id": str(job_id),
+                    "started_at": active_started_at.isoformat(),
+                    "stage": "Generating preview",
+                }
             return {}
 
     monkeypatch.setattr(main, "control_redis", FakeRedis())
@@ -180,13 +191,13 @@ def test_worker_activity_includes_worker_heartbeat_and_recent_errors(test_client
         source = Source(root_path="/photos")
         db.add(source)
         db.flush()
-        scan = Scan(source_id=source.id, status="failed", jobs_total=1, jobs_finished=1)
+        scan = Scan(source_id=source.id, status="scanning", jobs_total=3, jobs_finished=1)
         photo = Photo(
             source_id=source.id,
             file_path="/photos/broken.jpg",
             file_name="broken.jpg",
             file_size=12,
-            processing_status="failed",
+            processing_status="processing",
             processing_error="image file is truncated",
         )
         db.add_all([scan, photo])
@@ -194,13 +205,14 @@ def test_worker_activity_includes_worker_heartbeat_and_recent_errors(test_client
         job = PhotoJob(
             scan_id=scan.id,
             photo_id=photo.id,
-            status="failed",
+            status="processing",
             error="image file is truncated",
         )
         db.add(job)
         db.commit()
         job_id = job.id
         photo_id = photo.id
+        active_started_at = datetime.now(timezone.utc)
 
     response = client.get("/api/workers")
 
@@ -208,11 +220,178 @@ def test_worker_activity_includes_worker_heartbeat_and_recent_errors(test_client
     result = response.json()
     assert result["workers"][0]["name"] == "worker-one"
     assert result["workers"][0]["online"] is True
-    assert result["workers"][0]["active_photo_path"] == "/photos/broken.jpg"
+    active_task = result["workers"][0]["active_tasks"][0]
+    assert active_task["task_name"] == "app.process_photo"
+    assert active_task["active_photo_path"] == "/photos/broken.jpg"
+    assert active_task["active_stage"] == "Generating preview"
+    assert datetime.fromisoformat(
+        active_task["active_started_at"].replace("Z", "+00:00")
+    ) == active_started_at
+    assert active_task["active_scan_status"] == "scanning"
+    assert active_task["active_scan_jobs_finished"] == 1
+    assert active_task["active_scan_jobs_total"] == 3
     assert result["recent_jobs"][0]["photo_id"] == str(photo_id)
     assert result["recent_jobs"][0]["error"] == "image file is truncated"
     photo_response = client.get("/api/photos")
     assert photo_response.json()[0]["processing_error"] == "image file is truncated"
+
+
+def test_worker_task_telemetry_stage_updates_and_clears(monkeypatch) -> None:
+    class FakeRedis:
+        def __init__(self):
+            self.values = {}
+
+        def hset(self, key, field=None, value=None, mapping=None):
+            if mapping:
+                self.values.setdefault(key, {}).update(mapping)
+            elif field is not None:
+                self.values.setdefault(key, {})[field] = value
+
+        def hget(self, key, field):
+            return self.values.get(key, {}).get(field)
+
+        def expire(self, key, _seconds):
+            return key in self.values
+
+        def delete(self, key):
+            self.values.pop(key, None)
+
+    fake_redis = FakeRedis()
+    monkeypatch.setattr(tasks, "control_redis", fake_redis)
+    active_task = SimpleNamespace(
+        request=SimpleNamespace(hostname="worker-one", args=["scan-1"]),
+        name="app.scan_library",
+    )
+
+    tasks._record_active_task("task-1", active_task)
+    first_key = "workers:active:worker-one:task-1"
+    assert fake_redis.values[first_key]["task_id"] == "task-1"
+    assert fake_redis.values[first_key]["scan_id"] == "scan-1"
+    assert fake_redis.values[first_key]["started_at"]
+    assert fake_redis.values[first_key]["stage"] == "Starting task"
+
+    tasks._set_active_task_stage("task-1", active_task, "Generating preview")
+    assert fake_redis.values[first_key]["stage"] == "Generating preview"
+    tasks._set_active_task_stage("task-2", active_task, "Stale task")
+    assert fake_redis.values[first_key]["stage"] == "Generating preview"
+
+    photo_task = SimpleNamespace(
+        request=SimpleNamespace(hostname="worker-one", args=["job-1"]),
+        name="app.process_photo",
+    )
+    tasks._record_active_task("task-2", photo_task)
+    second_key = "workers:active:worker-one:task-2"
+    assert "scan_id" not in fake_redis.values[second_key]
+    assert fake_redis.values[first_key]["stage"] == "Generating preview"
+    tasks._clear_active_task("task-2", photo_task)
+    assert second_key not in fake_redis.values
+    assert first_key in fake_redis.values
+    tasks._clear_active_task("task-1", active_task)
+    assert first_key not in fake_redis.values
+
+
+def test_worker_activity_reports_concurrent_tasks(test_client, monkeypatch) -> None:
+    client, _ = test_client
+    started_at = datetime.now(timezone.utc).isoformat()
+    active_tasks = {
+        "workers:active:worker-one:task-1": {
+            "task_id": "task-1",
+            "task_name": "app.process_photo",
+            "started_at": started_at,
+            "stage": "Reading photo metadata",
+        },
+        "workers:active:worker-one:task-2": {
+            "task_id": "task-2",
+            "task_name": "app.scan_library",
+            "started_at": started_at,
+            "stage": "Scanning library files",
+            "scan_id": str(uuid4()),
+        },
+    }
+
+    class FakeRedis:
+        def get(self, _key):
+            return None
+
+        def scan_iter(self, pattern):
+            if pattern == "workers:heartbeat:*":
+                return ["workers:heartbeat:worker-one"]
+            if pattern == "workers:active:worker-one:*":
+                return list(active_tasks)
+            return []
+
+        def hgetall(self, key):
+            if key == "workers:heartbeat:worker-one":
+                return {"heartbeat_at": started_at}
+            return active_tasks.get(key, {})
+
+    monkeypatch.setattr(main, "control_redis", FakeRedis())
+
+    response = client.get("/api/workers")
+
+    assert response.status_code == 200
+    tasks_reported = response.json()["workers"][0]["active_tasks"]
+    assert {task["task_id"] for task in tasks_reported} == {"task-1", "task-2"}
+    assert {task["task_name"] for task in tasks_reported} == {
+        "app.process_photo",
+        "app.scan_library",
+    }
+
+
+def test_worker_activity_includes_library_scan_progress(test_client, monkeypatch) -> None:
+    client, test_session = test_client
+
+    class FakeRedis:
+        def get(self, key):
+            return None
+
+        def scan_iter(self, pattern):
+            if pattern == "workers:heartbeat:*":
+                return ["workers:heartbeat:worker-one"]
+            if pattern == "workers:active:worker-one:*":
+                return [f"workers:active:worker-one:{celery_task_id}"]
+            return []
+
+        def hgetall(self, key):
+            if key == "workers:heartbeat:worker-one":
+                return {"heartbeat_at": datetime.now(timezone.utc).isoformat()}
+            if key == f"workers:active:worker-one:{celery_task_id}":
+                return {
+                    "task_name": "app.scan_library",
+                    "task_id": str(celery_task_id),
+                    "scan_id": str(scan_id),
+                    "started_at": datetime.now(timezone.utc).isoformat(),
+                    "stage": "Scanning library files",
+                }
+            return {}
+
+    with test_session() as db:
+        source = Source(root_path="/photos")
+        db.add(source)
+        db.flush()
+        scan = Scan(
+            source_id=source.id,
+            status="scanning",
+            jobs_total=12,
+            jobs_finished=5,
+        )
+        db.add(scan)
+        db.commit()
+        scan_id = scan.id
+        celery_task_id = uuid4()
+
+    monkeypatch.setattr(main, "control_redis", FakeRedis())
+
+    response = client.get("/api/workers")
+
+    assert response.status_code == 200
+    worker = response.json()["workers"][0]
+    active_task = worker["active_tasks"][0]
+    assert active_task["task_name"] == "app.scan_library"
+    assert active_task["active_stage"] == "Scanning library files"
+    assert active_task["active_scan_status"] == "scanning"
+    assert active_task["active_scan_jobs_finished"] == 5
+    assert active_task["active_scan_jobs_total"] == 12
 
 
 def test_worker_activity_marks_stale_heartbeat_offline(test_client, monkeypatch) -> None:

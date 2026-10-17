@@ -199,7 +199,10 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
 .worker-card .status-dot.offline { background: #f0aa91; box-shadow: none; }
 .worker-online, .job-status { margin-left: auto; color: var(--accent); text-transform: capitalize; }
 .worker-offline, .job-status.failed { margin-left: auto; color: #f0aa91; }
+.worker-stale-label { color: #f0aa91 !important; }
+.worker-activity-label { color: #d1d4c9 !important; }
 .worker-card p { margin: 8px 0 0; color: var(--muted); }
+.worker-task + .worker-task { margin-top: 9px; padding-top: 9px; border-top: 1px solid var(--line); }
 .worker-card code, .job-row code { display: block; margin-top: 7px; color: #d1d4c9; line-height: 1.5; overflow-wrap: anywhere; white-space: pre-wrap; }
 .section-title { margin: 20px 0 10px; font: 600 13px Manrope, sans-serif; }
 .job-row { display: grid; grid-template-columns: minmax(0, 2fr) minmax(70px, .6fr); align-items: start; gap: 5px 12px; }

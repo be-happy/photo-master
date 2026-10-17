@@ -31,12 +31,22 @@ class ScanResult(BaseModel):
     error: str | None
 
 
+class WorkerTaskInfo(BaseModel):
+    task_id: str
+    task_name: str
+    active_photo_path: str | None
+    active_stage: str | None
+    active_started_at: datetime | None
+    active_scan_status: str | None
+    active_scan_jobs_finished: int | None
+    active_scan_jobs_total: int | None
+
+
 class WorkerInfo(BaseModel):
     name: str
     online: bool
     heartbeat_at: datetime
-    active_task: str | None
-    active_photo_path: str | None
+    active_tasks: list[WorkerTaskInfo]
 
 
 class RecentJob(BaseModel):

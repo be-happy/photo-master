@@ -46,6 +46,7 @@ from app.schemas import (
     VisualMatchResult,
     WorkerInfo,
     WorkerState,
+    WorkerTaskInfo,
 )
 from app.tasks import scan_inbox, scan_library
 
@@ -695,7 +696,7 @@ def inbox_thumbnail(item_id: UUID) -> FileResponse:
 def worker_state() -> WorkerState:
     try:
         paused = control_redis.get("workers:paused") == "1"
-        worker_rows: list[tuple[str, datetime, dict[str, str]]] = []
+        worker_rows: list[tuple[str, datetime, list[dict[str, str]]]] = []
         for key in control_redis.scan_iter("workers:heartbeat:*"):
             hostname = key.rsplit(":", 1)[-1]
             heartbeat = control_redis.hgetall(key)
@@ -704,8 +705,17 @@ def worker_state() -> WorkerState:
             heartbeat_at = datetime.fromisoformat(heartbeat["heartbeat_at"])
             if heartbeat_at.tzinfo is None:
                 heartbeat_at = heartbeat_at.replace(tzinfo=timezone.utc)
-            active = control_redis.hgetall(f"workers:active:{hostname}")
-            worker_rows.append((hostname, heartbeat_at, active))
+            active_tasks: list[dict[str, str]] = []
+            legacy_active = control_redis.hgetall(f"workers:active:{hostname}")
+            if legacy_active.get("task_id"):
+                active_tasks.append(legacy_active)
+            for active_key in control_redis.scan_iter(f"workers:active:{hostname}:*"):
+                active = control_redis.hgetall(active_key)
+                if active.get("task_id") and all(
+                    task["task_id"] != active["task_id"] for task in active_tasks
+                ):
+                    active_tasks.append(active)
+            worker_rows.append((hostname, heartbeat_at, active_tasks))
     except Exception as error:
         raise HTTPException(status_code=503, detail=f"Worker control unavailable: {error}") from error
     with SessionLocal() as db:
@@ -733,30 +743,87 @@ def worker_state() -> WorkerState:
             )
             for job, file_path in recent_rows
         ]
-        active_job_ids = []
-        for _, _, active in worker_rows:
-            try:
-                active_job_ids.append(UUID(active["task_id"]))
-            except (KeyError, ValueError):
-                continue
-        active_paths = {
-            str(job_id): file_path
-            for job_id, file_path in db.execute(
-                select(PhotoJob.id, Photo.file_path)
+        active_job_ids: list[UUID] = []
+        active_scan_ids: list[UUID] = []
+        for _, _, active_tasks in worker_rows:
+            for active in active_tasks:
+                try:
+                    task_id = UUID(active["task_id"])
+                except (KeyError, ValueError):
+                    continue
+                if active.get("task_name") == "app.process_photo":
+                    active_job_ids.append(task_id)
+                elif active.get("task_name") == "app.scan_library":
+                    try:
+                        active_scan_ids.append(UUID(active["scan_id"]))
+                    except (KeyError, ValueError):
+                        continue
+
+        active_job_details = {
+            str(job_id): (file_path, finished, total, status)
+            for job_id, file_path, finished, total, status in db.execute(
+                select(
+                    PhotoJob.id,
+                    Photo.file_path,
+                    Scan.jobs_finished,
+                    Scan.jobs_total,
+                    Scan.status,
+                )
                 .join(Photo, Photo.id == PhotoJob.photo_id)
+                .join(Scan, Scan.id == PhotoJob.scan_id)
                 .where(PhotoJob.id.in_(active_job_ids))
             )
         } if active_job_ids else {}
-    workers = [
-        WorkerInfo(
-            name=hostname,
-            online=(utc_now() - heartbeat_at) <= timedelta(seconds=30),
-            heartbeat_at=heartbeat_at,
-            active_task=active.get("task_name"),
-            active_photo_path=active_paths.get(active.get("task_id", "")),
+        active_scan_progress = {
+            str(scan_id): (finished, total, status)
+            for scan_id, finished, total, status in db.execute(
+                select(Scan.id, Scan.jobs_finished, Scan.jobs_total, Scan.status)
+                .where(Scan.id.in_(active_scan_ids))
+            )
+        } if active_scan_ids else {}
+
+    workers = []
+    for hostname, heartbeat_at, active_tasks in worker_rows:
+        online = (utc_now() - heartbeat_at) <= timedelta(seconds=30)
+        task_results = []
+        for active in active_tasks:
+            active_task_id = active.get("task_id", "")
+            job_details = active_job_details.get(active_task_id)
+            scan_progress = active_scan_progress.get(active.get("scan_id", ""))
+            if job_details:
+                active_photo_path, jobs_finished, jobs_total, scan_status = job_details
+            elif scan_progress:
+                active_photo_path = None
+                jobs_finished, jobs_total, scan_status = scan_progress
+            else:
+                active_photo_path = None
+                jobs_finished = jobs_total = scan_status = None
+            try:
+                active_started_at = datetime.fromisoformat(active["started_at"])
+                if active_started_at.tzinfo is None:
+                    active_started_at = active_started_at.replace(tzinfo=timezone.utc)
+            except (KeyError, ValueError):
+                active_started_at = None
+            task_results.append(
+                WorkerTaskInfo(
+                    task_id=active_task_id,
+                    task_name=active.get("task_name", "Unknown task"),
+                    active_photo_path=active_photo_path,
+                    active_stage=active.get("stage"),
+                    active_started_at=active_started_at,
+                    active_scan_status=scan_status,
+                    active_scan_jobs_finished=jobs_finished,
+                    active_scan_jobs_total=jobs_total,
+                )
+            )
+        workers.append(
+            WorkerInfo(
+                name=hostname,
+                online=online,
+                heartbeat_at=heartbeat_at,
+                active_tasks=task_results,
+            )
         )
-        for hostname, heartbeat_at, active in worker_rows
-    ]
     return WorkerState(
         paused=paused,
         pending_jobs=pending or 0,

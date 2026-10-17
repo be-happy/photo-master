@@ -32,6 +32,11 @@ This document tracks completed and planned work. Checked items are complete. See
   - Provide **Skip** to advance without changing the file or database record, and **Stop** to exit while leaving unreviewed candidates untouched.
   - Keep individual comparisons from the Inbox grid and the existing explicit Move to Trash action; after a successful trash action, continue to the next session candidate.
   - Support pagination so the session covers all candidates represented by the count, and verify both categories and session actions.
+- [x] Show more live worker activity in the Activity view:
+  - Report every concurrent task's processing stage and elapsed time, alongside photo paths and worker heartbeat/online state.
+  - Show scan progress (completed versus total photos) where it can be determined reliably.
+  - Make offline workers and stale active-task telemetry visibly distinct; clear active details when a task finishes.
+  - Update the view using the existing polling cadence, avoid estimated completion times, and cover concurrent telemetry, formatting, and cleanup with tests.
 - [ ] Refine scan progress, search and preview details, error reporting, and responsive layout based on use.
 
 ## Before regular use

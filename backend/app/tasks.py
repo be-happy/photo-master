@@ -56,6 +56,10 @@ def _worker_key(hostname: str, kind: str) -> str:
     return f"workers:{kind}:{hostname}"
 
 
+def _active_task_key(hostname: str, task_id: str) -> str:
+    return f"{_worker_key(hostname, 'active')}:{task_id}"
+
+
 def _start_worker_heartbeat(sender, **_: object) -> None:
     hostname = sender.hostname
     if hostname in _worker_heartbeat_threads:
@@ -89,14 +93,36 @@ def _record_active_task(task_id: str, task, **_: object) -> None:
     if not hostname:
         return
     try:
-        key = _worker_key(hostname, "active")
+        key = _active_task_key(hostname, task_id)
+        control_redis.delete(key)
+        active_task = {
+            "task_id": task_id,
+            "task_name": task.name,
+            "started_at": utc_now().isoformat(),
+            "stage": "Starting task",
+        }
+        task_args = task.request.args
+        if task.name in {"app.scan_library", "app.scan_inbox"} and task_args:
+            active_task["scan_id"] = str(task_args[0])
         control_redis.hset(
             key,
-            mapping={"task_id": task_id, "task_name": task.name},
+            mapping=active_task,
         )
         control_redis.expire(key, 4 * 60 * 60)
     except Exception:
         logger.exception("Could not record active task %s", task_id)
+
+
+def _set_active_task_stage(task_id: str, task, stage: str) -> None:
+    hostname = task.request.hostname
+    if not hostname:
+        return
+    try:
+        key = _active_task_key(hostname, task_id)
+        if control_redis.hget(key, "task_id") == task_id:
+            control_redis.hset(key, "stage", stage)
+    except Exception:
+        logger.exception("Could not update stage for active task %s", task_id)
 
 
 @task_postrun.connect
@@ -105,7 +131,7 @@ def _clear_active_task(task_id: str, task, **_: object) -> None:
     if not hostname:
         return
     try:
-        key = _worker_key(hostname, "active")
+        key = _active_task_key(hostname, task_id)
         if control_redis.hget(key, "task_id") == task_id:
             control_redis.delete(key)
     except Exception:
@@ -227,6 +253,7 @@ def scan_library(self, scan_id: str, source_id: str) -> None:
     root = settings.photo_root.resolve()
     external_roots = _external_library_roots()
     discovered_jobs = 0
+    _set_active_task_stage(self.request.id or scan_id, self, "Scanning library files")
 
     with SessionLocal() as db:
         scan = db.get(Scan, scan_uuid)
@@ -376,6 +403,9 @@ def scan_library(self, scan_id: str, source_id: str) -> None:
                     else:
                         db.commit()
 
+            _set_active_task_stage(
+                self.request.id or scan_id, self, "Reconciling missing photos"
+            )
             source.last_scan_at = utc_now()
             for photo in previous_photos:
                 relative_path = _relative_catalog_path(photo.file_path, root)
@@ -449,6 +479,9 @@ def scan_inbox(self, scan_id: str) -> None:
     photo_root = settings.photo_root.resolve()
     external_roots = _external_library_roots()
     exact_hashes: dict[str, list[UUID]] = {}
+    _set_active_task_stage(
+        self.request.id or scan_id, self, "Preparing library match index"
+    )
 
     with SessionLocal() as db:
         scan = db.get(InboxScan, scan_uuid)
@@ -553,6 +586,7 @@ def scan_inbox(self, scan_id: str) -> None:
         "damaged": 0,
     }
     try:
+        _set_active_task_stage(self.request.id or scan_id, self, "Scanning inbox files")
         with SessionLocal() as db:
             scan = db.get(InboxScan, scan_uuid)
             if scan is None:
@@ -759,7 +793,9 @@ def process_photo(self, job_id: str) -> None:
         thumbnail_path = settings.preview_root / f"{photo.id}.jpg"
 
     try:
+        _set_active_task_stage(job_id, self, "Reading photo metadata")
         metadata = extract_metadata(photo_path)
+        _set_active_task_stage(job_id, self, "Generating preview")
         create_thumbnail(photo_path, thumbnail_path)
     except Exception as error:
         with SessionLocal() as db:
@@ -790,6 +826,7 @@ def process_photo(self, job_id: str) -> None:
             db.commit()
         raise
 
+    _set_active_task_stage(job_id, self, "Saving catalog details")
     with SessionLocal() as db:
         photo = db.get(Photo, photo_id)
         job = db.get(PhotoJob, job_uuid)

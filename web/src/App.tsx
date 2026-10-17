@@ -33,8 +33,16 @@ type WorkerState = {
     name: string;
     online: boolean;
     heartbeat_at: string;
-    active_task: string | null;
-    active_photo_path: string | null;
+    active_tasks: {
+      task_id: string;
+      task_name: string;
+      active_photo_path: string | null;
+      active_stage: string | null;
+      active_started_at: string | null;
+      active_scan_status: string | null;
+      active_scan_jobs_finished: number | null;
+      active_scan_jobs_total: number | null;
+    }[];
   }[];
   recent_jobs: {
     id: string;
@@ -144,6 +152,16 @@ function formatBytes(bytes: number): string {
     units.length - 1,
   );
   return `${(bytes / 1024 ** unitIndex).toFixed(unitIndex === 0 ? 0 : 1)} ${units[unitIndex]}`;
+}
+
+function formatElapsed(startedAt: string): string {
+  const seconds = Math.max(0, Math.floor((Date.now() - new Date(startedAt).getTime()) / 1000));
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  const remainingSeconds = seconds % 60;
+  if (minutes < 60) return `${minutes}m ${remainingSeconds}s`;
+  const hours = Math.floor(minutes / 60);
+  return `${hours}h ${minutes % 60}m`;
 }
 
 function ReportTable({ title, buckets }: { title: string; buckets: ReportBucket[] }) {
@@ -724,12 +742,42 @@ function App() {
                     <span className={`status-dot ${worker.online ? "" : "offline"}`} />
                     <strong>{worker.name}</strong>
                     <span className={worker.online ? "worker-online" : "worker-offline"}>
-                      {worker.online ? "Online" : "Offline"}
+                      {worker.online ? (workers.paused ? "Pause requested" : "Online") : "Offline"}
                     </span>
                   </div>
-                  <p>Last heartbeat {new Date(worker.heartbeat_at).toLocaleString()}</p>
-                  <p>{worker.active_task ? `Active: ${worker.active_task}` : "No active task"}</p>
-                  {worker.active_photo_path && <code>{worker.active_photo_path}</code>}
+                  <p>
+                    Last heartbeat {formatElapsed(worker.heartbeat_at)} ago ·{" "}
+                    {new Date(worker.heartbeat_at).toLocaleTimeString()}
+                  </p>
+                  {worker.active_tasks.length > 0 ? (
+                    worker.active_tasks.map((task) => (
+                      <div className="worker-task" key={task.task_id}>
+                        <p className={worker.online ? "worker-activity-label" : "worker-stale-label"}>
+                          {worker.online ? "Active task" : "Last known task"}: {task.task_name}
+                        </p>
+                        {task.active_stage && <p>Stage: {task.active_stage}</p>}
+                        {task.active_started_at && (
+                          <p>Running for {formatElapsed(task.active_started_at)}</p>
+                        )}
+                        {task.active_scan_status && (
+                          <p>
+                            Library scan: {task.active_scan_status.replaceAll("_", " ")}
+                            {task.active_scan_jobs_total
+                              ? ` · ${task.active_scan_jobs_finished ?? 0}/${task.active_scan_jobs_total} photo jobs finished`
+                              : " · discovering photos"}
+                          </p>
+                        )}
+                        {task.active_photo_path && <code>{task.active_photo_path}</code>}
+                        {!worker.online && (
+                          <p className="worker-stale-label">
+                            This activity may be stale; no heartbeat has arrived recently.
+                          </p>
+                        )}
+                      </div>
+                    ))
+                  ) : (
+                    <p>{workers.paused ? "No active photo task; pause requested." : "No active task."}</p>
+                  )}
                 </article>
               ))}
             </div>
