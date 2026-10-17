@@ -25,6 +25,27 @@ def exclusion_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(main, "SessionLocal", test_session)
     monkeypatch.setattr(tasks, "SessionLocal", test_session)
     monkeypatch.setattr(main, "init_db", lambda: None)
+    class FakeRedis:
+        def __init__(self):
+            self.values = {}
+
+        def get(self, key):
+            return self.values.get(key)
+
+        def set(self, key, value, ex=None):
+            self.values[key] = value
+            return True
+
+        def delete(self, key):
+            self.values.pop(key, None)
+
+        def scan_iter(self, _pattern):
+            return []
+
+        def hgetall(self, _key):
+            return {}
+
+    monkeypatch.setattr(main, "control_redis", FakeRedis())
     photo_root = tmp_path / "photos"
     photo_root.mkdir()
     monkeypatch.setattr(main.settings, "photo_root", photo_root)
@@ -38,7 +59,7 @@ def exclusion_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 def test_scan_start_snapshots_shared_exclusions(exclusion_app, monkeypatch) -> None:
     client, test_session, _ = exclusion_app
-    monkeypatch.setattr(main.scan_library, "apply_async", lambda args: None)
+    monkeypatch.setattr(main.scan_library, "apply_async", lambda args, **kwargs: None)
     monkeypatch.setattr(main.scan_inbox, "apply_async", lambda args: None)
     patterns = ["*.tmp", "archive/"]
     assert client.put(
@@ -68,7 +89,7 @@ def test_git_is_excluded_by_default_from_library_and_inbox(
     exclusion_app, monkeypatch
 ) -> None:
     client, test_session, photo_root = exclusion_app
-    monkeypatch.setattr(main.scan_library, "apply_async", lambda args: None)
+    monkeypatch.setattr(main.scan_library, "apply_async", lambda args, **kwargs: None)
     monkeypatch.setattr(main.scan_inbox, "apply_async", lambda args: None)
     assert client.get("/api/settings/exclusions").json()["patterns"] == [".git"]
 

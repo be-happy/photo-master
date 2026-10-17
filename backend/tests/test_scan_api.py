@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
@@ -57,6 +57,178 @@ def test_confirm_empty_scan_marks_unseen_photo_missing(test_client) -> None:
     assert response.json()["status"] == "completed"
     with test_session() as db:
         assert db.scalar(select(Photo).where(Photo.id == photo_id)).availability == "missing"
+
+
+def test_stale_library_scan_is_reported_and_can_be_recovered(
+    test_client, monkeypatch
+) -> None:
+    client, test_session = test_client
+
+    class FakeRedis:
+        values = {}
+
+        def get(self, key):
+            return self.values.get(key)
+
+        def set(self, key, value, ex=None):
+            self.values[key] = value
+            return True
+
+        def delete(self, key):
+            self.values.pop(key, None)
+
+        def scan_iter(self, _pattern):
+            return []
+
+        def hgetall(self, _key):
+            return {}
+
+    fake_redis = FakeRedis()
+    monkeypatch.setattr(main, "control_redis", fake_redis)
+    enqueued = []
+    monkeypatch.setattr(
+        main.scan_library,
+        "apply_async",
+        lambda args, task_id: enqueued.append((args, task_id)),
+    )
+    with test_session() as db:
+        source = Source(root_path="/photos")
+        db.add(source)
+        db.flush()
+        stale_scan = Scan(
+            source_id=source.id,
+            status="queued",
+            jobs_total=7146,
+            jobs_finished=6921,
+            created_at=datetime.now(timezone.utc) - timedelta(hours=3),
+        )
+        db.add(stale_scan)
+        db.commit()
+        stale_scan_id = stale_scan.id
+
+    scan_list = client.get("/api/scans")
+    assert scan_list.status_code == 200
+    reported_scan = scan_list.json()[0]
+    assert reported_scan["task_state"] == "not_reported"
+    assert reported_scan["recovery_available"] is True
+    assert reported_scan["jobs_finished"] == 6921
+    assert reported_scan["jobs_total"] == 7146
+
+    response = client.post(f"/api/scans/{stale_scan_id}/recover")
+
+    assert response.status_code == 202
+    replacement = response.json()
+    assert replacement["status"] == "queued"
+    assert replacement["task_state"] == "queued"
+    assert "started a replacement scan" in replacement["message"]
+    assert len(enqueued) == 1
+    assert enqueued[0][1] == replacement["id"]
+    with test_session() as db:
+        interrupted = db.get(Scan, stale_scan_id)
+        assert interrupted.status == "failed"
+        assert "marked interrupted" in interrupted.error
+
+
+def test_scan_with_old_queue_marker_can_be_recovered(test_client, monkeypatch) -> None:
+    client, test_session = test_client
+
+    class FakeRedis:
+        def __init__(self):
+            self.values = {}
+
+        def get(self, key):
+            return self.values.get(key)
+
+        def set(self, key, value, ex=None):
+            self.values[key] = value
+            return True
+
+        def delete(self, key):
+            self.values.pop(key, None)
+
+        def scan_iter(self, _pattern):
+            return []
+
+        def hgetall(self, _key):
+            return {}
+
+    fake_redis = FakeRedis()
+    monkeypatch.setattr(main, "control_redis", fake_redis)
+    monkeypatch.setattr(main.scan_library, "apply_async", lambda args, task_id: None)
+    with test_session() as db:
+        source = Source(root_path="/photos")
+        db.add(source)
+        db.flush()
+        scan = Scan(
+            source_id=source.id,
+            status="queued",
+            created_at=datetime.now(timezone.utc) - timedelta(minutes=20),
+        )
+        db.add(scan)
+        db.commit()
+        scan_id = scan.id
+    fake_redis.values[f"scans:queued:library:{scan_id}"] = str(
+        int((datetime.now(timezone.utc) - timedelta(minutes=20)).timestamp())
+    )
+
+    result = client.get("/api/scans").json()[0]
+    assert result["task_state"] == "stale_queue"
+    assert result["recovery_available"] is True
+
+    recovered = client.post(f"/api/scans/{scan_id}/recover")
+
+    assert recovered.status_code == 202
+    assert f"scans:queued:library:{scan_id}" not in fake_redis.values
+
+
+def test_scan_recovery_refuses_while_worker_task_is_reported(
+    test_client, monkeypatch
+) -> None:
+    client, test_session = test_client
+    scan_id = uuid4()
+
+    class FakeRedis:
+        def get(self, _key):
+            return None
+
+        def scan_iter(self, pattern):
+            if pattern == "workers:active:*":
+                return ["workers:active:worker-one:task-1"]
+            return []
+
+        def hgetall(self, _key):
+            return {
+                "task_name": "app.scan_library",
+                "scan_id": str(scan_id),
+                "stage": "Scanning library files",
+                "current_path": "/photos/current.jpg",
+            }
+
+    monkeypatch.setattr(main, "control_redis", FakeRedis())
+    with test_session() as db:
+        source = Source(root_path="/photos")
+        db.add(source)
+        db.flush()
+        db.add(
+            Scan(
+                id=scan_id,
+                source_id=source.id,
+                status="scanning",
+                created_at=datetime.now(timezone.utc) - timedelta(hours=1),
+            )
+        )
+        db.commit()
+
+    blocked = client.post("/api/scans")
+    assert blocked.status_code == 409
+    assert "Scanning library files" in blocked.json()["detail"]
+    assert "/photos/current.jpg" in blocked.json()["detail"]
+
+    response = client.post(f"/api/scans/{scan_id}/recover")
+
+    assert response.status_code == 409
+    assert "Scanning library files" in response.json()["detail"]
+    assert "/photos/current.jpg" in response.json()["detail"]
 
 
 def test_older_empty_scan_cannot_override_a_newer_scan(test_client) -> None:
@@ -257,6 +429,7 @@ def test_worker_task_telemetry_stage_updates_and_clears(monkeypatch) -> None:
             self.values.pop(key, None)
 
     fake_redis = FakeRedis()
+    fake_redis.values["scans:queued:library:scan-1"] = "queued"
     monkeypatch.setattr(tasks, "control_redis", fake_redis)
     active_task = SimpleNamespace(
         request=SimpleNamespace(hostname="worker-one", args=["scan-1"]),
@@ -269,6 +442,7 @@ def test_worker_task_telemetry_stage_updates_and_clears(monkeypatch) -> None:
     assert fake_redis.values[first_key]["scan_id"] == "scan-1"
     assert fake_redis.values[first_key]["started_at"]
     assert fake_redis.values[first_key]["stage"] == "Starting task"
+    assert "scans:queued:library:scan-1" not in fake_redis.values
 
     tasks._set_active_task_stage("task-1", active_task, "Generating preview")
     assert fake_redis.values[first_key]["stage"] == "Generating preview"

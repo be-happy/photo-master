@@ -109,6 +109,8 @@ def _record_active_task(task_id: str, task, **_: object) -> None:
             mapping=active_task,
         )
         control_redis.expire(key, 4 * 60 * 60)
+        if task.name == "app.scan_library" and task_args:
+            control_redis.delete(f"scans:queued:library:{task_args[0]}")
     except Exception:
         logger.exception("Could not record active task %s", task_id)
 

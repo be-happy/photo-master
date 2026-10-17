@@ -83,6 +83,109 @@ def _scan_exclusion_patterns(db, scan_type: str, scan_id: UUID) -> list[str]:
     return snapshot.patterns.splitlines() if snapshot and snapshot.patterns else []
 
 
+def _queued_library_scan_key(scan_id: UUID) -> str:
+    return f"scans:queued:library:{scan_id}"
+
+
+def _library_scan_task(scan_id: UUID) -> dict[str, str]:
+    scan_id_text = str(scan_id)
+    for key in control_redis.scan_iter("workers:active:*"):
+        task = control_redis.hgetall(key)
+        if (
+            task.get("task_name") == "app.scan_library"
+            and task.get("scan_id") == scan_id_text
+        ):
+            return {"task_state": "active", **task}
+    queued_at = control_redis.get(_queued_library_scan_key(scan_id))
+    if queued_at:
+        try:
+            queued_time = datetime.fromtimestamp(int(queued_at), timezone.utc)
+        except (ValueError, OverflowError):
+            queued_time = None
+        if queued_time and utc_now() - queued_time >= timedelta(minutes=15):
+            return {"task_state": "stale_queue"}
+        return {"task_state": "queued"}
+    return {}
+
+
+def _scan_result(scan: Scan, *, message: str | None = None) -> ScanResult:
+    task = _library_scan_task(scan.id)
+    task_state = task.get("task_state")
+    age_start = scan.created_at
+    if age_start.tzinfo is None:
+        age_start = age_start.replace(tzinfo=timezone.utc)
+    recovery_available = (
+        scan.status in {"queued", "scanning"}
+        and task_state in {None, "stale_queue"}
+        and utc_now() - age_start >= timedelta(minutes=15)
+    )
+    return ScanResult.model_validate(scan, from_attributes=True).model_copy(
+        update={
+            "task_state": task_state or (
+                "not_reported" if scan.status in {"queued", "scanning"} else None
+            ),
+            "active_stage": task.get("stage"),
+            "current_path": task.get("current_path") or None,
+            "library_files_discovered": _integer_telemetry(
+                task.get("library_files_discovered")
+            ),
+            "library_jobs_queued": _integer_telemetry(
+                task.get("library_jobs_queued")
+            ),
+            "recovery_available": recovery_available,
+            "message": message,
+        }
+    )
+
+
+def _integer_telemetry(value: str | None) -> int | None:
+    return int(value) if value and value.isdecimal() else None
+
+
+def _enqueue_library_scan(db) -> Scan:
+    root = str(settings.photo_root.resolve())
+    source = db.scalar(select(Source).where(Source.root_path == root))
+    if source is None:
+        source = Source(root_path=root)
+        db.add(source)
+        db.flush()
+    scan = Scan(source_id=source.id, status="queued")
+    db.add(scan)
+    db.flush()
+    patterns = _get_exclusion_patterns(db)
+    db.add(
+        ScanExclusion(
+            scan_type="library",
+            scan_id=scan.id,
+            patterns="\n".join(patterns),
+        )
+    )
+    db.commit()
+    db.refresh(scan)
+    queue_key = _queued_library_scan_key(scan.id)
+    try:
+        control_redis.set(
+            queue_key,
+            str(int(utc_now().timestamp())),
+            ex=24 * 60 * 60,
+        )
+        scan_library.apply_async(
+            args=[str(scan.id), str(source.id)],
+            task_id=str(scan.id),
+        )
+    except Exception as error:
+        try:
+            control_redis.delete(queue_key)
+        except Exception as cleanup_error:
+            error.add_note(f"Could not clear queued scan marker: {cleanup_error}")
+        scan.status = "failed"
+        scan.error = f"Could not enqueue scan: {error}"
+        scan.finished_at = utc_now()
+        db.commit()
+        raise HTTPException(status_code=503, detail=scan.error) from error
+    return scan
+
+
 def _relative_catalog_path(file_path: str, root: Path) -> str | None:
     try:
         return Path(file_path).relative_to(root).as_posix()
@@ -282,44 +385,106 @@ def update_exclusions(request: ExclusionPatterns) -> ExclusionPatternSettings:
 def start_scan() -> ScanResult:
     with SessionLocal() as db:
         active_scan = db.scalar(
-            select(Scan).where(Scan.status.in_(("queued", "scanning"))).limit(1)
+            select(Scan)
+            .where(Scan.status.in_(("queued", "scanning")))
+            .order_by(Scan.created_at.desc())
+            .limit(1)
         )
         if active_scan is not None:
-            raise HTTPException(status_code=409, detail="A library scan is already in progress")
-        root = str(settings.photo_root.resolve())
-        source = db.scalar(select(Source).where(Source.root_path == root))
-        if source is None:
-            source = Source(root_path=root)
-            db.add(source)
-            db.flush()
-        scan = Scan(source_id=source.id, status="queued")
-        db.add(scan)
-        db.flush()
-        patterns = _get_exclusion_patterns(db)
-        db.add(
-            ScanExclusion(
-                scan_type="library",
-                scan_id=scan.id,
-                patterns="\n".join(patterns),
+            try:
+                result = _scan_result(active_scan)
+            except Exception as error:
+                raise HTTPException(
+                    status_code=503, detail=f"Could not inspect library scan task: {error}"
+                ) from error
+            detail = (
+                f"Scan {active_scan.id} is marked {active_scan.status} "
+                f"({active_scan.jobs_finished}/{active_scan.jobs_total} photo jobs finished; "
+                f"task {result.task_state or 'not reported'}"
             )
-        )
-        db.commit()
-        db.refresh(scan)
+            if result.active_stage:
+                detail += f", stage: {result.active_stage}"
+            if result.current_path:
+                detail += f", current file: {result.current_path}"
+            if result.recovery_available:
+                detail += "). No queued or active worker task was found. "
+                detail += "Use the recovery action to mark it interrupted and start a new scan."
+            else:
+                detail += ")."
+            raise HTTPException(status_code=409, detail=detail)
         try:
-            scan_library.apply_async(args=[str(scan.id), str(source.id)])
+            return _scan_result(_enqueue_library_scan(db))
+        except HTTPException:
+            raise
         except Exception as error:
-            scan.status = "failed"
-            scan.error = f"Could not enqueue scan: {error}"
-            db.commit()
-            raise HTTPException(status_code=503, detail=scan.error) from error
-        return ScanResult.model_validate(scan, from_attributes=True)
+            raise HTTPException(
+                status_code=503, detail=f"Could not inspect or enqueue library scan: {error}"
+            ) from error
 
 
 @app.get("/api/scans", response_model=list[ScanResult])
 def list_scans() -> list[ScanResult]:
+    try:
+        with SessionLocal() as db:
+            scans = db.scalars(select(Scan).order_by(Scan.created_at.desc()).limit(20)).all()
+            return [_scan_result(scan) for scan in scans]
+    except Exception as error:
+        raise HTTPException(status_code=503, detail=f"Could not inspect library scans: {error}") from error
+
+
+@app.post("/api/scans/{scan_id}/recover", response_model=ScanResult, status_code=202)
+def recover_library_scan(scan_id: UUID) -> ScanResult:
     with SessionLocal() as db:
-        scans = db.scalars(select(Scan).order_by(Scan.created_at.desc()).limit(20)).all()
-        return [ScanResult.model_validate(scan, from_attributes=True) for scan in scans]
+        scan = db.get(Scan, scan_id)
+        if scan is None:
+            raise HTTPException(status_code=404, detail="Scan not found")
+        if scan.status not in {"queued", "scanning"}:
+            raise HTTPException(status_code=409, detail="This scan is not active")
+        try:
+            task = _library_scan_task(scan.id)
+        except Exception as error:
+            raise HTTPException(
+                status_code=503, detail=f"Could not inspect library scan task: {error}"
+            ) from error
+        if task and task["task_state"] != "stale_queue":
+            stage = f", stage: {task['stage']}" if task.get("stage") else ""
+            current_path = (
+                f", current file: {task['current_path']}"
+                if task.get("current_path")
+                else ""
+            )
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Scan {scan.id} still has a {task['task_state']} worker task"
+                    f"{stage}{current_path}."
+                ),
+            )
+        if task.get("task_state") == "stale_queue":
+            try:
+                control_redis.delete(_queued_library_scan_key(scan.id))
+            except Exception as error:
+                raise HTTPException(
+                    status_code=503,
+                    detail=f"Could not clear stale library scan queue marker: {error}",
+                ) from error
+        age_start = scan.created_at
+        if age_start.tzinfo is None:
+            age_start = age_start.replace(tzinfo=timezone.utc)
+        if utc_now() - age_start < timedelta(minutes=15):
+            raise HTTPException(
+                status_code=409,
+                detail="This scan has not reported a worker task, but it is less than 15 minutes old. "
+                "Wait for the worker before recovering it.",
+            )
+        scan.status = "failed"
+        scan.error = (
+            "Scan was marked interrupted because no queued or active worker task was found."
+        )
+        scan.finished_at = utc_now()
+        db.commit()
+        message = f"Marked interrupted scan {scan.id} failed and started a replacement scan."
+        return _scan_result(_enqueue_library_scan(db), message=message)
 
 
 @app.post("/api/scans/{scan_id}/confirm-empty", response_model=ScanResult)
@@ -814,6 +979,7 @@ def worker_state() -> WorkerState:
                 WorkerTaskInfo(
                     task_id=active_task_id,
                     task_name=active.get("task_name", "Unknown task"),
+                    scan_id=active.get("scan_id"),
                     active_photo_path=active_photo_path,
                     active_stage=active.get("stage"),
                     active_started_at=active_started_at,

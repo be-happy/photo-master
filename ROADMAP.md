@@ -41,6 +41,7 @@ This document tracks completed and planned work. Checked items are complete. See
   - Report each scan's substage and current file path, plus live counters for discovered/queued library photos and Inbox images checked by match outcome.
   - Show catalog-fingerprint preparation progress against the known catalog count; do not add an extra filesystem pass merely to estimate Inbox totals.
   - Distinguish scan traversal/reconciliation from photo-processing job completion, batch transient counters while keeping the current path fresh, and show no ETA.
+  - Surface scan queue/worker state and last recorded progress; provide explicit recovery for stale scans with no queued or active task.
 - [ ] Refine scan progress, search and preview details, error reporting, and responsive layout based on use.
 
 ## Before regular use

@@ -23,6 +23,14 @@ type Scan = {
   jobs_total: number;
   jobs_finished: number;
   error: string | null;
+  created_at: string;
+  task_state: "queued" | "active" | "stale_queue" | "not_reported" | null;
+  active_stage: string | null;
+  current_path: string | null;
+  library_files_discovered: number | null;
+  library_jobs_queued: number | null;
+  recovery_available: boolean;
+  message: string | null;
 };
 
 type WorkerState = {
@@ -36,6 +44,7 @@ type WorkerState = {
     active_tasks: {
       task_id: string;
       task_name: string;
+      scan_id: string | null;
       active_photo_path: string | null;
       active_stage: string | null;
       active_started_at: string | null;
@@ -344,10 +353,30 @@ function App() {
   async function startScan() {
     setBusy(true);
     try {
-      await api<Scan>("/scans", { method: "POST" });
+      const scan = await api<Scan>("/scans", { method: "POST" });
       await refresh(false);
+      setNotice(scan.message ?? "");
     } catch (error) {
+      await refresh(false);
       setNotice(error instanceof Error ? error.message : "Could not start a scan.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function recoverScan() {
+    const scan = scans[0];
+    if (!scan) return;
+    setBusy(true);
+    try {
+      const replacement = await api<Scan>(`/scans/${scan.id}/recover`, {
+        method: "POST",
+      });
+      await refresh(false);
+      setNotice(replacement.message ?? "Restarted the interrupted library scan.");
+    } catch (error) {
+      await refresh(false);
+      setNotice(error instanceof Error ? error.message : "Could not recover the library scan.");
     } finally {
       setBusy(false);
     }
@@ -994,11 +1023,40 @@ function App() {
                   ? `Scan ${scans[0].status.replaceAll("_", " ")} · ${scans[0].jobs_finished}/${scans[0].jobs_total}`
                   : "No scans yet"}
               </span>
+              {scans[0]?.task_state === "queued" && <span>Scan task queued; waiting for a worker.</span>}
+              {scans[0]?.task_state === "active" && (
+                <>
+                  <span>{scans[0].active_stage ?? "Library scan active"}</span>
+                  {scans[0].library_files_discovered !== null && (
+                    <span>
+                      {scans[0].library_files_discovered.toLocaleString()} photos discovered ·{" "}
+                      {(scans[0].library_jobs_queued ?? 0).toLocaleString()} photo jobs queued
+                    </span>
+                  )}
+                  {scans[0].current_path && <span title={scans[0].current_path}>{scans[0].current_path}</span>}
+                </>
+              )}
+              {(scans[0]?.task_state === "not_reported" ||
+                scans[0]?.task_state === "stale_queue") && (
+                <span>No queued or active worker task is reporting this scan.</span>
+              )}
               <span>{library ? `Source ${library.status.replaceAll("_", " ")}` : "Checking source…"}</span>
             </div>
           </div>
 
-          {scans[0]?.status === "confirm_empty" ? (
+          {scans[0]?.recovery_available ? (
+            <div className="scan-warning" role="status">
+              <p>
+                This scan was created {formatElapsed(scans[0].created_at)} ago and has no queued
+                or active worker task. It may have been interrupted. Its last recorded photo-job
+                progress was {scans[0].jobs_finished.toLocaleString()}/
+                {scans[0].jobs_total.toLocaleString()}.
+              </p>
+              <button className="button quiet" onClick={recoverScan} disabled={busy}>
+                Mark interrupted and restart
+              </button>
+            </div>
+          ) : scans[0]?.status === "confirm_empty" ? (
             <div className="scan-warning" role="status">
               <p>{scans[0].error}</p>
               <button className="button quiet" onClick={confirmEmptyScan} disabled={busy}>

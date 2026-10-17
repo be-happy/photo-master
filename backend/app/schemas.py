@@ -29,11 +29,20 @@ class ScanResult(BaseModel):
     jobs_total: int
     jobs_finished: int
     error: str | None
+    created_at: datetime
+    task_state: str | None = None
+    active_stage: str | None = None
+    current_path: str | None = None
+    library_files_discovered: int | None = None
+    library_jobs_queued: int | None = None
+    recovery_available: bool = False
+    message: str | None = None
 
 
 class WorkerTaskInfo(BaseModel):
     task_id: str
     task_name: str
+    scan_id: str | None = None
     active_photo_path: str | None
     active_stage: str | None
     active_started_at: datetime | None
