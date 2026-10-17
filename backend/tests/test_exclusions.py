@@ -10,7 +10,7 @@ from sqlalchemy.pool import StaticPool
 from app import main, tasks
 from app.db import Base
 from app.exclusions import is_excluded
-from app.models import Photo, Scan, ScanExclusion, Source
+from app.models import Photo, Scan, ScanExclusion, Source, UnsupportedFile
 
 
 @pytest.fixture
@@ -193,6 +193,137 @@ def test_library_excluded_photo_is_not_marked_missing(exclusion_app) -> None:
     with test_session() as db:
         assert db.get(Photo, photo_id).availability == "available"
         assert db.get(Photo, missing_photo_id).availability == "missing"
+
+
+def test_library_scan_tracks_unsupported_files_and_reconciles_complete_scan(
+    exclusion_app, monkeypatch
+) -> None:
+    client, test_session, photo_root = exclusion_app
+    (photo_root / "clip.MOV").write_bytes(b"video bytes")
+    (photo_root / "second.mov").write_bytes(b"second video")
+    (photo_root / "README").write_bytes(b"extensionless bytes")
+    excluded_directory = photo_root / "archive"
+    excluded_directory.mkdir()
+    (excluded_directory / "kept.avi").write_bytes(b"excluded video")
+    monkeypatch.setattr(tasks.process_photo, "apply_async", lambda *args, **kwargs: None)
+    monkeypatch.setattr(tasks, "_update_active_task", lambda *args, **kwargs: None)
+
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        db.add(source)
+        db.flush()
+        scan = Scan(source_id=source.id, status="queued")
+        db.add(scan)
+        db.flush()
+        db.add(
+            ScanExclusion(
+                scan_type="library",
+                scan_id=scan.id,
+                patterns="archive",
+            )
+        )
+        db.add_all(
+            [
+                UnsupportedFile(
+                    location="library",
+                    relative_path="gone.avi",
+                    extension=".avi",
+                    file_size=20,
+                    modified_ns=0,
+                    last_seen_scan_id=uuid4(),
+                ),
+                UnsupportedFile(
+                    location="library",
+                    relative_path="archive/kept.avi",
+                    extension=".avi",
+                    file_size=14,
+                    modified_ns=0,
+                    last_seen_scan_id=uuid4(),
+                ),
+            ]
+        )
+        db.commit()
+        scan_id = scan.id
+        source_id = source.id
+
+    tasks.scan_library.run(str(scan_id), str(source_id))
+
+    with test_session() as db:
+        records = {
+            record.relative_path: record
+            for record in db.query(UnsupportedFile).all()
+        }
+        assert set(records) == {
+            "clip.MOV",
+            "second.mov",
+            "README",
+            "archive/kept.avi",
+        }
+        assert records["clip.MOV"].extension == ".mov"
+        assert records["clip.MOV"].file_size == len(b"video bytes")
+        assert records["README"].extension is None
+        assert records["README"].file_size == len(b"extensionless bytes")
+        assert records["archive/kept.avi"].last_seen_scan_id == scan_id
+
+    response = client.get("/api/unsupported-files")
+    assert response.status_code == 200
+    buckets = {
+        (bucket["location"], bucket["extension"]): bucket
+        for bucket in response.json()["buckets"]
+    }
+    assert buckets[("library", ".mov")]["files"] == 2
+    assert buckets[("library", ".mov")]["bytes"] == len(b"video bytessecond video")
+    assert buckets[("library", None)]["files"] == 1
+    paths = client.get(
+        "/api/unsupported-files?location=library&extension=.mov"
+    ).json()
+    assert paths["total"] == 2
+    assert paths["items"][0]["relative_path"] == "clip.MOV"
+    assert paths["items"][0]["file_size"] == len(b"video bytes")
+    next_page = client.get(
+        "/api/unsupported-files?location=library&extension=.mov&limit=1&offset=1"
+    ).json()
+    assert next_page["total"] == 2
+    assert next_page["items"][0]["relative_path"] == "second.mov"
+
+
+def test_incomplete_library_scan_does_not_reconcile_unsupported_files(
+    exclusion_app, monkeypatch
+) -> None:
+    _, test_session, photo_root = exclusion_app
+    monkeypatch.setattr(tasks, "_update_active_task", lambda *args, **kwargs: None)
+
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        db.add(source)
+        db.flush()
+        scan = Scan(source_id=source.id, status="queued")
+        db.add(scan)
+        db.flush()
+        db.add(
+            UnsupportedFile(
+                location="library",
+                relative_path="unseen.mov",
+                extension=".mov",
+                file_size=12,
+                modified_ns=0,
+                last_seen_scan_id=uuid4(),
+            )
+        )
+        db.commit()
+        scan_id = scan.id
+        source_id = source.id
+
+    def incomplete_walk(*_args, **kwargs):
+        yield str(photo_root), [], []
+        kwargs["onerror"](PermissionError("scan traversal blocked"))
+
+    monkeypatch.setattr(tasks.os, "walk", incomplete_walk)
+    tasks.scan_library.run(str(scan_id), str(source_id))
+
+    with test_session() as db:
+        assert db.get(Scan, scan_id).status == "failed"
+        assert db.query(UnsupportedFile).filter_by(relative_path="unseen.mov").one()
 
 
 def test_globs_match_relative_paths_and_root_globstar() -> None:

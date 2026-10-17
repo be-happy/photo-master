@@ -1,6 +1,7 @@
 import hashlib
 import logging
 import os
+import stat as stat_module
 import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -25,6 +26,7 @@ from app.models import (
     Scan,
     ScanExclusion,
     Source,
+    UnsupportedFile,
     utc_now,
 )
 from app.processing import (
@@ -218,6 +220,56 @@ def _relative_catalog_path(path: str, root: Path) -> str | None:
         return None
 
 
+def _unsupported_file_records(db, location: str) -> dict[str, UnsupportedFile]:
+    return {
+        record.relative_path: record
+        for record in db.scalars(
+            select(UnsupportedFile).where(UnsupportedFile.location == location)
+        ).all()
+    }
+
+
+def _record_unsupported_file(
+    db,
+    records: dict[str, UnsupportedFile],
+    *,
+    location: str,
+    relative_path: str,
+    path: Path,
+    file_stat: os.stat_result,
+    scan_id: UUID,
+) -> None:
+    record = records.get(relative_path)
+    if record is None:
+        record = UnsupportedFile(location=location, relative_path=relative_path)
+        records[relative_path] = record
+        db.add(record)
+    record.extension = path.suffix.lower() or None
+    record.file_size = file_stat.st_size
+    record.modified_ns = file_stat.st_mtime_ns
+    record.last_seen_scan_id = scan_id
+
+
+def _reconcile_unsupported_files(
+    db,
+    *,
+    location: str,
+    scan_id: UUID,
+    records: dict[str, UnsupportedFile],
+    patterns: list[str],
+) -> None:
+    for record in records.values():
+        if is_excluded(record.relative_path, patterns):
+            record.last_seen_scan_id = scan_id
+    db.flush()
+    db.execute(
+        delete(UnsupportedFile).where(
+            UnsupportedFile.location == location,
+            UnsupportedFile.last_seen_scan_id != scan_id,
+        )
+    )
+
+
 def _is_within(path: Path, root: Path) -> bool:
     try:
         path.relative_to(root)
@@ -296,12 +348,14 @@ def scan_library(self, scan_id: str, source_id: str) -> None:
             previous_photos = db.scalars(
                 select(Photo).where(Photo.source_id == source_uuid)
             ).all()
+            unsupported_records = _unsupported_file_records(db, "library")
             previous_photo_count = 0
             for photo in previous_photos:
                 relative_path = _relative_catalog_path(photo.file_path, root)
                 if relative_path is None or not is_excluded(relative_path, patterns):
                     previous_photo_count += 1
             discovered_files = 0
+            unsupported_files = 0
             visited_directories: set[Path] = set()
 
             for directory, dirnames, filenames in os.walk(
@@ -341,16 +395,31 @@ def scan_library(self, scan_id: str, source_id: str) -> None:
                 dirnames[:] = included_directories
                 for filename in filenames:
                     path = Path(directory) / filename
+                    relative_path = path.relative_to(root).as_posix()
                     if path.is_symlink():
                         target = _resolve_library_symlink(path, root, external_roots)
                         if target.is_dir():
                             raise OSError(f"Library directory symlink was not traversed: {path}")
-                    if path.suffix.lower() not in SUPPORTED_EXTENSIONS:
-                        continue
-                    if path.is_symlink() and not target.is_file():
-                        raise OSError(f"Library symlink is not a regular file: {path}")
-                    relative_path = path.relative_to(root).as_posix()
+                        if not target.is_file():
+                            raise OSError(f"Library symlink is not a regular file: {path}")
                     if is_excluded(relative_path, patterns):
+                        continue
+                    file_stat = path.stat()
+                    if not stat_module.S_ISREG(file_stat.st_mode):
+                        continue
+                    if path.suffix.lower() not in SUPPORTED_EXTENSIONS:
+                        _record_unsupported_file(
+                            db,
+                            unsupported_records,
+                            location="library",
+                            relative_path=relative_path,
+                            path=path,
+                            file_stat=file_stat,
+                            scan_id=scan_uuid,
+                        )
+                        unsupported_files += 1
+                        if unsupported_files % 250 == 0:
+                            db.commit()
                         continue
                     discovered_files += 1
                     _update_active_task(
@@ -360,8 +429,7 @@ def scan_library(self, scan_id: str, source_id: str) -> None:
                         library_files_discovered=discovered_files,
                         library_jobs_queued=discovered_jobs,
                     )
-                    stat = path.stat()
-                    modified_at = datetime.fromtimestamp(stat.st_mtime, timezone.utc)
+                    modified_at = datetime.fromtimestamp(file_stat.st_mtime, timezone.utc)
                     photo = db.scalar(
                         select(Photo).where(
                             Photo.source_id == source_uuid,
@@ -379,13 +447,13 @@ def scan_library(self, scan_id: str, source_id: str) -> None:
                         db.add(photo)
                     changed = (
                         is_new
-                        or photo.file_size != stat.st_size
+                        or photo.file_size != file_stat.st_size
                         or photo.modified_at != modified_at
                         or not photo.thumbnail_path
                         or not Path(photo.thumbnail_path).is_file()
                     )
                     photo.file_name = path.name
-                    photo.file_size = stat.st_size
+                    photo.file_size = file_stat.st_size
                     photo.modified_at = modified_at
                     photo.availability = "available"
                     photo.last_seen_scan_id = scan_uuid
@@ -428,6 +496,13 @@ def scan_library(self, scan_id: str, source_id: str) -> None:
                 library_jobs_queued=discovered_jobs,
             )
             source.last_scan_at = utc_now()
+            _reconcile_unsupported_files(
+                db,
+                location="library",
+                scan_id=scan_uuid,
+                records=unsupported_records,
+                patterns=patterns,
+            )
             for photo in previous_photos:
                 relative_path = _relative_catalog_path(photo.file_path, root)
                 if relative_path is not None and is_excluded(relative_path, patterns):
@@ -643,6 +718,7 @@ def scan_inbox(self, scan_id: str) -> None:
             scan = db.get(InboxScan, scan_uuid)
             if scan is None:
                 raise ValueError(f"Inbox scan {scan_id} no longer exists")
+            unsupported_records = _unsupported_file_records(db, "inbox")
             for directory, dirnames, filenames in os.walk(
                 inbox_root, topdown=True, onerror=on_walk_error
             ):
@@ -663,10 +739,26 @@ def scan_inbox(self, scan_id: str) -> None:
                 ]
                 for filename in filenames:
                     path = Path(directory) / filename
-                    if path.suffix.lower() not in SUPPORTED_EXTENSIONS:
-                        continue
                     relative_path = path.relative_to(inbox_root).as_posix()
                     if is_excluded(relative_path, patterns):
+                        continue
+                    if path.suffix.lower() not in SUPPORTED_EXTENSIONS:
+                        if path.is_symlink():
+                            continue
+                        file_stat = path.lstat()
+                        if not stat_module.S_ISREG(file_stat.st_mode):
+                            continue
+                        _record_unsupported_file(
+                            db,
+                            unsupported_records,
+                            location="inbox",
+                            relative_path=relative_path,
+                            path=path,
+                            file_stat=file_stat,
+                            scan_id=scan_uuid,
+                        )
+                        if len(unsupported_records) % 250 == 0:
+                            db.commit()
                         continue
                     _update_active_task(
                         self.request.id or scan_id,
@@ -824,6 +916,13 @@ def scan_inbox(self, scan_id: str) -> None:
             scan.exact_matches = counts["exact_matches"]
             scan.unmatched = counts["unmatched"]
             scan.damaged = counts["damaged"]
+            _reconcile_unsupported_files(
+                db,
+                location="inbox",
+                scan_id=scan_uuid,
+                records=unsupported_records,
+                patterns=patterns,
+            )
             scan.status = "completed"
             scan.finished_at = utc_now()
             db.commit()

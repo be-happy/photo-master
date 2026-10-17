@@ -29,6 +29,7 @@ from app.models import (
     Scan,
     ScanExclusion,
     Source,
+    UnsupportedFile,
     utc_now,
 )
 from app.schemas import (
@@ -43,6 +44,9 @@ from app.schemas import (
     ReportBucket,
     ScanResult,
     TrashItemResult,
+    UnsupportedFileInventory,
+    UnsupportedFileBucket,
+    UnsupportedFileEntry,
     VisualMatchResult,
     WorkerInfo,
     WorkerState,
@@ -1094,6 +1098,101 @@ def library_report() -> LibraryReport:
         by_camera=to_buckets("by_camera"),
         by_location=to_buckets("by_location"),
         by_file_type=to_buckets("by_file_type"),
+    )
+
+
+@app.get("/api/unsupported-files", response_model=UnsupportedFileInventory)
+def unsupported_file_inventory(
+    location: Literal["library", "inbox"] | None = Query(None),
+    extension: str | None = Query(None),
+    no_extension: bool = Query(False),
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+) -> UnsupportedFileInventory:
+    if (extension is not None or no_extension) and location is None:
+        raise HTTPException(
+            status_code=422,
+            detail="Select a location before filtering unsupported files by extension",
+        )
+    if extension is not None and no_extension:
+        raise HTTPException(
+            status_code=422,
+            detail="Choose either an extension or extensionless files",
+        )
+
+    with SessionLocal() as db:
+        grouped = db.execute(
+            select(
+                UnsupportedFile.location,
+                UnsupportedFile.extension,
+                func.count(),
+                func.coalesce(func.sum(UnsupportedFile.file_size), 0),
+            ).group_by(UnsupportedFile.location, UnsupportedFile.extension)
+        ).all()
+        buckets = [
+            UnsupportedFileBucket(
+                location=group_location,
+                extension=group_extension,
+                files=file_count,
+                bytes=file_bytes,
+            )
+            for group_location, group_extension, file_count, file_bytes in sorted(
+                grouped,
+                key=lambda row: (
+                    row[0],
+                    -(row[2]),
+                    row[1] is None,
+                    row[1] or "",
+                ),
+            )
+        ]
+        conditions = []
+        if location is not None:
+            conditions.append(UnsupportedFile.location == location)
+        if extension is not None:
+            conditions.append(UnsupportedFile.extension == extension.lower())
+        elif no_extension:
+            conditions.append(UnsupportedFile.extension.is_(None))
+        total = (
+            db.scalar(
+                select(func.count())
+                .select_from(UnsupportedFile)
+                .where(*conditions)
+            )
+            if location is not None
+            else 0
+        )
+        rows = (
+            db.scalars(
+                select(UnsupportedFile)
+                .where(*conditions)
+                .order_by(UnsupportedFile.relative_path)
+                .offset(offset)
+                .limit(limit)
+            ).all()
+            if location is not None
+            else []
+        )
+
+    return UnsupportedFileInventory(
+        buckets=buckets,
+        selected_location=location,
+        selected_extension=extension.lower() if extension is not None else None,
+        no_extension=no_extension,
+        total=total or 0,
+        offset=offset,
+        limit=limit,
+        items=[
+            UnsupportedFileEntry(
+                relative_path=row.relative_path,
+                extension=row.extension,
+                file_size=row.file_size,
+                modified_at=datetime.fromtimestamp(
+                    row.modified_ns / 1_000_000_000, timezone.utc
+                ),
+            )
+            for row in rows
+        ],
     )
 
 

@@ -19,6 +19,7 @@ from app.models import (
     PhotoFingerprint,
     ScanExclusion,
     Source,
+    UnsupportedFile,
 )
 
 
@@ -162,6 +163,99 @@ def test_inbox_scan_classifies_exact_unmatched_and_damaged_files(
     assert thumbnail.status_code == 200
     assert original.read_bytes() == original_bytes
     assert inbox_copy.read_bytes() == inbox_copy_bytes
+
+
+def test_inbox_scan_tracks_and_reconciles_unsupported_files(inbox_client) -> None:
+    client, test_session, _, inbox_root = inbox_client
+    video = inbox_root / "clip.AVI"
+    extensionless = inbox_root / "README"
+    video.write_bytes(b"video bytes")
+    extensionless.write_bytes(b"no suffix")
+
+    with test_session() as db:
+        stale = UnsupportedFile(
+            location="inbox",
+            relative_path="gone.wav",
+            extension=".wav",
+            file_size=10,
+            modified_ns=0,
+            last_seen_scan_id=uuid4(),
+        )
+        first_scan = InboxScan(status="queued")
+        db.add_all([stale, first_scan])
+        db.commit()
+        first_scan_id = first_scan.id
+
+    tasks.scan_inbox.run(str(first_scan_id))
+
+    with test_session() as db:
+        records = {
+            record.relative_path: record
+            for record in db.query(UnsupportedFile).filter_by(location="inbox").all()
+        }
+        assert set(records) == {"clip.AVI", "README"}
+        assert records["clip.AVI"].extension == ".avi"
+        assert records["clip.AVI"].file_size == len(b"video bytes")
+        assert records["README"].extension is None
+        assert records["README"].file_size == len(b"no suffix")
+        second_scan = InboxScan(status="queued")
+        db.add(second_scan)
+        db.commit()
+        second_scan_id = second_scan.id
+
+    video.unlink()
+    tasks.scan_inbox.run(str(second_scan_id))
+
+    with test_session() as db:
+        assert [
+            record.relative_path
+            for record in db.query(UnsupportedFile).filter_by(location="inbox").all()
+        ] == ["README"]
+
+    response = client.get("/api/unsupported-files?location=inbox&no_extension=true")
+    assert response.status_code == 200
+    assert response.json()["total"] == 1
+    assert response.json()["items"][0]["relative_path"] == "README"
+
+
+def test_incomplete_inbox_scan_does_not_reconcile_unsupported_files(
+    inbox_client, monkeypatch
+) -> None:
+    _, test_session, photo_root, inbox_root = inbox_client
+    with test_session() as db:
+        scan = InboxScan(status="queued")
+        db.add_all(
+            [
+                scan,
+                UnsupportedFile(
+                    location="inbox",
+                    relative_path="unseen.avi",
+                    extension=".avi",
+                    file_size=12,
+                    modified_ns=0,
+                    last_seen_scan_id=uuid4(),
+                ),
+            ]
+        )
+        db.commit()
+        scan_id = scan.id
+
+    original_walk = tasks.os.walk
+
+    def incomplete_walk(path, *args, **kwargs):
+        if Path(path) == inbox_root:
+            yield str(inbox_root), [], []
+            kwargs["onerror"](PermissionError("scan traversal blocked"))
+            return
+        yield from original_walk(path, *args, **kwargs)
+
+    monkeypatch.setattr(tasks.os, "walk", incomplete_walk)
+    with pytest.raises(PermissionError, match="scan traversal blocked"):
+        tasks.scan_inbox.run(str(scan_id))
+
+    with test_session() as db:
+        assert db.get(InboxScan, scan_id).status == "failed"
+        assert db.query(UnsupportedFile).filter_by(relative_path="unseen.avi").one()
 
 
 def test_inbox_scan_endpoint_prevents_parallel_scans(inbox_client, monkeypatch) -> None:

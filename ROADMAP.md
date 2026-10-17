@@ -42,6 +42,11 @@ This document tracks completed and planned work. Checked items are complete. See
   - Show catalog-fingerprint preparation progress against the known catalog count; do not add an extra filesystem pass merely to estimate Inbox totals.
   - Distinguish scan traversal/reconciliation from photo-processing job completion, batch transient counters while keeping the current path fresh, and show no ETA.
   - Surface scan queue/worker state and last recorded progress; provide explicit recovery for stale scans with no queued or active task.
+- [x] Inventory files skipped because their formats are unsupported:
+  - During existing library and Inbox traversals, persist metadata-only records for unsupported regular files: location, relative path, normalized extension (or extensionless), size, modified time, and last-seen scan.
+  - Reuse scan exclusions and existing traversal/safety rules; do not read or modify file contents or add another filesystem pass.
+  - Reconcile unseen inventory entries only after a complete accessible scan, keeping library and Inbox entries separate.
+  - Show counts and bytes by extension/location and allow inspecting the observed paths to guide future format support.
 - [ ] Refine scan progress, search and preview details, error reporting, and responsive layout based on use.
 
 ## Before regular use

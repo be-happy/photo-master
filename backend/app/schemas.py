@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, field_validator
@@ -100,6 +101,31 @@ class LibraryReport(BaseModel):
     by_camera: list[ReportBucket]
     by_location: list[ReportBucket]
     by_file_type: list[ReportBucket]
+
+
+class UnsupportedFileBucket(BaseModel):
+    location: Literal["library", "inbox"]
+    extension: str | None
+    files: int
+    bytes: int
+
+
+class UnsupportedFileEntry(BaseModel):
+    relative_path: str
+    extension: str | None
+    file_size: int
+    modified_at: datetime
+
+
+class UnsupportedFileInventory(BaseModel):
+    buckets: list[UnsupportedFileBucket]
+    selected_location: Literal["library", "inbox"] | None
+    selected_extension: str | None
+    no_extension: bool
+    total: int
+    offset: int
+    limit: int
+    items: list[UnsupportedFileEntry]
 
 
 class InboxScanResult(BaseModel):

@@ -96,6 +96,22 @@ class PhotoJob(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 
+class UnsupportedFile(Base):
+    __tablename__ = "unsupported_files"
+    __table_args__ = (
+        UniqueConstraint("location", "relative_path"),
+        Index("ix_unsupported_files_location_extension", "location", "extension"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
+    location: Mapped[str] = mapped_column(String(20))
+    relative_path: Mapped[str] = mapped_column(String(4096))
+    extension: Mapped[str | None] = mapped_column(String(255))
+    file_size: Mapped[int] = mapped_column(BigInteger)
+    modified_ns: Mapped[int] = mapped_column(BigInteger)
+    last_seen_scan_id: Mapped[UUID] = mapped_column(Uuid)
+
+
 class PhotoFingerprint(Base):
     __tablename__ = "photo_fingerprints"
 

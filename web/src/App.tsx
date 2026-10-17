@@ -90,6 +90,31 @@ type LibraryReport = {
   by_file_type: ReportBucket[];
 };
 
+type UnsupportedFileBucket = {
+  location: "library" | "inbox";
+  extension: string | null;
+  files: number;
+  bytes: number;
+};
+
+type UnsupportedFileEntry = {
+  relative_path: string;
+  extension: string | null;
+  file_size: number;
+  modified_at: string;
+};
+
+type UnsupportedFileInventory = {
+  buckets: UnsupportedFileBucket[];
+  selected_location: "library" | "inbox" | null;
+  selected_extension: string | null;
+  no_extension: boolean;
+  total: number;
+  offset: number;
+  limit: number;
+  items: UnsupportedFileEntry[];
+};
+
 type LibraryState = {
   root: string;
   status: string;
@@ -218,6 +243,12 @@ function App() {
     recent_jobs: [],
   });
   const [report, setReport] = useState<LibraryReport | null>(null);
+  const [unsupportedInventory, setUnsupportedInventory] = useState<UnsupportedFileInventory | null>(null);
+  const [unsupportedSelection, setUnsupportedSelection] = useState<{
+    location: "library" | "inbox";
+    extension: string | null;
+  } | null>(null);
+  const [unsupportedLoading, setUnsupportedLoading] = useState(false);
   const [library, setLibrary] = useState<LibraryState | null>(null);
   const [selectedPhoto, setSelectedPhoto] = useState<Photo | null>(null);
   const [selectedInboxItem, setSelectedInboxItem] = useState<InboxItem | null>(null);
@@ -294,9 +325,17 @@ function App() {
     let cancelled = false;
     async function loadReport() {
       try {
-        const result = await api<LibraryReport>("/reports/library");
+        const [result, unsupportedResult] = await Promise.all([
+          api<LibraryReport>("/reports/library"),
+          api<UnsupportedFileInventory>("/unsupported-files"),
+        ]);
         if (!cancelled) {
           setReport(result);
+          setUnsupportedInventory((current) =>
+            current
+              ? { ...current, buckets: unsupportedResult.buckets }
+              : unsupportedResult,
+          );
           setNotice("");
         }
       } catch (error) {
@@ -312,6 +351,37 @@ function App() {
       window.clearInterval(timer);
     };
   }, [activeView]);
+
+  async function showUnsupportedFiles(
+    selection: { location: "library" | "inbox"; extension: string | null },
+    offset = 0,
+  ) {
+    setUnsupportedSelection(selection);
+    setUnsupportedLoading(true);
+    setUnsupportedInventory((current) =>
+      current ? { ...current, total: 0, offset, items: [] } : current,
+    );
+    const params = new URLSearchParams({
+      location: selection.location,
+      limit: "100",
+      offset: String(offset),
+    });
+    if (selection.extension === null) {
+      params.set("no_extension", "true");
+    } else {
+      params.set("extension", selection.extension);
+    }
+    try {
+      setUnsupportedInventory(
+        await api<UnsupportedFileInventory>(`/unsupported-files?${params.toString()}`),
+      );
+      setNotice("");
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "Could not load unsupported-file paths.");
+    } finally {
+      setUnsupportedLoading(false);
+    }
+  }
 
   async function saveExclusions(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -891,6 +961,131 @@ function App() {
               </div>
             </>
           )}
+          <section className="unsupported-inventory">
+            <div className="catalog-header">
+              <div>
+                <h2>Unsupported files</h2>
+                <p>
+                  Metadata-only inventory of files skipped by scans. A file is added or
+                  refreshed when its location is scanned.
+                </p>
+              </div>
+            </div>
+            {!unsupportedInventory ? (
+              <p className="muted-panel">Loading unsupported-file inventory…</p>
+            ) : unsupportedInventory.buckets.length === 0 ? (
+              <p className="muted-panel">
+                No unsupported files have been recorded yet. Run a library or Inbox scan to
+                populate this inventory.
+              </p>
+            ) : (
+              <div className="report-grid">
+                {(["library", "inbox"] as const).map((location) => {
+                  const buckets = unsupportedInventory.buckets.filter(
+                    (bucket) => bucket.location === location,
+                  );
+                  return (
+                    <section className="report-card" key={location}>
+                      <h3>{location === "library" ? "Library" : "Inbox"}</h3>
+                      {buckets.length === 0 ? (
+                        <p className="muted-panel">No unsupported files recorded</p>
+                      ) : (
+                        <div className="report-table">
+                          {buckets.map((bucket) => (
+                            <button
+                              className="report-row unsupported-file-bucket"
+                              key={bucket.extension ?? "(no extension)"}
+                              disabled={unsupportedLoading}
+                              onClick={() => void showUnsupportedFiles({
+                                location,
+                                extension: bucket.extension,
+                              })}
+                            >
+                              <strong>{bucket.extension ?? "(no extension)"}</strong>
+                              <span>{bucket.files.toLocaleString()} files</span>
+                              <span>{formatBytes(bucket.bytes)}</span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </section>
+                  );
+                })}
+              </div>
+            )}
+            {unsupportedSelection && unsupportedInventory && (
+              <section className="report-card unsupported-file-list">
+                <div className="unsupported-file-heading">
+                  <h3>
+                    {unsupportedSelection.location === "library" ? "Library" : "Inbox"}
+                    {" · "}{unsupportedSelection.extension ?? "(no extension)"}
+                    {" · "}{unsupportedInventory.total.toLocaleString()} files
+                  </h3>
+                  <button
+                    className="button quiet"
+                    onClick={() => {
+                      setUnsupportedSelection(null);
+                      setUnsupportedInventory((current) =>
+                        current ? { ...current, items: [], total: 0 } : current,
+                      );
+                    }}
+                  >
+                    Close
+                  </button>
+                </div>
+                {unsupportedLoading ? (
+                  <p className="muted-panel">Loading file paths…</p>
+                ) : unsupportedInventory.items.length === 0 ? (
+                  <p className="muted-panel">No files in this group</p>
+                ) : (
+                  <>
+                    <div className="unsupported-file-paths">
+                      {unsupportedInventory.items.map((item) => (
+                        <div className="unsupported-file-path" key={item.relative_path}>
+                          <code>{item.relative_path}</code>
+                          <span>{formatBytes(item.file_size)}</span>
+                          <time>{new Date(item.modified_at).toLocaleString()}</time>
+                        </div>
+                      ))}
+                    </div>
+                    <div className="unsupported-file-pagination">
+                      <span>
+                        Showing {unsupportedInventory.offset + 1}–
+                        {unsupportedInventory.offset + unsupportedInventory.items.length}
+                        {" of "}{unsupportedInventory.total.toLocaleString()}
+                      </span>
+                      <div>
+                        <button
+                          className="button quiet"
+                          disabled={unsupportedLoading || unsupportedInventory.offset === 0}
+                          onClick={() => void showUnsupportedFiles(
+                            unsupportedSelection,
+                            Math.max(0, unsupportedInventory.offset - unsupportedInventory.limit),
+                          )}
+                        >
+                          Previous
+                        </button>
+                        <button
+                          className="button quiet"
+                          disabled={
+                            unsupportedLoading ||
+                            unsupportedInventory.offset + unsupportedInventory.items.length >=
+                              unsupportedInventory.total
+                          }
+                          onClick={() => void showUnsupportedFiles(
+                            unsupportedSelection,
+                            unsupportedInventory.offset + unsupportedInventory.limit,
+                          )}
+                        >
+                          Next
+                        </button>
+                      </div>
+                    </div>
+                  </>
+                )}
+              </section>
+            )}
+          </section>
         </section>
       ) : activeView === "trash" ? (
         <section className="trash-workspace">
