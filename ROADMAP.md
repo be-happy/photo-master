@@ -22,6 +22,11 @@ This document tracks completed and planned work. Checked items are complete. See
 - [x] Add a reviewed-inbox action to move the incoming file to `data/trash` while leaving matched library originals untouched; preserve relative paths, prevent overwrites, record actions, and support restore.
 - [x] Add a remembered skip-confirmation option and contextual Ctrl+X/Cmd+X shortcut for moving the open reviewed inbox candidate to Trash.
 - [x] Reconcile recorded Trash actions against files on disk whenever the Trash API is refreshed, so manual removals update the Trash list and badge on the next UI poll.
+- [x] Reconcile Inbox and Trash records against their respective folders when each view is refreshed:
+  - Require the corresponding folder to be accessible before reconciling; report inspection errors rather than treating them as missing files.
+  - Remove Inbox records only when their path no longer identifies a regular file, along with dependent match and file-action history; preserve records involved in an in-progress move or restore.
+  - Remove stale Trash action records when their trashed file is absent or is no longer a regular file, so neither view displays phantom entries.
+  - Cover missing files, inaccessible folders, dependent-record cleanup, and in-progress actions with API tests.
 - [ ] Refine scan progress, search and preview details, error reporting, and responsive layout based on use.
 
 ## Before regular use

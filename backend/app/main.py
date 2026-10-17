@@ -12,7 +12,7 @@ from uuid import UUID
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse
 from redis import Redis
-from sqlalchemy import func, or_, select
+from sqlalchemy import delete, func, or_, select
 
 from app.config import get_settings
 from app.db import SessionLocal, init_db
@@ -133,10 +133,72 @@ def _safe_file_path(root: Path, relative_path: str, *, create_parents: bool) -> 
         if stat.S_ISLNK(parent_stat.st_mode):
             raise ValueError("Refusing to move files through a symbolic link")
         if not stat.S_ISDIR(parent_stat.st_mode):
+            if not create_parents:
+                raise FileNotFoundError(
+                    "The file's parent path is not a directory"
+                ) from None
             raise ValueError("A path component is not a directory")
         if parent.resolve(strict=True) != parent:
             raise ValueError("Refusing to move files through a symbolic link")
     return parent / parts[-1]
+
+
+def _resolve_directory(root: Path, label: str) -> Path:
+    try:
+        resolved = root.resolve(strict=True)
+        if not stat.S_ISDIR(resolved.stat().st_mode):
+            raise NotADirectoryError(f"{label} folder is unavailable: {resolved}")
+        return resolved
+    except OSError as error:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Could not inspect {label} folder: {error}",
+        ) from error
+
+
+def _regular_file_exists(root: Path, relative_path: str, label: str) -> bool:
+    try:
+        path = _safe_file_path(root, relative_path, create_parents=False)
+        return stat.S_ISREG(path.lstat().st_mode)
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError) as error:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Could not inspect {label} file {relative_path}: {error}",
+        ) from error
+
+
+def _reconcile_inbox_items(db) -> None:
+    inbox_root = _resolve_directory(settings.inbox_root, "Inbox")
+    items = db.scalars(select(InboxItem)).all()
+    stale_ids = [
+        item.id
+        for item in items
+        if not _regular_file_exists(inbox_root, item.relative_path, "Inbox")
+    ]
+    if not stale_ids:
+        return
+
+    protected_ids = set(
+        db.scalars(
+            select(InboxFileAction.inbox_item_id).where(
+                InboxFileAction.inbox_item_id.in_(stale_ids),
+                InboxFileAction.status.in_(("moving", "trashed", "restoring")),
+            )
+        ).all()
+    )
+    removed_ids = set(stale_ids) - protected_ids
+    if not removed_ids:
+        return
+    db.execute(delete(InboxMatch).where(InboxMatch.inbox_item_id.in_(removed_ids)))
+    db.execute(
+        delete(InboxFileAction).where(
+            InboxFileAction.inbox_item_id.in_(removed_ids)
+        )
+    )
+    db.execute(delete(InboxItem).where(InboxItem.id.in_(removed_ids)))
+    db.commit()
 
 
 def _move_file_no_overwrite(source: Path, destination: Path) -> None:
@@ -358,12 +420,13 @@ def inbox_items(
     offset: int = Query(default=0, ge=0),
 ) -> InboxResult:
     with SessionLocal() as db:
+        _reconcile_inbox_items(db)
         scan = db.scalar(select(InboxScan).order_by(InboxScan.created_at.desc()).limit(1))
         if scan is None:
             return InboxResult(scan=None, items=[])
         active_item_ids = InboxItem.id.not_in(
             select(InboxFileAction.inbox_item_id).where(
-                InboxFileAction.status == "trashed"
+                InboxFileAction.status.in_(("moving", "trashed", "restoring"))
             )
         )
         items = db.scalars(
@@ -520,47 +583,27 @@ def list_trash(
     offset: int = Query(default=0, ge=0),
 ) -> list[TrashItemResult]:
     with SessionLocal() as db:
-        try:
-            trash_root = settings.trash_root.resolve(strict=True)
-            if not trash_root.is_dir():
-                raise NotADirectoryError(f"Trash folder is unavailable: {trash_root}")
-        except OSError as error:
-            raise HTTPException(
-                status_code=503,
-                detail=f"Could not inspect Trash folder: {error}",
-            ) from error
+        trash_root = _resolve_directory(settings.trash_root, "Trash")
 
         rows = db.execute(
             select(InboxFileAction, InboxItem)
             .join(InboxItem, InboxItem.id == InboxFileAction.inbox_item_id)
-            .where(InboxFileAction.status == "trashed")
+            .where(InboxFileAction.status.in_(("trashed", "removed")))
             .order_by(InboxFileAction.created_at.desc())
         ).all()
         active_rows: list[tuple[InboxFileAction, InboxItem]] = []
-        changed = False
+        stale_ids: list[UUID] = []
         for action, item in rows:
-            try:
-                path = _safe_file_path(
-                    trash_root, action.relative_path, create_parents=False
-                )
-                path_stat = path.lstat()
-            except FileNotFoundError:
-                action.status = "removed"
-                action.error = None
-                changed = True
-                continue
-            except (OSError, ValueError) as error:
-                raise HTTPException(
-                    status_code=503,
-                    detail=f"Could not inspect trashed file {action.relative_path}: {error}",
-                ) from error
-            if not stat.S_ISREG(path_stat.st_mode):
-                action.status = "removed"
-                action.error = None
-                changed = True
+            if action.status == "removed" or not _regular_file_exists(
+                trash_root, action.relative_path, "Trash"
+            ):
+                stale_ids.append(action.id)
                 continue
             active_rows.append((action, item))
-        if changed:
+        if stale_ids:
+            db.execute(
+                delete(InboxFileAction).where(InboxFileAction.id.in_(stale_ids))
+            )
             db.commit()
         return [
             _trash_result(action, item)
