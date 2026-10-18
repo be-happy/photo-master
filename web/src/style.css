@@ -213,7 +213,12 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
 .report-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 13px; }
 .report-table { display: grid; gap: 5px; }
 .report-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 12px; padding: 7px 8px; border-radius: 4px; background: #191a17; color: #aeb1a5; font-size: 9px; }
+.report-row.with-share { grid-template-columns: minmax(0, 1fr) auto auto; row-gap: 5px; }
 .report-row strong { overflow: hidden; color: #d1d4c9; font-size: 10px; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
+.report-share { display: grid; grid-column: 1 / -1; grid-template-columns: minmax(0, 1fr) 38px; align-items: center; gap: 8px; color: var(--muted); font-size: 8px; }
+.report-share-track { height: 3px; overflow: hidden; border-radius: 3px; background: #35372f; }
+.report-share-fill { display: block; height: 100%; border-radius: inherit; background: var(--accent); }
+.report-share-value { text-align: right; }
 .year-month-tabs { display: flex; gap: 5px; margin-bottom: 10px; overflow-x: auto; }
 .year-month-tab { padding: 5px 9px; border: 1px solid var(--line); border-radius: 4px; background: #191a17; color: var(--muted); font-size: 9px; cursor: pointer; }
 .year-month-tab.active { border-color: #71814c; color: var(--accent); background: #292d21; }
@@ -260,7 +265,9 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
   .job-row p { grid-column: auto; }
   .report-grid { grid-template-columns: 1fr; }
   .report-row { grid-template-columns: minmax(0, 1fr) auto; }
-  .report-row span:last-child { display: none; }
+  .report-row.with-share { grid-template-columns: minmax(0, 1fr) auto; }
+  .report-row:not(.with-share) > span:last-child, .report-row.with-share > span:nth-child(3) { display: none; }
+  .report-row .report-share { display: grid; grid-column: 1 / -1; }
   .preview-issues-heading { align-items: flex-start; flex-direction: column; }
   .preview-issues-pagination { align-items: flex-start; flex-direction: column; }
   .preview-issue-row { grid-template-columns: minmax(0, 1fr); }
