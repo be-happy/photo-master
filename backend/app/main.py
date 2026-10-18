@@ -933,6 +933,8 @@ def worker_state() -> WorkerState:
             heartbeat_at = datetime.fromisoformat(heartbeat["heartbeat_at"])
             if heartbeat_at.tzinfo is None:
                 heartbeat_at = heartbeat_at.replace(tzinfo=timezone.utc)
+            if utc_now() - heartbeat_at > timedelta(minutes=30):
+                continue
             active_tasks: list[dict[str, str]] = []
             legacy_active = control_redis.hgetall(f"workers:active:{hostname}")
             if legacy_active.get("task_id"):

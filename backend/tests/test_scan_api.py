@@ -1019,7 +1019,9 @@ def test_worker_activity_includes_library_scan_progress(test_client, monkeypatch
     assert active_task["active_scan_jobs_total"] == 12
 
 
-def test_worker_activity_marks_stale_heartbeat_offline(test_client, monkeypatch) -> None:
+def test_worker_activity_hides_workers_after_30_minutes_without_heartbeat(
+    test_client, monkeypatch
+) -> None:
     client, _ = test_client
 
     class FakeRedis:
@@ -1027,11 +1029,17 @@ def test_worker_activity_marks_stale_heartbeat_offline(test_client, monkeypatch)
             return None
 
         def scan_iter(self, pattern):
-            return ["workers:heartbeat:stale-worker"]
+            return [
+                "workers:heartbeat:stale-worker",
+                "workers:heartbeat:offline-worker",
+            ]
 
         def hgetall(self, key):
             if key == "workers:heartbeat:stale-worker":
-                stale = datetime.now(timezone.utc).replace(year=2020)
+                stale = datetime.now(timezone.utc) - timedelta(minutes=31)
+                return {"heartbeat_at": stale.isoformat()}
+            if key == "workers:heartbeat:offline-worker":
+                stale = datetime.now(timezone.utc) - timedelta(minutes=1)
                 return {"heartbeat_at": stale.isoformat()}
             return {}
 
@@ -1040,4 +1048,7 @@ def test_worker_activity_marks_stale_heartbeat_offline(test_client, monkeypatch)
     response = client.get("/api/workers")
 
     assert response.status_code == 200
-    assert response.json()["workers"][0]["online"] is False
+    workers = response.json()["workers"]
+    assert len(workers) == 1
+    assert workers[0]["name"] == "offline-worker"
+    assert workers[0]["online"] is False
