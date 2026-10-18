@@ -33,8 +33,7 @@ from app.models import (
 )
 from app.processing import (
     SUPPORTED_EXTENSIONS,
-    create_thumbnail,
-    extract_metadata,
+    analyze_photo,
     visual_fingerprint,
     visual_hash_bands,
     visual_hash_distance,
@@ -1334,9 +1333,9 @@ def process_inbox_item(self, item_id: str, scan_id_text: str) -> None:
                     inbox_item.file_size = file_stat.st_size
                     inbox_item.modified_ns = file_stat.st_mtime_ns
                     inbox_item.sha256 = _sha256_file(resolved_path)
-                    metadata = extract_metadata(resolved_path)
-                    create_thumbnail(resolved_path, thumbnail_path)
-                    inbox_item.visual_hash = visual_fingerprint(resolved_path)
+                    metadata, inbox_item.visual_hash = analyze_photo(
+                        resolved_path, thumbnail_path
+                    )
                     final_stat = resolved_path.stat()
                     if (final_stat.st_size, final_stat.st_mtime_ns) != (
                         file_stat.st_size,
@@ -1438,12 +1437,9 @@ def process_photo(self, job_id: str) -> None:
 
     try:
         initial_stat = photo_path.stat()
-        _set_active_task_stage(job_id, self, "Reading photo metadata")
-        metadata = extract_metadata(photo_path)
-        _set_active_task_stage(job_id, self, "Generating preview")
-        create_thumbnail(photo_path, thumbnail_path)
+        _set_active_task_stage(job_id, self, "Reading metadata and generating preview")
+        metadata, visual_hash = analyze_photo(photo_path, thumbnail_path)
         sha256 = _sha256_file(photo_path)
-        visual_hash = visual_fingerprint(photo_path)
         final_stat = photo_path.stat()
         if (initial_stat.st_size, initial_stat.st_mtime_ns) != (
             final_stat.st_size,

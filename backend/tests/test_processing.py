@@ -1,11 +1,18 @@
+from datetime import datetime
+from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 
+import numpy as np
 import pytest
+from exifread.utils import Ratio
 from PIL import Image, ImageDraw
 
+from app import processing
 from app.processing import (
     SUPPORTED_EXTENSIONS,
     _gps_coordinate,
+    analyze_photo,
     create_thumbnail,
     extract_metadata,
     visual_fingerprint,
@@ -68,7 +75,116 @@ def test_create_thumbnail_resizes_and_writes_jpeg(tmp_path: Path) -> None:
 
 
 def test_supported_extensions_cover_mvp_formats() -> None:
-    assert SUPPORTED_EXTENSIONS == {".jpg", ".jpeg", ".png", ".webp", ".heic"}
+    assert SUPPORTED_EXTENSIONS == {
+        ".jpg",
+        ".jpeg",
+        ".png",
+        ".webp",
+        ".heic",
+        ".cr2",
+    }
+
+
+def test_analyze_cr2_uses_embedded_jpeg_and_reads_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    raw_path = tmp_path / "sample.cr2"
+    raw_path.write_bytes(b"mock CR2 bytes")
+    embedded = BytesIO()
+    Image.new("RGB", (80, 60), "navy").save(embedded, format="JPEG")
+
+    class FakeRaw:
+        sizes = SimpleNamespace(width=4000, height=3000)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def extract_thumb(self):
+            return SimpleNamespace(
+                format=processing.rawpy.ThumbFormat.JPEG,
+                data=embedded.getvalue(),
+            )
+
+        def postprocess(self, **_kwargs):
+            raise AssertionError("Embedded preview should avoid RAW rendering")
+
+    tags = {
+        "Image Make": SimpleNamespace(values="Canon"),
+        "Image Model": SimpleNamespace(values="Canon EOS 60D"),
+        "EXIF DateTimeOriginal": SimpleNamespace(values="2011:10:22 12:30:00"),
+        "EXIF LensModel": SimpleNamespace(values="EF-S 18-55mm"),
+        "GPS GPSLatitude": SimpleNamespace(
+            values=[Ratio(45, 1), Ratio(30, 1), Ratio(0, 1)]
+        ),
+        "GPS GPSLatitudeRef": SimpleNamespace(values="N"),
+        "GPS GPSLongitude": SimpleNamespace(
+            values=[Ratio(73, 1), Ratio(34, 1), Ratio(0, 1)]
+        ),
+        "GPS GPSLongitudeRef": SimpleNamespace(values="W"),
+    }
+    monkeypatch.setattr(processing.rawpy, "imread", lambda _path: FakeRaw())
+    monkeypatch.setattr(processing.exifread, "process_file", lambda *_args, **_kwargs: tags)
+    preview = tmp_path / "preview.jpg"
+
+    metadata, visual_hash = analyze_photo(raw_path, preview)
+
+    assert metadata == {
+        "captured_at": datetime(2011, 10, 22, 12, 30),
+        "camera_make": "Canon",
+        "camera_model": "Canon EOS 60D",
+        "lens_model": "EF-S 18-55mm",
+        "width": 4000,
+        "height": 3000,
+        "latitude": 45.5,
+        "longitude": -(73 + 34 / 60),
+    }
+    assert len(visual_hash.split(":")) == 8
+    with Image.open(preview) as generated:
+        assert generated.format == "JPEG"
+        assert generated.size == (80, 60)
+
+
+def test_analyze_cr2_falls_back_to_half_size_raw_render(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    raw_path = tmp_path / "no-thumbnail.cr2"
+    raw_path.write_bytes(b"mock CR2 bytes")
+    render_calls = []
+
+    class FakeRaw:
+        sizes = SimpleNamespace(width=4000, height=3000)
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def extract_thumb(self):
+            raise processing.rawpy.LibRawNoThumbnailError("no embedded thumbnail")
+
+        def postprocess(self, **kwargs):
+            render_calls.append(kwargs)
+            return np.full((120, 160, 3), 128, dtype=np.uint8)
+
+    monkeypatch.setattr(processing.rawpy, "imread", lambda _path: FakeRaw())
+    monkeypatch.setattr(processing.exifread, "process_file", lambda *_args, **_kwargs: {})
+    preview = tmp_path / "rendered.jpg"
+
+    metadata, visual_hash = analyze_photo(raw_path, preview)
+
+    assert metadata["camera_make"] is None
+    assert metadata["camera_model"] is None
+    assert metadata["lens_model"] is None
+    assert metadata["captured_at"] is None
+    assert render_calls == [
+        {"half_size": True, "use_camera_wb": True, "output_bps": 8}
+    ]
+    assert len(visual_hash.split(":")) == 8
+    with Image.open(preview) as generated:
+        assert generated.size == (160, 120)
 
 
 def test_gps_coordinate_applies_southern_and_western_signs() -> None:

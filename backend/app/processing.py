@@ -1,13 +1,16 @@
 from datetime import datetime
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
+import exifread
+import rawpy
 from PIL import ExifTags, Image, ImageOps
 from pillow_heif import register_heif_opener
 
 register_heif_opener()
 
-SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".heic"}
+SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".heic", ".cr2"}
 _HASH_SIZE = 64
 _HASH_BANDS = 4
 _HASH_BAND_BITS = _HASH_SIZE // _HASH_BANDS
@@ -38,68 +41,196 @@ def _metadata_text(value: Any) -> str | None:
     return cleaned or None
 
 
-def extract_metadata(path: Path) -> dict[str, Any]:
-    with Image.open(path) as image:
-        exif = image.getexif()
-        exif_ifd = exif.get_ifd(ExifTags.IFD.Exif) if exif else {}
-        gps_ifd = exif.get_ifd(ExifTags.IFD.GPSInfo) if exif else {}
-        gps = {ExifTags.GPSTAGS.get(key, key): value for key, value in gps_ifd.items()}
+def _metadata_from_image(image: Image.Image) -> dict[str, Any]:
+    exif = image.getexif()
+    exif_ifd = exif.get_ifd(ExifTags.IFD.Exif) if exif else {}
+    gps_ifd = exif.get_ifd(ExifTags.IFD.GPSInfo) if exif else {}
+    gps = {ExifTags.GPSTAGS.get(key, key): value for key, value in gps_ifd.items()}
 
-        captured = exif_ifd.get(36867) or exif_ifd.get(36868)
+    captured = exif_ifd.get(36867) or exif_ifd.get(36868)
+    try:
+        captured_at = datetime.strptime(captured, "%Y:%m:%d %H:%M:%S") if captured else None
+    except (TypeError, ValueError):
+        captured_at = None
+
+    return {
+        "captured_at": captured_at,
+        "camera_make": _metadata_text(exif.get(271)),
+        "camera_model": _metadata_text(exif.get(272)),
+        "lens_model": _metadata_text(exif_ifd.get(42036)),
+        "width": image.width,
+        "height": image.height,
+        "latitude": _gps_coordinate(gps.get("GPSLatitude"), gps.get("GPSLatitudeRef")),
+        "longitude": _gps_coordinate(gps.get("GPSLongitude"), gps.get("GPSLongitudeRef")),
+    }
+
+
+def _exif_value(tags: dict[str, Any], name: str) -> Any:
+    tag = tags.get(name)
+    return tag.values if tag is not None else None
+
+
+def _exif_datetime(tags: dict[str, Any]) -> datetime | None:
+    captured = _exif_value(tags, "EXIF DateTimeOriginal") or _exif_value(
+        tags, "EXIF DateTimeDigitized"
+    )
+    if captured is None:
+        captured = _exif_value(tags, "Image DateTime")
+    if not captured:
+        return None
+    try:
+        return datetime.strptime(str(captured), "%Y:%m:%d %H:%M:%S")
+    except (TypeError, ValueError):
+        return None
+
+
+def _exif_rational(value: Any) -> float:
+    numerator = getattr(value, "num", None)
+    denominator = getattr(value, "den", None)
+    if numerator is not None and denominator is not None:
+        return float(numerator) / float(denominator)
+    return float(value)
+
+
+def _extract_raw_metadata(path: Path, raw: rawpy.RawPy) -> dict[str, Any]:
+    with path.open("rb") as file:
+        tags = exifread.process_file(file, details=False)
+    lens = _exif_value(tags, "EXIF LensModel")
+    gps_latitude = _exif_value(tags, "GPS GPSLatitude")
+    gps_longitude = _exif_value(tags, "GPS GPSLongitude")
+    try:
+        latitude = _gps_coordinate(
+            [_exif_rational(part) for part in gps_latitude] if gps_latitude else None,
+            str(_exif_value(tags, "GPS GPSLatitudeRef") or ""),
+        )
+    except (TypeError, ValueError, ZeroDivisionError):
+        latitude = None
+    try:
+        longitude = _gps_coordinate(
+            [_exif_rational(part) for part in gps_longitude] if gps_longitude else None,
+            str(_exif_value(tags, "GPS GPSLongitudeRef") or ""),
+        )
+    except (TypeError, ValueError, ZeroDivisionError):
+        longitude = None
+    captured_at = _exif_datetime(tags)
+    sizes = raw.sizes
+    return {
+        "captured_at": captured_at,
+        "camera_make": _metadata_text(_exif_value(tags, "Image Make")),
+        "camera_model": _metadata_text(_exif_value(tags, "Image Model")),
+        "lens_model": _metadata_text(lens),
+        "width": sizes.width,
+        "height": sizes.height,
+        "latitude": latitude,
+        "longitude": longitude,
+    }
+
+
+def _raw_image_and_metadata(path: Path) -> tuple[Image.Image, dict[str, Any]]:
+    with rawpy.imread(str(path)) as raw:
+        metadata = _extract_raw_metadata(path, raw)
+        image: Image.Image | None = None
         try:
-            captured_at = datetime.strptime(captured, "%Y:%m:%d %H:%M:%S") if captured else None
-        except (TypeError, ValueError):
-            captured_at = None
+            thumbnail = raw.extract_thumb()
+        except (rawpy.LibRawNoThumbnailError, rawpy.LibRawUnsupportedThumbnailError):
+            thumbnail = None
+        if thumbnail is not None:
+            try:
+                if thumbnail.format == rawpy.ThumbFormat.JPEG:
+                    with Image.open(BytesIO(thumbnail.data)) as embedded:
+                        embedded.load()
+                        image = embedded.copy()
+            except (OSError, ValueError):
+                image = None
+        if image is None:
+            rendered = raw.postprocess(
+                half_size=True,
+                use_camera_wb=True,
+                output_bps=8,
+            )
+            image = Image.fromarray(rendered)
+        return image, metadata
 
-        make = exif.get(271)
-        model = exif.get(272)
-        lens = exif_ifd.get(42036)
-        return {
-            "captured_at": captured_at,
-            "camera_make": _metadata_text(make),
-            "camera_model": _metadata_text(model),
-            "lens_model": _metadata_text(lens),
-            "width": image.width,
-            "height": image.height,
-            "latitude": _gps_coordinate(gps.get("GPSLatitude"), gps.get("GPSLatitudeRef")),
-            "longitude": _gps_coordinate(gps.get("GPSLongitude"), gps.get("GPSLongitudeRef")),
-        }
+
+def _source_image_and_metadata(path: Path) -> tuple[Image.Image, dict[str, Any]]:
+    if path.suffix.lower() == ".cr2":
+        return _raw_image_and_metadata(path)
+    image = Image.open(path)
+    try:
+        return image, _metadata_from_image(image)
+    except Exception:
+        image.close()
+        raise
+
+
+def extract_metadata(path: Path) -> dict[str, Any]:
+    image, metadata = _source_image_and_metadata(path)
+    image.close()
+    return metadata
+
+
+def _save_thumbnail(
+    image: Image.Image,
+    destination: Path,
+    size: tuple[int, int] = (640, 640),
+) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    image = ImageOps.exif_transpose(image).copy()
+    image.thumbnail(size)
+    if image.mode not in {"RGB", "L"}:
+        background = Image.new("RGB", image.size, "white")
+        if "A" in image.getbands() or "transparency" in image.info:
+            rgba = image.convert("RGBA")
+            background.paste(rgba, mask=rgba.getchannel("A"))
+        else:
+            background.paste(image.convert("RGB"))
+        image = background
+    elif image.mode == "L":
+        image = image.convert("RGB")
+    image.save(destination, format="JPEG", quality=85, optimize=True)
+
+
+def _visual_fingerprint(image: Image.Image) -> str:
+    image = ImageOps.exif_transpose(image).convert("L")
+    hashes = []
+    for orientation in _VISUAL_ORIENTATIONS:
+        transformed = image if orientation is None else image.transpose(orientation)
+        oriented = transformed.resize((9, 8), Image.Resampling.LANCZOS)
+        pixels = list(oriented.getdata())
+        value = 0
+        for row in range(8):
+            for column in range(8):
+                value = (value << 1) | (
+                    pixels[row * 9 + column] > pixels[row * 9 + column + 1]
+                )
+        hashes.append(value)
+    return ":".join(f"{value:016x}" for value in hashes)
+
+
+def analyze_photo(source: Path, destination: Path) -> tuple[dict[str, Any], str]:
+    image, metadata = _source_image_and_metadata(source)
+    try:
+        visual_hash = _visual_fingerprint(image)
+        _save_thumbnail(image, destination)
+        return metadata, visual_hash
+    finally:
+        image.close()
 
 
 def create_thumbnail(source: Path, destination: Path, size: tuple[int, int] = (640, 640)) -> None:
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    with Image.open(source) as image:
-        image = ImageOps.exif_transpose(image)
-        image.thumbnail(size)
-        if image.mode not in {"RGB", "L"}:
-            background = Image.new("RGB", image.size, "white")
-            if "A" in image.getbands() or "transparency" in image.info:
-                rgba = image.convert("RGBA")
-                background.paste(rgba, mask=rgba.getchannel("A"))
-            else:
-                background.paste(image.convert("RGB"))
-            image = background
-        elif image.mode == "L":
-            image = image.convert("RGB")
-        image.save(destination, format="JPEG", quality=85, optimize=True)
+    image, _ = _source_image_and_metadata(source)
+    try:
+        _save_thumbnail(image, destination, size)
+    finally:
+        image.close()
 
 
 def visual_fingerprint(path: Path) -> str:
-    with Image.open(path) as source:
-        image = ImageOps.exif_transpose(source).convert("L")
-        hashes = []
-        for orientation in _VISUAL_ORIENTATIONS:
-            transformed = image if orientation is None else image.transpose(orientation)
-            oriented = transformed.resize((9, 8), Image.Resampling.LANCZOS)
-            pixels = list(oriented.getdata())
-            value = 0
-            for row in range(8):
-                for column in range(8):
-                    value = (value << 1) | (
-                        pixels[row * 9 + column] > pixels[row * 9 + column + 1]
-                    )
-            hashes.append(value)
-    return ":".join(f"{value:016x}" for value in hashes)
+    image, _ = _source_image_and_metadata(path)
+    try:
+        return _visual_fingerprint(image)
+    finally:
+        image.close()
 
 
 def visual_hash_distance(first: str, second: str) -> int:

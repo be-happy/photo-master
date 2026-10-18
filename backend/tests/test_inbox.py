@@ -11,6 +11,12 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app import main, tasks
+from app.processing import (
+    analyze_photo as analyze_regular_photo,
+    create_thumbnail,
+    extract_metadata,
+    visual_fingerprint,
+)
 from app.db import Base
 from app.models import (
     InboxFileAction,
@@ -110,6 +116,16 @@ def test_inbox_scan_classifies_exact_unmatched_and_damaged_files(
     inbox_copy = inbox_root / "copy.jpg"
     inbox_copy.write_bytes(original_bytes)
     inbox_copy_bytes = inbox_copy.read_bytes()
+    raw_copy = inbox_root / "copy.CR2"
+    raw_copy.write_bytes(original_bytes)
+
+    def analyze_with_mock_cr2(path: Path, destination: Path):
+        if path.suffix.lower() == ".cr2":
+            create_thumbnail(original, destination)
+            return extract_metadata(original), visual_fingerprint(original)
+        return analyze_regular_photo(path, destination)
+
+    monkeypatch.setattr(tasks, "analyze_photo", analyze_with_mock_cr2)
     with Image.open(original) as source:
         source.transpose(Image.Transpose.ROTATE_90).resize(
             (180, 240), Image.Resampling.LANCZOS
@@ -154,14 +170,25 @@ def test_inbox_scan_classifies_exact_unmatched_and_damaged_files(
             for item in db.scalars(select(InboxItem).where(InboxItem.scan_id == scan_id)).all()
         }
         assert scan.status == "completed"
-        assert (scan.total_items, scan.exact_matches, scan.unmatched, scan.damaged) == (4, 1, 1, 1)
+        assert (scan.total_items, scan.exact_matches, scan.unmatched, scan.damaged) == (
+            5,
+            2,
+            1,
+            1,
+        )
         assert items["copy.jpg"].status == "exact_duplicate"
+        assert items["copy.CR2"].status == "exact_duplicate"
         assert items["new.jpg"].status == "unmatched"
         assert items["broken.jpg"].status == "damaged"
         assert items["rotated-resized.jpg"].status == "possible_match"
         assert db.scalar(select(PhotoFingerprint).where(PhotoFingerprint.photo_id == photo.id))
         assert db.scalar(
             select(InboxMatch).where(InboxMatch.inbox_item_id == items["copy.jpg"].id)
+        ).photo_id == photo.id
+        assert db.scalar(
+            select(InboxMatch).where(
+                InboxMatch.inbox_item_id == items["copy.CR2"].id
+            )
         ).photo_id == photo.id
         visual_match = db.scalar(
             select(InboxMatch).where(
@@ -179,7 +206,7 @@ def test_inbox_scan_classifies_exact_unmatched_and_damaged_files(
             db.scalars(
                 select(InboxItem).where(InboxItem.scan_id == scan_id)
             ).all()
-        ) == 4
+        ) == 5
 
     assert any(
         update.get("current_path", "").startswith(str(inbox_root))
@@ -192,8 +219,8 @@ def test_inbox_scan_classifies_exact_unmatched_and_damaged_files(
         and update["inbox_catalog_photos_checked"] == 1
     )
     assert catalog_progress["inbox_catalog_photos_total"] == 1
-    assert progress_updates[-1]["inbox_items_checked"] == 4
-    assert progress_updates[-1]["inbox_exact_matches"] == 1
+    assert progress_updates[-1]["inbox_items_checked"] == 5
+    assert progress_updates[-1]["inbox_exact_matches"] == 2
     assert progress_updates[-1]["inbox_possible_matches"] == 1
     assert progress_updates[-1]["inbox_unmatched"] == 1
     assert progress_updates[-1]["inbox_damaged"] == 1
@@ -204,6 +231,7 @@ def test_inbox_scan_classifies_exact_unmatched_and_damaged_files(
     assert result["rotated-resized.jpg"]["visual_matches"][0]["photo"]["file_path"] == str(original)
     assert result["rotated-resized.jpg"]["visual_matches"][0]["distance"] <= 3
     assert result["copy.jpg"]["matches"][0]["file_path"] == str(original)
+    assert result["copy.CR2"]["matches"][0]["file_path"] == str(original)
     assert response.json()["scan"]["possible_matches"] == 1
     assert result["new.jpg"]["visual_matches"] == []
     assert result["copy.jpg"]["thumbnail_available"] is True

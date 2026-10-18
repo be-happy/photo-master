@@ -38,6 +38,13 @@ This document tracks completed and planned work. Checked items are complete. See
 - [x] Preserve per-photo processing errors in the catalog/API so an individual corrupt or truncated file is inspectable without obscuring the rest of a scan's results.
 - [x] Add indexed visual near-match candidates for inbox images. Persist eight orientation-aware perceptual hashes, rank the closest candidates despite resizing, rotation, or flipping, and show them for manual comparison without conflating them with exact matches or modifying originals.
 - [ ] Add integration coverage for rescans, inaccessible sources, missing-and-returning originals, empty-scan confirmation, queue recovery, and worker pause behavior.
+- [x] Support Canon CR2 RAW photos in Library and Inbox:
+  - Add `.cr2` to the centralized supported-format handling so scans catalog CR2 files instead of only listing them as unsupported.
+  - Use LibRaw via `rawpy` to read available capture metadata and generate an oriented RGB preview, preferring a usable embedded JPEG thumbnail and falling back to RAW rendering.
+  - Keep originals read-only; compute exact SHA-256 from the original CR2 bytes and visual fingerprints from the rendered image so Inbox matching continues to distinguish exact and visual matches.
+  - Surface corrupt or unreadable CR2 files through existing photo/Inbox issue reporting without failing the scan.
+  - Add required native/runtime dependencies to the API, worker, and test images; cover format detection, metadata, preview/fingerprint generation, unreadable files, and Inbox matching with tests. Document supported CR2 behavior and rendering/resource tradeoffs.
+  - Keep other RAW formats out of scope until CR2 behavior is validated.
 - [ ] Shard thumbnail files into UUID-prefix subdirectories to avoid a flat directory for large catalogs.
 - [x] Add a reviewed-inbox action to move the incoming file to `data/trash` while leaving matched library originals untouched; preserve relative paths, prevent overwrites, record actions, and support restore.
 - [x] Add a remembered skip-confirmation option and contextual Ctrl+X/Cmd+X shortcut for moving the open reviewed inbox candidate to Trash.

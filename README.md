@@ -7,7 +7,8 @@ Original files remain in their existing folders. The catalog and generated previ
 ## Implemented features
 
 - Scan the configured photo folder in place.
-- Support JPEG, PNG, WebP, and HEIC images.
+- Support JPEG, PNG, WebP, HEIC, and Canon CR2 RAW images.
+- For CR2, read available EXIF metadata from the RAW file, prefer an embedded JPEG preview, and fall back to a half-size camera-white-balanced LibRaw render. Generate previews and visual fingerprints from that image while exact hashes remain over original bytes; original files stay read-only. RAW decoding and fallback rendering use more CPU and memory than ordinary compressed-image previews.
 - Extract photo metadata, including dimensions and available camera, lens, capture-date, and GPS data; generate thumbnails/previews.
 - Browse photos, inspect their details, and search/filter by file name, camera make/model, lens, capture-date range, top-level folder, file type, and GPS presence.
 - Persist photo-processing jobs in a queue and control workers. Pausing workers lets current photos finish; queued photos remain pending.
