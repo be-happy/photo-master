@@ -206,6 +206,7 @@ type InboxState = {
   scan: {
     id: string;
     status: string;
+    created_at: string;
     total_items: number;
     exact_matches: number;
     possible_matches: number;
@@ -217,6 +218,10 @@ type InboxState = {
     items_finished: number;
     items_failed: number;
     error: string | null;
+    task_state: string | null;
+    active_stage: string | null;
+    current_path: string | null;
+    recovery_available: boolean;
   } | null;
   items: InboxItem[];
 };
@@ -878,6 +883,29 @@ function App() {
     }
   }
 
+  async function recoverInboxScan() {
+    const scan = inbox.scan;
+    if (!scan?.recovery_available || busy) return;
+    const confirmed = window.confirm(
+      "This Inbox scan has no active worker task. Mark it interrupted and start a replacement scan?",
+    );
+    if (!confirmed) return;
+
+    setBusy(true);
+    try {
+      await api<NonNullable<InboxState["scan"]>>(
+        `/inbox/scans/${scan.id}/recover`,
+        { method: "POST" },
+      );
+      await refresh(false);
+      setNotice("Marked the interrupted Inbox scan and started a replacement.");
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "Could not recover the Inbox scan.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function startInboxReview(status: InboxReviewStatus) {
     const scan = inbox.scan;
     if (!scan || scan.status !== "completed") return;
@@ -1139,10 +1167,17 @@ function App() {
           ) : activeView === "inbox" ? (
             <button
               className="button primary"
-              onClick={startInboxScan}
-              disabled={busy || inbox.scan?.status === "queued" || inbox.scan?.status === "scanning"}
+              onClick={() => inbox.scan?.recovery_available
+                ? void recoverInboxScan()
+                : void startInboxScan()}
+              disabled={
+                busy ||
+                ((inbox.scan?.status === "queued" || inbox.scan?.status === "scanning") &&
+                  !inbox.scan.recovery_available)
+              }
             >
-              <span aria-hidden="true">＋</span> Scan inbox
+              <span aria-hidden="true">＋</span>
+              {inbox.scan?.recovery_available ? "Recover Inbox scan" : "Scan inbox"}
             </button>
           ) : null}
         </div>
@@ -2057,6 +2092,12 @@ function App() {
                 {inbox.scan.items_total}. Exact comparisons check file contents; the original
                 library stays read-only.
               </p>
+              {inbox.scan.recovery_available && (
+                <p>
+                  No queued or active worker task has reported this scan. Use “Recover Inbox
+                  scan” to mark it interrupted and start again.
+                </p>
+              )}
             </div>
           ) : inbox.items.length === 0 ? (
             <div className="empty-state">
@@ -2065,10 +2106,16 @@ function App() {
               <p>Scan the inbox to find exact copies and unreadable files.</p>
               <button
                 className="button primary"
-                onClick={startInboxScan}
-                disabled={busy || inbox.scan?.status === "queued" || inbox.scan?.status === "scanning"}
+                onClick={() => inbox.scan?.recovery_available
+                  ? void recoverInboxScan()
+                  : void startInboxScan()}
+                disabled={
+                  busy ||
+                  ((inbox.scan?.status === "queued" || inbox.scan?.status === "scanning") &&
+                    !inbox.scan.recovery_available)
+                }
               >
-                Scan inbox
+                {inbox.scan?.recovery_available ? "Recover Inbox scan" : "Scan inbox"}
               </button>
             </div>
           ) : (

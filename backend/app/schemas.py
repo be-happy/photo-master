@@ -172,6 +172,7 @@ class UnsupportedFileInventory(BaseModel):
 class InboxScanResult(BaseModel):
     id: UUID
     status: str
+    created_at: datetime
     total_items: int
     exact_matches: int
     possible_matches: int = 0
@@ -183,6 +184,10 @@ class InboxScanResult(BaseModel):
     items_finished: int = 0
     items_failed: int = 0
     error: str | None
+    task_state: str | None = None
+    active_stage: str | None = None
+    current_path: str | None = None
+    recovery_available: bool = False
 
 
 class VisualMatchResult(BaseModel):

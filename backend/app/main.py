@@ -183,6 +183,67 @@ def _live_worker_hostnames() -> set[str]:
     return hosts
 
 
+def _inbox_scan_task(db, scan: InboxScan) -> dict[str, str]:
+    scan_id_text = str(scan.id)
+    live_hosts = _live_worker_hostnames()
+    for key in control_redis.scan_iter("workers:active:*"):
+        parts = key.split(":")
+        hostname = parts[2] if len(parts) > 2 else ""
+        if hostname not in live_hosts:
+            continue
+        task = control_redis.hgetall(key)
+        if (
+            task.get("task_name")
+            in {"app.scan_inbox", "app.process_inbox_item"}
+            and task.get("scan_id") == scan_id_text
+        ):
+            return {"task_state": "active", **task}
+
+    pending_item = db.scalar(
+        select(ScanItem.id)
+        .where(
+            ScanItem.scan_type == "inbox",
+            ScanItem.scan_id == scan.id,
+            ScanItem.status.in_(("queued", "processing")),
+        )
+        .limit(1)
+    )
+    age_start = scan.created_at
+    if age_start.tzinfo is None:
+        age_start = age_start.replace(tzinfo=timezone.utc)
+    is_stale = utc_now() - age_start >= timedelta(minutes=15)
+    if pending_item is not None:
+        return {"task_state": "stale_queue" if is_stale else "queued"}
+    if is_stale and scan.status in {"queued", "scanning"}:
+        return {"task_state": "stale_queue"}
+    if scan.status in {"queued", "scanning"}:
+        return {"task_state": "not_reported"}
+    return {}
+
+
+def _inbox_scan_result(db, scan: InboxScan) -> InboxScanResult:
+    if scan.status not in {"queued", "scanning"}:
+        return InboxScanResult.model_validate(scan, from_attributes=True)
+    task = _inbox_scan_task(db, scan)
+    age_start = scan.created_at
+    if age_start.tzinfo is None:
+        age_start = age_start.replace(tzinfo=timezone.utc)
+    task_state = task.get("task_state")
+    recovery_available = (
+        scan.status in {"queued", "scanning"}
+        and task_state in {"not_reported", "stale_queue"}
+        and utc_now() - age_start >= timedelta(minutes=15)
+    )
+    return InboxScanResult.model_validate(scan, from_attributes=True).model_copy(
+        update={
+            "task_state": task_state,
+            "active_stage": task.get("stage"),
+            "current_path": task.get("current_path") or None,
+            "recovery_available": recovery_available,
+        }
+    )
+
+
 def _active_photo_task_ids() -> set[str]:
     active_ids: set[str] = set()
     live_hosts = _live_worker_hostnames()
@@ -645,7 +706,17 @@ def start_inbox_scan() -> InboxScanResult:
             select(InboxScan).where(InboxScan.status.in_(("queued", "scanning"))).limit(1)
         )
         if active_scan is not None:
-            raise HTTPException(status_code=409, detail="An inbox scan is already in progress")
+            try:
+                active_result = _inbox_scan_result(db, active_scan)
+            except Exception as error:
+                raise HTTPException(
+                    status_code=503,
+                    detail=f"Could not inspect active Inbox scan: {error}",
+                ) from error
+            detail = "An Inbox scan is already in progress."
+            if active_result.recovery_available:
+                detail += " No queued or active task was found; use the recovery action."
+            raise HTTPException(status_code=409, detail=detail)
         scan = InboxScan(status="queued")
         db.add(scan)
         db.flush()
@@ -667,7 +738,64 @@ def start_inbox_scan() -> InboxScanResult:
             scan.finished_at = utc_now()
             db.commit()
             raise HTTPException(status_code=503, detail=scan.error) from error
-        return InboxScanResult.model_validate(scan, from_attributes=True)
+        return _inbox_scan_result(db, scan)
+
+
+@app.post(
+    "/api/inbox/scans/{scan_id}/recover",
+    response_model=InboxScanResult,
+    status_code=202,
+)
+def recover_inbox_scan(scan_id: UUID) -> InboxScanResult:
+    with SessionLocal() as db:
+        scan = db.scalar(
+            select(InboxScan).where(InboxScan.id == scan_id).with_for_update()
+        )
+        if scan is None:
+            raise HTTPException(status_code=404, detail="Inbox scan not found")
+        if scan.status not in {"queued", "scanning"}:
+            raise HTTPException(status_code=409, detail="This Inbox scan is not active")
+        try:
+            result = _inbox_scan_result(db, scan)
+        except Exception as error:
+            raise HTTPException(
+                status_code=503,
+                detail=f"Could not inspect Inbox scan task: {error}",
+            ) from error
+        if not result.recovery_available:
+            raise HTTPException(
+                status_code=409,
+                detail="This Inbox scan still has an active task or is less than 15 minutes old.",
+            )
+
+        scan.status = "failed"
+        scan.error = (
+            "Inbox scan was marked interrupted because no queued or active worker task was found."
+        )
+        scan.finished_at = utc_now()
+
+        replacement = InboxScan(status="queued")
+        db.add(replacement)
+        db.flush()
+        patterns = _get_exclusion_patterns(db)
+        db.add(
+            ScanExclusion(
+                scan_type="inbox",
+                scan_id=replacement.id,
+                patterns="\n".join(patterns),
+            )
+        )
+        db.commit()
+        db.refresh(replacement)
+        try:
+            scan_inbox.apply_async(args=[str(replacement.id)])
+        except Exception as error:
+            replacement.status = "failed"
+            replacement.error = f"Could not enqueue replacement Inbox scan: {error}"
+            replacement.finished_at = utc_now()
+            db.commit()
+            raise HTTPException(status_code=503, detail=replacement.error) from error
+        return _inbox_scan_result(db, replacement)
 
 
 @app.get("/api/inbox", response_model=InboxResult)
@@ -733,12 +861,21 @@ def inbox_items(
                 .group_by(InboxItem.status)
             ).all()
         )
-        scan_result = InboxScanResult.model_validate(scan, from_attributes=True)
-        scan_result.total_items = sum(status_counts.values())
-        scan_result.exact_matches = status_counts.get("exact_duplicate", 0)
-        scan_result.possible_matches = status_counts.get("possible_match", 0)
-        scan_result.unmatched = status_counts.get("unmatched", 0)
-        scan_result.damaged = status_counts.get("damaged", 0)
+        try:
+            scan_result = _inbox_scan_result(db, scan).model_copy(
+                update={
+                    "total_items": sum(status_counts.values()),
+                    "exact_matches": status_counts.get("exact_duplicate", 0),
+                    "possible_matches": status_counts.get("possible_match", 0),
+                    "unmatched": status_counts.get("unmatched", 0),
+                    "damaged": status_counts.get("damaged", 0),
+                }
+            )
+        except Exception as error:
+            raise HTTPException(
+                status_code=503,
+                detail=f"Could not inspect Inbox scan task: {error}",
+            ) from error
         return InboxResult(
             scan=scan_result,
             items=[

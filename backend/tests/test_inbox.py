@@ -1,5 +1,6 @@
+from datetime import timedelta
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from celery.exceptions import Retry
@@ -62,6 +63,18 @@ def inbox_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         lambda args, task_id=None: None,
     )
     monkeypatch.setattr(main, "init_db", lambda: None)
+    monkeypatch.setattr(
+        main,
+        "control_redis",
+        type(
+            "IdleRedis",
+            (),
+            {
+                "scan_iter": lambda self, _pattern: [],
+                "hgetall": lambda self, _key: {},
+            },
+        )(),
+    )
     photo_root = tmp_path / "photos"
     inbox_root = tmp_path / "inbox"
     preview_root = tmp_path / "cache" / "previews"
@@ -350,6 +363,85 @@ def test_inbox_scan_endpoint_prevents_parallel_scans(inbox_client, monkeypatch) 
     assert first.status_code == 202
     assert first.json()["status"] == "queued"
     assert second.status_code == 409
+
+
+def test_inbox_stale_scan_can_be_recovered(inbox_client, monkeypatch) -> None:
+    client, test_session, _, _ = inbox_client
+    with test_session() as db:
+        scan = InboxScan(
+            status="scanning",
+            created_at=tasks.utc_now() - timedelta(minutes=20),
+        )
+        db.add(scan)
+        db.commit()
+        old_scan_id = scan.id
+
+    queued = []
+    monkeypatch.setattr(
+        main.scan_inbox,
+        "apply_async",
+        lambda args: queued.append(args),
+    )
+
+    inbox_response = client.get("/api/inbox")
+    assert inbox_response.status_code == 200
+    old_scan = inbox_response.json()["scan"]
+    assert old_scan["recovery_available"] is True
+    assert old_scan["task_state"] == "stale_queue"
+
+    response = client.post(f"/api/inbox/scans/{old_scan_id}/recover")
+    assert response.status_code == 202
+    replacement = response.json()
+    assert replacement["status"] == "queued"
+    assert replacement["id"] != str(old_scan_id)
+    assert queued == [[replacement["id"]]]
+
+    with test_session() as db:
+        interrupted_scan = db.get(InboxScan, old_scan_id)
+        assert interrupted_scan.status == "failed"
+        assert "marked interrupted" in interrupted_scan.error
+        assert db.get(InboxScan, UUID(replacement["id"])).status == "queued"
+
+
+def test_inbox_stale_scan_recovery_preserves_live_task(inbox_client, monkeypatch) -> None:
+    client, test_session, _, _ = inbox_client
+    with test_session() as db:
+        scan = InboxScan(
+            status="scanning",
+            created_at=tasks.utc_now() - timedelta(minutes=20),
+        )
+        db.add(scan)
+        db.commit()
+        scan_id = scan.id
+
+    class ActiveTaskRedis:
+        def scan_iter(self, pattern):
+            if pattern == "workers:heartbeat:*":
+                return ["workers:heartbeat:worker-one"]
+            if pattern == "workers:active:*":
+                return ["workers:active:worker-one:active-scan"]
+            return []
+
+        def hgetall(self, key):
+            if key == "workers:heartbeat:worker-one":
+                return {"heartbeat_at": tasks.utc_now().isoformat()}
+            if key == "workers:active:worker-one:active-scan":
+                return {
+                    "task_name": "app.scan_inbox",
+                    "scan_id": str(scan_id),
+                    "stage": "Scanning inbox files",
+                }
+            return {}
+
+    monkeypatch.setattr(main, "control_redis", ActiveTaskRedis())
+    inbox_response = client.get("/api/inbox")
+    assert inbox_response.json()["scan"]["recovery_available"] is False
+    assert inbox_response.json()["scan"]["task_state"] == "active"
+
+    response = client.post(f"/api/inbox/scans/{scan_id}/recover")
+    assert response.status_code == 409
+    with test_session() as db:
+        assert db.get(InboxScan, scan_id).status == "scanning"
 
 
 def test_inbox_items_can_page_exact_and_possible_matches_for_a_scan(inbox_client) -> None:
