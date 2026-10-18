@@ -39,6 +39,7 @@ services:
       TRASH_ROOT: /trash
       PREVIEW_ROOT: /app-data/previews
     volumes:
+      - ${PHOTO_LIBRARY_PATH:-./data/photos}:/photos:ro
       - ${PHOTO_INBOX_PATH:-./data/inbox}:/inbox
       - ${PHOTO_TRASH_PATH:-./data/trash}:/trash
       - ${PHOTO_CACHE_PATH:-./data/cache}:/app-data:ro
