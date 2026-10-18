@@ -788,6 +788,7 @@ def test_recover_processing_jobs_reuses_verified_results_and_queues_incomplete(
         verified_job_ids = [job.id for job in verified_jobs]
         incomplete_job_id = incomplete_job.id
         missing_job_id = missing_job.id
+        missing_photo_id = missing_photo.id
         active_job_id_uuid = active_job.id
         queued_stale_job_id = stale_queued_photo_job.id
 
@@ -833,7 +834,9 @@ def test_recover_processing_jobs_reuses_verified_results_and_queues_incomplete(
             "complete",
         ]
         assert db.get(PhotoJob, incomplete_job_id).status == "failed"
-        assert db.get(PhotoJob, missing_job_id).status == "processing"
+        missing_job = db.get(PhotoJob, missing_job_id)
+        assert missing_job.status == "failed"
+        assert "Original unavailable" in missing_job.error
         assert db.get(PhotoJob, active_job_id_uuid).status == "processing"
         assert db.get(PhotoJob, queued_stale_job_id).status == "failed"
         recovery_scan = db.get(Scan, UUID(result["scan_ids"][0]))
@@ -845,10 +848,26 @@ def test_recover_processing_jobs_reuses_verified_results_and_queues_incomplete(
             select(Photo).where(Photo.file_path == str(incomplete_path))
         )
         assert incomplete_photo.processing_status == "queued"
+        missing_photo = db.get(Photo, missing_photo_id)
+        assert missing_photo.processing_status == "failed"
+        assert "retry from Preview issues" in missing_photo.processing_error
         new_job = db.scalar(
             select(PhotoJob).where(PhotoJob.scan_id == recovery_scan.id)
         )
         assert enqueued[0] == ([str(new_job.id)], str(new_job.id))
+
+    issues_response = client.get("/api/reports/library/preview-issues?limit=100")
+    assert issues_response.status_code == 200
+    missing_issue = next(
+        item
+        for item in issues_response.json()["items"]
+        if item["id"] == str(missing_photo_id)
+    )
+    assert missing_issue["file_name"] == "missing.jpg"
+    assert missing_issue["file_path"] == str(missing_path)
+    assert missing_issue["processing_status"] == "failed"
+    assert missing_issue["retry_state"] == "unavailable"
+    assert "Original unavailable" in missing_issue["processing_error"]
 
 
 def test_recover_processing_jobs_reports_enqueue_failures(

@@ -838,7 +838,7 @@ function App() {
         `Reused ${result.reused.toLocaleString()} verified results.`,
         `Queued ${result.queued.toLocaleString()} photos for recovery.`,
         result.skipped_unavailable
-          ? `${result.skipped_unavailable.toLocaleString()} jobs remain blocked because originals are unavailable.`
+          ? `${result.skipped_unavailable.toLocaleString()} jobs with unavailable originals were moved to Preview issues.`
           : "",
         result.skipped_active
           ? `Skipped ${result.skipped_active.toLocaleString()} jobs with queued or active work.`
@@ -854,6 +854,10 @@ function App() {
           ? `${summary} Follow recovery progress in Activity.`
           : summary,
       );
+      if (result.skipped_unavailable) {
+        setPreviewIssueOffset(0);
+        setActiveView("preview-issues");
+      }
     } catch (error) {
       setNotice(error instanceof Error ? error.message : "Could not recover photo jobs.");
     } finally {
@@ -1568,7 +1572,9 @@ function App() {
             <div>
               <h2>Failed and incomplete previews</h2>
               <p>
-                Originals are only read when you explicitly retry preview processing.
+                Jobs interrupted while their originals were unavailable are listed here.
+                Restore access to the original before retrying; originals are only read
+                when you explicitly retry preview processing.
               </p>
             </div>
           </div>

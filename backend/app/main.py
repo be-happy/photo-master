@@ -1494,6 +1494,16 @@ def recover_processing_photo_jobs() -> PhotoJobRecoveryResult:
                 if not path.is_file() or not os.access(path, os.R_OK):
                     raise OSError("Original is not a readable regular file")
             except OSError:
+                error_message = (
+                    "Original unavailable during interrupted-job recovery. "
+                    "Make the source available, then retry from Preview issues."
+                )
+                for job in jobs:
+                    job.status = "failed"
+                    job.error = error_message
+                    scan_counts[job.scan_id] += 1
+                photo.processing_status = "failed"
+                photo.processing_error = error_message
                 skipped_unavailable += len(jobs)
                 continue
 
@@ -1516,6 +1526,16 @@ def recover_processing_photo_jobs() -> PhotoJobRecoveryResult:
 
             source = sources.get(photo.source_id)
             if source is None:
+                error_message = (
+                    "Photo source is unavailable during interrupted-job recovery. "
+                    "Restore the source, then retry from Preview issues."
+                )
+                for job in jobs:
+                    job.status = "failed"
+                    job.error = error_message
+                    scan_counts[job.scan_id] += 1
+                photo.processing_status = "failed"
+                photo.processing_error = error_message
                 skipped_unavailable += len(jobs)
                 continue
             scan = scans_by_source.get(source.id)
