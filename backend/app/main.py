@@ -28,6 +28,7 @@ from app.models import (
     PhotoJob,
     Scan,
     ScanExclusion,
+    ScanItem,
     Source,
     UnsupportedFile,
     utc_now,
@@ -96,13 +97,59 @@ def _queued_library_scan_key(scan_id: UUID) -> str:
 
 def _library_scan_task(scan_id: UUID) -> dict[str, str]:
     scan_id_text = str(scan_id)
+    active_photo_job_ids: list[UUID] = []
     for key in control_redis.scan_iter("workers:active:*"):
         task = control_redis.hgetall(key)
         if (
-            task.get("task_name") == "app.scan_library"
+            task.get("task_name")
+            in {"app.scan_library", "app.process_library_item"}
             and task.get("scan_id") == scan_id_text
         ):
             return {"task_state": "active", **task}
+        if task.get("task_name") == "app.process_photo" and task.get("task_id"):
+            try:
+                active_photo_job_ids.append(UUID(task["task_id"]))
+            except ValueError:
+                continue
+    if active_photo_job_ids:
+        with SessionLocal() as db:
+            active_scan = db.scalar(
+                select(PhotoJob.scan_id)
+                .where(
+                    PhotoJob.id.in_(active_photo_job_ids),
+                    PhotoJob.scan_id == scan_id,
+                )
+                .limit(1)
+            )
+        if active_scan is not None:
+            return {"task_state": "active", "task_name": "app.process_photo"}
+    with SessionLocal() as db:
+        pending_item = db.scalar(
+            select(ScanItem.id)
+            .where(
+                ScanItem.scan_type == "library",
+                ScanItem.scan_id == scan_id,
+                ScanItem.status.in_(("queued", "processing")),
+            )
+            .limit(1)
+        )
+        pending_photo_job = db.scalar(
+            select(PhotoJob.id)
+            .where(
+                PhotoJob.scan_id == scan_id,
+                PhotoJob.status.in_(("queued", "processing")),
+            )
+            .limit(1)
+        )
+        scan = db.get(Scan, scan_id)
+    if pending_item is not None or pending_photo_job is not None:
+        if scan is not None:
+            age_start = scan.created_at
+            if age_start.tzinfo is None:
+                age_start = age_start.replace(tzinfo=timezone.utc)
+            if utc_now() - age_start >= timedelta(minutes=15):
+                return {"task_state": "stale_queue"}
+        return {"task_state": "queued"}
     queued_at = control_redis.get(_queued_library_scan_key(scan_id))
     if queued_at:
         try:
@@ -934,7 +981,10 @@ def worker_state() -> WorkerState:
                     continue
                 if active.get("task_name") == "app.process_photo":
                     active_job_ids.append(task_id)
-                elif active.get("task_name") == "app.scan_library":
+                elif active.get("task_name") in {
+                    "app.scan_library",
+                    "app.process_library_item",
+                }:
                     try:
                         active_scan_ids.append(UUID(active["scan_id"]))
                     except (KeyError, ValueError):

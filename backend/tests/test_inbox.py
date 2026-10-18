@@ -2,6 +2,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from celery.exceptions import Retry
 from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw
 from sqlalchemy import create_engine, select
@@ -18,6 +19,7 @@ from app.models import (
     Photo,
     PhotoFingerprint,
     ScanExclusion,
+    ScanItem,
     Source,
     UnsupportedFile,
 )
@@ -44,6 +46,21 @@ def inbox_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     test_session = sessionmaker(bind=engine, expire_on_commit=False)
     monkeypatch.setattr(main, "SessionLocal", test_session)
     monkeypatch.setattr(tasks, "SessionLocal", test_session)
+    monkeypatch.setattr(
+        tasks.process_inbox_item,
+        "apply_async",
+        lambda args, task_id=None: tasks.process_inbox_item.run(*args),
+    )
+    monkeypatch.setattr(
+        tasks.process_library_item,
+        "apply_async",
+        lambda args, task_id=None: tasks.process_library_item.run(*args),
+    )
+    monkeypatch.setattr(
+        tasks.process_photo,
+        "apply_async",
+        lambda args, task_id=None: None,
+    )
     monkeypatch.setattr(main, "init_db", lambda: None)
     photo_root = tmp_path / "photos"
     inbox_root = tmp_path / "inbox"
@@ -110,6 +127,15 @@ def test_inbox_scan_classifies_exact_unmatched_and_damaged_files(
 
     with test_session() as db:
         scan = db.get(InboxScan, scan_id)
+        completed_items = scan.items_finished
+        copy_item_id = db.scalar(
+            select(ScanItem.id).where(
+                ScanItem.scan_type == "inbox",
+                ScanItem.scan_id == scan_id,
+                ScanItem.item_kind == "file",
+                ScanItem.relative_path == "copy.jpg",
+            )
+        )
         items = {
             item.file_name: item
             for item in db.scalars(select(InboxItem).where(InboxItem.scan_id == scan_id)).all()
@@ -132,6 +158,15 @@ def test_inbox_scan_classifies_exact_unmatched_and_damaged_files(
         assert visual_match.photo_id == photo.id
         assert visual_match.match_type == "visual"
         assert visual_match.distance <= 3
+
+    tasks.process_inbox_item.run(str(copy_item_id), str(scan_id))
+    with test_session() as db:
+        assert db.get(InboxScan, scan_id).items_finished == completed_items
+        assert len(
+            db.scalars(
+                select(InboxItem).where(InboxItem.scan_id == scan_id)
+            ).all()
+        ) == 4
 
     assert any(
         update.get("current_path", "").startswith(str(inbox_root))
@@ -163,6 +198,53 @@ def test_inbox_scan_classifies_exact_unmatched_and_damaged_files(
     assert thumbnail.status_code == 200
     assert original.read_bytes() == original_bytes
     assert inbox_copy.read_bytes() == inbox_copy_bytes
+
+
+def test_inbox_file_item_waits_for_catalog_fingerprints(inbox_client, monkeypatch) -> None:
+    _, test_session, _, _ = inbox_client
+    monkeypatch.setattr(tasks, "_set_active_task_stage", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(tasks, "_update_active_task", lambda *_args, **_kwargs: None)
+
+    def retry_wait(**_kwargs):
+        raise Retry("waiting for fingerprints")
+
+    monkeypatch.setattr(
+        tasks.process_inbox_item,
+        "retry",
+        retry_wait,
+    )
+    with test_session() as db:
+        scan = InboxScan(
+            status="scanning",
+            catalog_photos_total=1,
+            catalog_photos_finished=0,
+            items_total=1,
+        )
+        db.add(scan)
+        db.flush()
+        item = ScanItem(
+            scan_type="inbox",
+            scan_id=scan.id,
+            item_kind="file",
+            relative_path="photo.jpg",
+            file_path="/inbox/photo.jpg",
+            status="queued",
+        )
+        db.add(item)
+        db.commit()
+        scan_id = scan.id
+        item_id = item.id
+
+    with pytest.raises(Retry):
+        tasks.process_inbox_item.run(str(item_id), str(scan_id))
+
+    with test_session() as db:
+        scan = db.get(InboxScan, scan_id)
+        item = db.get(ScanItem, item_id)
+        assert item.status == "queued"
+        assert scan.items_finished == 0
+        assert scan.items_failed == 0
+        assert scan.status == "scanning"
 
 
 def test_inbox_scan_tracks_and_reconciles_unsupported_files(inbox_client) -> None:

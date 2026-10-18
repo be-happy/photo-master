@@ -62,6 +62,14 @@ This document tracks completed and planned work. Checked items are complete. See
   - Show catalog-fingerprint preparation progress against the known catalog count; do not add an extra filesystem pass merely to estimate Inbox totals.
   - Distinguish scan traversal/reconciliation from photo-processing job completion, batch transient counters while keeping the current path fresh, and show no ETA.
   - Surface scan queue/worker state and last recorded progress; provide explicit recovery for stale scans with no queued or active task.
+- [x] Split Library and Inbox scans into traversal, per-file item, and photo-processing stages:
+  - Have traversal tasks respect the existing exclusions, symlink, read-only, and accessibility rules, then enqueue durable per-file item work instead of classifying and processing every file inline.
+  - Have item workers identify unsupported files and reconcile their inventory, or create/update supported-photo catalog records and enqueue photo-processing work when new, changed, or missing a preview.
+  - Have photo workers extract metadata, generate previews, and create or refresh the fingerprints required by Inbox matching.
+  - Apply the same fan-out model to Inbox files while ensuring catalog fingerprints are ready before exact/visual matching item work proceeds.
+  - Track discovered and completed item work durably and finalize each scan only after traversal and required item work complete; reconcile missing photos or unseen unsupported records only after a complete, accessible scan, preserving unavailable external subtrees and empty-scan confirmation.
+  - Keep tasks idempotent under redelivery, surface item/photo failures without hiding partial results, and report stage-specific progress and queue state.
+  - Add tests for ordering/barriers, retries and duplicate delivery, partial/unavailable scans, exclusions, unsupported-file reconciliation, Inbox matching, and worker pause behavior.
 - [x] Inventory files skipped because their formats are unsupported:
   - During existing library and Inbox traversals, persist metadata-only records for unsupported regular files: location, relative path, normalized extension (or extensionless), size, modified time, and last-seen scan.
   - Reuse scan exclusions and existing traversal/safety rules; do not read or modify file contents or add another filesystem pass.

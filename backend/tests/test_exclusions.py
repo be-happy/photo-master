@@ -2,6 +2,7 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
+from celery.exceptions import Retry
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -10,7 +11,15 @@ from sqlalchemy.pool import StaticPool
 from app import main, tasks
 from app.db import Base
 from app.exclusions import is_excluded
-from app.models import Photo, Scan, ScanExclusion, Source, UnsupportedFile
+from app.models import (
+    Photo,
+    PhotoJob,
+    Scan,
+    ScanExclusion,
+    ScanItem,
+    Source,
+    UnsupportedFile,
+)
 
 
 @pytest.fixture
@@ -24,6 +33,16 @@ def exclusion_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     test_session = sessionmaker(bind=engine, expire_on_commit=False)
     monkeypatch.setattr(main, "SessionLocal", test_session)
     monkeypatch.setattr(tasks, "SessionLocal", test_session)
+    monkeypatch.setattr(
+        tasks.process_library_item,
+        "apply_async",
+        lambda args, task_id=None: tasks.process_library_item.run(*args),
+    )
+    monkeypatch.setattr(
+        tasks.process_photo,
+        "apply_async",
+        lambda args, task_id=None: None,
+    )
     monkeypatch.setattr(main, "init_db", lambda: None)
     class FakeRedis:
         def __init__(self):
@@ -324,6 +343,105 @@ def test_incomplete_library_scan_does_not_reconcile_unsupported_files(
     with test_session() as db:
         assert db.get(Scan, scan_id).status == "failed"
         assert db.query(UnsupportedFile).filter_by(relative_path="unseen.mov").one()
+
+
+def test_failed_library_item_skips_missing_and_unsupported_reconciliation(
+    exclusion_app,
+) -> None:
+    _, test_session, photo_root = exclusion_app
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        db.add(source)
+        db.flush()
+        photo = Photo(
+            source_id=source.id,
+            file_path=str(photo_root / "old.jpg"),
+            file_name="old.jpg",
+            availability="available",
+        )
+        scan = Scan(
+            source_id=source.id,
+            status="scanning",
+            discovered_files=1,
+            items_total=1,
+            traversal_complete=True,
+        )
+        db.add_all(
+            [
+                photo,
+                scan,
+                UnsupportedFile(
+                    location="library",
+                    relative_path="old.mov",
+                    extension=".mov",
+                    file_size=12,
+                    modified_ns=0,
+                    last_seen_scan_id=uuid4(),
+                ),
+            ]
+        )
+        db.flush()
+        item = ScanItem(
+            scan_type="library",
+            scan_id=scan.id,
+            item_kind="file",
+            relative_path="unreadable.jpg",
+            file_path=str(photo_root / "unreadable.jpg"),
+            status="processing",
+        )
+        db.add(item)
+        db.commit()
+        scan_id = scan.id
+        photo_id = photo.id
+        item_id = item.id
+
+    tasks._finish_scan_item(item_id, OSError("file became unreadable"))
+
+    with test_session() as db:
+        assert db.get(Scan, scan_id).status == "failed"
+        assert db.get(Photo, photo_id).availability == "available"
+        assert db.query(UnsupportedFile).filter_by(relative_path="old.mov").one()
+
+
+def test_paused_workers_leave_photo_jobs_pending(exclusion_app, monkeypatch) -> None:
+    _, test_session, photo_root = exclusion_app
+
+    class PausedRedis:
+        def get(self, key):
+            return "1" if key == "workers:paused" else None
+
+    def retry_paused(**_kwargs):
+        raise Retry("workers are paused")
+
+    monkeypatch.setattr(tasks, "control_redis", PausedRedis())
+    monkeypatch.setattr(tasks.process_photo, "retry", retry_paused)
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        db.add(source)
+        db.flush()
+        photo = Photo(
+            source_id=source.id,
+            file_path=str(photo_root / "photo.jpg"),
+            file_name="photo.jpg",
+            processing_status="queued",
+        )
+        scan = Scan(source_id=source.id, status="queued", jobs_total=1)
+        db.add_all([photo, scan])
+        db.flush()
+        job = PhotoJob(scan_id=scan.id, photo_id=photo.id)
+        db.add(job)
+        db.commit()
+        job_id = job.id
+        photo_id = photo.id
+        scan_id = scan.id
+
+    with pytest.raises(Retry):
+        tasks.process_photo.run(str(job_id))
+
+    with test_session() as db:
+        assert db.get(PhotoJob, job_id).status == "queued"
+        assert db.get(Photo, photo_id).processing_status == "queued"
+        assert db.get(Scan, scan_id).jobs_finished == 0
 
 
 def test_globs_match_relative_paths_and_root_globstar() -> None:

@@ -11,7 +11,7 @@ from sqlalchemy.pool import StaticPool
 
 from app import main, tasks
 from app.db import Base
-from app.models import Photo, PhotoJob, Scan, Source
+from app.models import Photo, PhotoJob, Scan, ScanItem, Source
 
 
 @pytest.fixture
@@ -179,6 +179,44 @@ def test_scan_with_old_queue_marker_can_be_recovered(test_client, monkeypatch) -
 
     assert recovered.status_code == 202
     assert f"scans:queued:library:{scan_id}" not in fake_redis.values
+
+
+def test_pending_library_item_is_reported_as_queued(test_client, monkeypatch) -> None:
+    client, test_session = test_client
+
+    class FakeRedis:
+        def get(self, _key):
+            return None
+
+        def scan_iter(self, _pattern):
+            return []
+
+        def hgetall(self, _key):
+            return {}
+
+    monkeypatch.setattr(main, "control_redis", FakeRedis())
+    with test_session() as db:
+        source = Source(root_path="/photos")
+        db.add(source)
+        db.flush()
+        scan = Scan(source_id=source.id, status="scanning")
+        db.add(scan)
+        db.flush()
+        db.add(
+            ScanItem(
+                scan_type="library",
+                scan_id=scan.id,
+                item_kind="file",
+                relative_path="queued.jpg",
+                file_path="/photos/queued.jpg",
+                status="queued",
+            )
+        )
+        db.commit()
+
+    result = client.get("/api/scans").json()[0]
+
+    assert result["task_state"] == "queued"
 
 
 def test_scan_recovery_refuses_while_worker_task_is_reported(

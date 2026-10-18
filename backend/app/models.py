@@ -3,6 +3,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import (
     BigInteger,
+    Boolean,
     DateTime,
     ForeignKey,
     Index,
@@ -38,6 +39,11 @@ class Scan(Base):
     status: Mapped[str] = mapped_column(String(20), default="queued")
     jobs_total: Mapped[int] = mapped_column(Integer, default=0)
     jobs_finished: Mapped[int] = mapped_column(Integer, default=0)
+    items_total: Mapped[int] = mapped_column(Integer, default=0)
+    items_finished: Mapped[int] = mapped_column(Integer, default=0)
+    items_failed: Mapped[int] = mapped_column(Integer, default=0)
+    discovered_files: Mapped[int] = mapped_column(Integer, default=0)
+    traversal_complete: Mapped[bool] = mapped_column(Boolean, default=False)
     error: Mapped[str | None] = mapped_column(Text)
     warning: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
@@ -92,6 +98,25 @@ class PhotoJob(Base):
     id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
     scan_id: Mapped[UUID] = mapped_column(ForeignKey("scans.id"), index=True)
     photo_id: Mapped[UUID] = mapped_column(ForeignKey("photos.id"), index=True)
+    status: Mapped[str] = mapped_column(String(20), default="queued", index=True)
+    error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class ScanItem(Base):
+    __tablename__ = "scan_items"
+    __table_args__ = (
+        UniqueConstraint("scan_type", "scan_id", "item_kind", "relative_path"),
+        Index("ix_scan_items_scan_status", "scan_type", "scan_id", "status"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
+    scan_type: Mapped[str] = mapped_column(String(20))
+    scan_id: Mapped[UUID] = mapped_column(Uuid, index=True)
+    item_kind: Mapped[str] = mapped_column(String(30))
+    relative_path: Mapped[str] = mapped_column(String(4096))
+    file_path: Mapped[str] = mapped_column(String(4096))
+    photo_id: Mapped[UUID | None] = mapped_column(Uuid)
     status: Mapped[str] = mapped_column(String(20), default="queued", index=True)
     error: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
@@ -157,8 +182,15 @@ class InboxScan(Base):
     status: Mapped[str] = mapped_column(String(20), default="queued", index=True)
     total_items: Mapped[int] = mapped_column(Integer, default=0)
     exact_matches: Mapped[int] = mapped_column(Integer, default=0)
+    possible_matches: Mapped[int] = mapped_column(Integer, default=0)
     unmatched: Mapped[int] = mapped_column(Integer, default=0)
     damaged: Mapped[int] = mapped_column(Integer, default=0)
+    catalog_photos_total: Mapped[int] = mapped_column(Integer, default=0)
+    catalog_photos_finished: Mapped[int] = mapped_column(Integer, default=0)
+    items_total: Mapped[int] = mapped_column(Integer, default=0)
+    items_finished: Mapped[int] = mapped_column(Integer, default=0)
+    items_failed: Mapped[int] = mapped_column(Integer, default=0)
+    traversal_complete: Mapped[bool] = mapped_column(Boolean, default=False)
     error: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

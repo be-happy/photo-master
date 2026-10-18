@@ -22,6 +22,10 @@ type Scan = {
   status: string;
   jobs_total: number;
   jobs_finished: number;
+  items_total: number;
+  items_finished: number;
+  items_failed: number;
+  discovered_files: number;
   error: string | null;
   warning: string | null;
   created_at: string;
@@ -196,6 +200,11 @@ type InboxState = {
     possible_matches: number;
     unmatched: number;
     damaged: number;
+    catalog_photos_total: number;
+    catalog_photos_finished: number;
+    items_total: number;
+    items_finished: number;
+    items_failed: number;
     error: string | null;
   } | null;
   items: InboxItem[];
@@ -1810,7 +1819,7 @@ function App() {
             <div className="scan-state">
               <span>
                 {scans[0]
-                  ? `Scan ${scans[0].status.replaceAll("_", " ")} · ${scans[0].jobs_finished}/${scans[0].jobs_total}`
+                  ? `Scan ${scans[0].status.replaceAll("_", " ")} · ${scans[0].items_finished}/${scans[0].items_total} file items · ${scans[0].jobs_finished}/${scans[0].jobs_total} photo jobs`
                   : "No scans yet"}
               </span>
               {scans[0]?.task_state === "queued" && <span>Scan task queued; waiting for a worker.</span>}
@@ -1820,6 +1829,7 @@ function App() {
                   {scans[0].library_files_discovered !== null && (
                     <span>
                       {scans[0].library_files_discovered.toLocaleString()} photos discovered ·{" "}
+                      {(scans[0].items_total ?? 0).toLocaleString()} file items queued ·{" "}
                       {(scans[0].library_jobs_queued ?? 0).toLocaleString()} photo jobs queued
                     </span>
                   )}
@@ -1963,7 +1973,12 @@ function App() {
             <div className="empty-state">
               <div className="empty-icon" aria-hidden="true">↻</div>
               <h3>Scanning incoming photos</h3>
-              <p>Exact comparisons check file contents; the original library stays read-only.</p>
+              <p>
+                Catalog fingerprints {inbox.scan.catalog_photos_finished}/
+                {inbox.scan.catalog_photos_total} · Inbox file items {inbox.scan.items_finished}/
+                {inbox.scan.items_total}. Exact comparisons check file contents; the original
+                library stays read-only.
+              </p>
             </div>
           ) : inbox.items.length === 0 ? (
             <div className="empty-state">

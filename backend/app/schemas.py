@@ -29,6 +29,10 @@ class ScanResult(BaseModel):
     status: str
     jobs_total: int
     jobs_finished: int
+    items_total: int = 0
+    items_finished: int = 0
+    items_failed: int = 0
+    discovered_files: int = 0
     error: str | None
     warning: str | None = None
     created_at: datetime
@@ -162,6 +166,11 @@ class InboxScanResult(BaseModel):
     possible_matches: int = 0
     unmatched: int
     damaged: int
+    catalog_photos_total: int = 0
+    catalog_photos_finished: int = 0
+    items_total: int = 0
+    items_finished: int = 0
+    items_failed: int = 0
     error: str | None
 
 

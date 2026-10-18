@@ -25,6 +25,7 @@ def init_db() -> None:
     ensure_photo_processing_error_column(engine)
     ensure_visual_fingerprint_columns(engine)
     ensure_scan_warning_column(engine)
+    ensure_scan_pipeline_columns(engine)
 
 
 def ensure_photo_processing_error_column(bind: Engine) -> None:
@@ -56,3 +57,35 @@ def ensure_scan_warning_column(bind: Engine) -> None:
     if "warning" not in columns:
         with bind.begin() as connection:
             connection.execute(text("ALTER TABLE scans ADD COLUMN warning TEXT"))
+
+
+def ensure_scan_pipeline_columns(bind: Engine) -> None:
+    columns_to_add = {
+        "scans": (
+            ("items_total", "INTEGER NOT NULL DEFAULT 0"),
+            ("items_finished", "INTEGER NOT NULL DEFAULT 0"),
+            ("items_failed", "INTEGER NOT NULL DEFAULT 0"),
+            ("discovered_files", "INTEGER NOT NULL DEFAULT 0"),
+            ("traversal_complete", "BOOLEAN NOT NULL DEFAULT FALSE"),
+        ),
+        "inbox_scans": (
+            ("possible_matches", "INTEGER NOT NULL DEFAULT 0"),
+            ("catalog_photos_total", "INTEGER NOT NULL DEFAULT 0"),
+            ("catalog_photos_finished", "INTEGER NOT NULL DEFAULT 0"),
+            ("items_total", "INTEGER NOT NULL DEFAULT 0"),
+            ("items_finished", "INTEGER NOT NULL DEFAULT 0"),
+            ("items_failed", "INTEGER NOT NULL DEFAULT 0"),
+            ("traversal_complete", "BOOLEAN NOT NULL DEFAULT FALSE"),
+        ),
+    }
+    for table_name, additions in columns_to_add.items():
+        columns = {column["name"] for column in inspect(bind).get_columns(table_name)}
+        for column_name, column_type in additions:
+            if column_name not in columns:
+                with bind.begin() as connection:
+                    connection.execute(
+                        text(
+                            f"ALTER TABLE {table_name} ADD COLUMN "
+                            f"{column_name} {column_type}"
+                        )
+                    )
