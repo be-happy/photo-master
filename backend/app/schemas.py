@@ -104,6 +104,31 @@ class LibraryReport(BaseModel):
     by_file_type: list[ReportBucket]
 
 
+class PreviewIssue(BaseModel):
+    id: UUID
+    file_name: str
+    file_path: str
+    processing_status: str
+    processing_error: str | None
+    retry_state: Literal["ready", "unavailable", "queued", "processing"]
+
+
+class PreviewIssueReport(BaseModel):
+    total: int
+    retryable: int
+    offset: int
+    limit: int
+    items: list[PreviewIssue]
+
+
+class PreviewRetryResult(BaseModel):
+    queued: int
+    skipped_unavailable: int
+    skipped_active: int
+    scan_ids: list[UUID]
+    enqueue_errors: list[str]
+
+
 class UnsupportedFileBucket(BaseModel):
     location: Literal["library", "inbox"]
     extension: str | None

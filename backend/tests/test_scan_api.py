@@ -1,7 +1,7 @@
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
@@ -330,6 +330,298 @@ def test_library_report_groups_photo_attributes(test_client, monkeypatch) -> Non
         ".png": 1,
         ".gif": 1,
     }
+
+
+def test_library_preview_issues_reports_retry_state_and_paginates(
+    test_client, monkeypatch, tmp_path
+) -> None:
+    client, test_session = test_client
+    photo_root = tmp_path / "photos"
+    photo_root.mkdir()
+    preview_root = tmp_path / "previews"
+    preview_root.mkdir()
+    monkeypatch.setattr(main.settings, "photo_root", photo_root)
+    monkeypatch.setattr(main.settings, "preview_root", preview_root)
+
+    ready_path = photo_root / "failed.jpg"
+    ready_path.write_bytes(b"present")
+    stuck_path = photo_root / "stuck.jpg"
+    stuck_path.write_bytes(b"present")
+    active_path = photo_root / "active.jpg"
+    active_path.write_bytes(b"present")
+    queued_path = photo_root / "queued.jpg"
+    queued_path.write_bytes(b"present")
+    no_preview_path = photo_root / "no-preview.jpg"
+    no_preview_path.write_bytes(b"present")
+    healthy_path = photo_root / "healthy.jpg"
+    healthy_path.write_bytes(b"present")
+
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        db.add(source)
+        db.flush()
+        failed = Photo(
+            source_id=source.id,
+            file_path=str(ready_path),
+            file_name=ready_path.name,
+            processing_status="failed",
+            processing_error="Could not decode image",
+        )
+        stuck = Photo(
+            source_id=source.id,
+            file_path=str(stuck_path),
+            file_name=stuck_path.name,
+            processing_status="processing",
+        )
+        active = Photo(
+            source_id=source.id,
+            file_path=str(active_path),
+            file_name=active_path.name,
+            processing_status="processing",
+        )
+        queued = Photo(
+            source_id=source.id,
+            file_path=str(queued_path),
+            file_name=queued_path.name,
+            processing_status="queued",
+        )
+        no_preview = Photo(
+            source_id=source.id,
+            file_path=str(no_preview_path),
+            file_name=no_preview_path.name,
+            processing_status="complete",
+        )
+        unavailable = Photo(
+            source_id=source.id,
+            file_path=str(photo_root / "missing.jpg"),
+            file_name="missing.jpg",
+            processing_status="failed",
+        )
+        healthy = Photo(
+            source_id=source.id,
+            file_path=str(healthy_path),
+            file_name=healthy_path.name,
+            processing_status="complete",
+            thumbnail_path=str(preview_root / "placeholder.jpg"),
+        )
+        db.add_all([failed, stuck, active, queued, no_preview, unavailable, healthy])
+        db.flush()
+        scan = Scan(source_id=source.id, status="scanning")
+        db.add(scan)
+        db.flush()
+        active_job = PhotoJob(
+            scan_id=scan.id,
+            photo_id=active.id,
+            status="processing",
+        )
+        queued_job = PhotoJob(
+            scan_id=scan.id,
+            photo_id=queued.id,
+            status="queued",
+        )
+        db.add_all([active_job, queued_job])
+        db.commit()
+        active_job_id = str(active_job.id)
+        (preview_root / f"{healthy.id}.jpg").write_bytes(b"valid cache entry")
+
+    class ActiveTaskRedis:
+        def scan_iter(self, _pattern):
+            return ["workers:active:worker-one:active-job"]
+
+        def hgetall(self, _key):
+            return {"task_name": "app.process_photo", "task_id": active_job_id}
+
+    monkeypatch.setattr(main, "control_redis", ActiveTaskRedis())
+
+    response = client.get("/api/reports/library/preview-issues?limit=2&offset=0")
+    assert response.status_code == 200
+    report = response.json()
+    assert report["total"] == 6
+    assert report["retryable"] == 3
+    assert len(report["items"]) == 2
+    assert report["items"][0]["file_name"] == "active.jpg"
+    assert report["items"][0]["retry_state"] == "processing"
+    assert report["items"][1]["file_name"] == "failed.jpg"
+    assert report["items"][1]["processing_error"] == "Could not decode image"
+
+    later_page = client.get("/api/reports/library/preview-issues?limit=10&offset=2")
+    assert [item["retry_state"] for item in later_page.json()["items"]] == [
+        "unavailable",
+        "ready",
+        "queued",
+        "ready",
+    ]
+
+
+def test_bulk_preview_retry_queues_accessible_issues_and_skips_active_or_missing(
+    test_client, monkeypatch, tmp_path
+) -> None:
+    client, test_session = test_client
+    photo_root = tmp_path / "photos"
+    photo_root.mkdir()
+    preview_root = tmp_path / "previews"
+    preview_root.mkdir()
+    monkeypatch.setattr(main.settings, "photo_root", photo_root)
+    monkeypatch.setattr(main.settings, "preview_root", preview_root)
+    ready_path = photo_root / "failed.jpg"
+    ready_path.write_bytes(b"present")
+    stuck_path = photo_root / "stuck.jpg"
+    stuck_path.write_bytes(b"present")
+    active_path = photo_root / "active.jpg"
+    active_path.write_bytes(b"present")
+    queued_path = photo_root / "queued.jpg"
+    queued_path.write_bytes(b"present")
+    no_preview_path = photo_root / "no-preview.jpg"
+    no_preview_path.write_bytes(b"present")
+
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        db.add(source)
+        db.flush()
+        failed = Photo(
+            source_id=source.id,
+            file_path=str(ready_path),
+            file_name=ready_path.name,
+            processing_status="failed",
+            processing_error="decode failed",
+        )
+        stuck = Photo(
+            source_id=source.id,
+            file_path=str(stuck_path),
+            file_name=stuck_path.name,
+            processing_status="processing",
+        )
+        active = Photo(
+            source_id=source.id,
+            file_path=str(active_path),
+            file_name=active_path.name,
+            processing_status="processing",
+        )
+        queued = Photo(
+            source_id=source.id,
+            file_path=str(queued_path),
+            file_name=queued_path.name,
+            processing_status="queued",
+        )
+        no_preview = Photo(
+            source_id=source.id,
+            file_path=str(no_preview_path),
+            file_name=no_preview_path.name,
+            processing_status="complete",
+        )
+        unavailable = Photo(
+            source_id=source.id,
+            file_path=str(photo_root / "missing.jpg"),
+            file_name="missing.jpg",
+            processing_status="failed",
+        )
+        db.add_all([failed, stuck, active, queued, no_preview, unavailable])
+        db.flush()
+        active_scan = Scan(source_id=source.id, status="scanning")
+        stale_scan = Scan(source_id=source.id, status="failed")
+        db.add_all([active_scan, stale_scan])
+        db.flush()
+        active_job = PhotoJob(
+            scan_id=active_scan.id, photo_id=active.id, status="processing"
+        )
+        stale_job = PhotoJob(
+            scan_id=stale_scan.id, photo_id=stuck.id, status="processing"
+        )
+        queued_job = PhotoJob(
+            scan_id=active_scan.id, photo_id=queued.id, status="queued"
+        )
+        db.add_all([active_job, stale_job, queued_job])
+        db.commit()
+        active_job_id = str(active_job.id)
+        failed_id = failed.id
+        stuck_id = stuck.id
+
+    class ActiveTaskRedis:
+        def scan_iter(self, _pattern):
+            return ["workers:active:worker-one:active-job"]
+
+        def hgetall(self, _key):
+            return {"task_name": "app.process_photo", "task_id": active_job_id}
+
+    enqueued = []
+    monkeypatch.setattr(main, "control_redis", ActiveTaskRedis())
+    monkeypatch.setattr(
+        main.process_photo,
+        "apply_async",
+        lambda args, task_id: enqueued.append((args, task_id)),
+    )
+
+    response = client.post("/api/reports/library/preview-issues/retry")
+
+    assert response.status_code == 200
+    result = response.json()
+    assert result["queued"] == 3
+    assert result["skipped_unavailable"] == 1
+    assert result["skipped_active"] == 2
+    assert result["enqueue_errors"] == []
+    assert len(result["scan_ids"]) == 1
+    assert len(enqueued) == 3
+    with test_session() as db:
+        assert db.get(Photo, failed_id).processing_status == "queued"
+        assert db.get(Photo, stuck_id).processing_status == "queued"
+        old_stuck_job = db.scalar(
+            select(PhotoJob).where(PhotoJob.photo_id == stuck_id)
+        )
+        assert old_stuck_job.status == "failed"
+        retry_scan = db.get(Scan, UUID(result["scan_ids"][0]))
+        assert retry_scan.jobs_total == 3
+        assert retry_scan.status == "queued"
+
+
+def test_bulk_preview_retry_surfaces_enqueue_errors(
+    test_client, monkeypatch, tmp_path
+) -> None:
+    client, test_session = test_client
+    photo_root = tmp_path / "photos"
+    photo_root.mkdir()
+    preview_root = tmp_path / "previews"
+    preview_root.mkdir()
+    monkeypatch.setattr(main.settings, "preview_root", preview_root)
+    photo_path = photo_root / "failed.jpg"
+    photo_path.write_bytes(b"present")
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        db.add(source)
+        db.flush()
+        photo = Photo(
+            source_id=source.id,
+            file_path=str(photo_path),
+            file_name=photo_path.name,
+            processing_status="failed",
+        )
+        db.add(photo)
+        db.commit()
+        photo_id = photo.id
+
+    class EmptyActiveTaskRedis:
+        def scan_iter(self, _pattern):
+            return []
+
+        def hgetall(self, _key):
+            return {}
+
+    def fail_enqueue(*_args, **_kwargs):
+        raise OSError("broker unavailable")
+
+    monkeypatch.setattr(main, "control_redis", EmptyActiveTaskRedis())
+    monkeypatch.setattr(main.process_photo, "apply_async", fail_enqueue)
+
+    response = client.post("/api/reports/library/preview-issues/retry")
+
+    assert response.status_code == 200
+    result = response.json()
+    assert result["queued"] == 0
+    assert len(result["enqueue_errors"]) == 1
+    assert "broker unavailable" in result["enqueue_errors"][0]
+    with test_session() as db:
+        photo = db.get(Photo, photo_id)
+        assert photo.processing_status == "failed"
+        assert "Could not enqueue preview retry" in photo.processing_error
 
 
 def test_photo_search_filters_match_library_report_buckets(

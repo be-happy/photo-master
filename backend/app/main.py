@@ -13,7 +13,7 @@ from uuid import UUID
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse
 from redis import Redis
-from sqlalchemy import delete, func, not_, or_, select
+from sqlalchemy import case, delete, func, not_, or_, select, update
 
 from app.config import get_settings
 from app.db import SessionLocal, init_db
@@ -40,6 +40,9 @@ from app.schemas import (
     InboxScanResult,
     LibraryReport,
     PhotoResult,
+    PreviewIssue,
+    PreviewIssueReport,
+    PreviewRetryResult,
     RecentJob,
     ReportBucket,
     ScanResult,
@@ -52,7 +55,7 @@ from app.schemas import (
     WorkerState,
     WorkerTaskInfo,
 )
-from app.tasks import scan_inbox, scan_library
+from app.tasks import process_photo, scan_inbox, scan_library
 
 settings = get_settings()
 control_redis = Redis.from_url(settings.control_redis_url, decode_responses=True)
@@ -110,6 +113,15 @@ def _library_scan_task(scan_id: UUID) -> dict[str, str]:
             return {"task_state": "stale_queue"}
         return {"task_state": "queued"}
     return {}
+
+
+def _active_photo_task_ids() -> set[str]:
+    active_ids: set[str] = set()
+    for key in control_redis.scan_iter("workers:active:*"):
+        task = control_redis.hgetall(key)
+        if task.get("task_name") == "app.process_photo" and task.get("task_id"):
+            active_ids.add(task["task_id"])
+    return active_ids
 
 
 def _scan_result(scan: Scan, *, message: str | None = None) -> ScanResult:
@@ -1098,6 +1110,182 @@ def library_report() -> LibraryReport:
         by_camera=to_buckets("by_camera"),
         by_location=to_buckets("by_location"),
         by_file_type=to_buckets("by_file_type"),
+    )
+
+
+def _preview_issue_rows(db, active_task_ids: set[str]) -> list[PreviewIssue]:
+    active_jobs: dict[UUID, list[tuple[UUID, str]]] = defaultdict(list)
+    for job_id, photo_id, status in db.execute(
+        select(PhotoJob.id, PhotoJob.photo_id, PhotoJob.status).where(
+            PhotoJob.status.in_(("queued", "processing"))
+        )
+    ):
+        active_jobs[photo_id].append((job_id, status))
+
+    issues: list[PreviewIssue] = []
+    photos = db.execute(
+        select(
+            Photo.id,
+            Photo.file_name,
+            Photo.file_path,
+            Photo.processing_status,
+            Photo.processing_error,
+        ).order_by(Photo.file_path, Photo.id)
+    ).yield_per(2000)
+    for photo_id, file_name, file_path, processing_status, processing_error in photos:
+        preview_path = settings.preview_root / f"{photo_id}.jpg"
+        if processing_status == "complete" and preview_path.is_file():
+            continue
+
+        jobs = active_jobs.get(photo_id, [])
+        if any(status == "queued" for _, status in jobs):
+            retry_state = "queued"
+        elif any(str(job_id) in active_task_ids for job_id, _ in jobs):
+            retry_state = "processing"
+        else:
+            original_path = Path(file_path)
+            retry_state = (
+                "ready"
+                if original_path.is_file() and os.access(original_path, os.R_OK)
+                else "unavailable"
+            )
+        issues.append(
+            PreviewIssue(
+                id=photo_id,
+                file_name=file_name,
+                file_path=file_path,
+                processing_status=processing_status,
+                processing_error=processing_error,
+                retry_state=retry_state,
+            )
+        )
+    return issues
+
+
+@app.get("/api/reports/library/preview-issues", response_model=PreviewIssueReport)
+def library_preview_issues(
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+) -> PreviewIssueReport:
+    try:
+        active_task_ids = _active_photo_task_ids()
+    except Exception as error:
+        raise HTTPException(
+            status_code=503, detail=f"Could not inspect active photo jobs: {error}"
+        ) from error
+    with SessionLocal() as db:
+        issues = _preview_issue_rows(db, active_task_ids)
+        return PreviewIssueReport(
+            total=len(issues),
+            retryable=sum(issue.retry_state == "ready" for issue in issues),
+            offset=offset,
+            limit=limit,
+            items=issues[offset : offset + limit],
+        )
+
+
+@app.post(
+    "/api/reports/library/preview-issues/retry",
+    response_model=PreviewRetryResult,
+)
+def retry_library_preview_issues() -> PreviewRetryResult:
+    try:
+        active_task_ids = _active_photo_task_ids()
+    except Exception as error:
+        raise HTTPException(
+            status_code=503, detail=f"Could not inspect active photo jobs: {error}"
+        ) from error
+
+    enqueue: list[tuple[PhotoJob, Photo, Scan]] = []
+    skipped_unavailable = 0
+    skipped_active = 0
+    enqueue_errors: list[str] = []
+    queued = 0
+    scans_by_source: dict[UUID, Scan] = {}
+    with SessionLocal() as db:
+        issues = _preview_issue_rows(db, active_task_ids)
+        sources = {
+            source.id: source
+            for source in db.scalars(select(Source)).all()
+        }
+        for issue in issues:
+            if issue.retry_state in {"queued", "processing"}:
+                skipped_active += 1
+                continue
+            if issue.retry_state == "unavailable":
+                skipped_unavailable += 1
+                continue
+            photo = db.get(Photo, issue.id)
+            if photo is None:
+                skipped_unavailable += 1
+                continue
+            source = sources.get(photo.source_id)
+            if source is None:
+                skipped_unavailable += 1
+                continue
+            scan = scans_by_source.get(source.id)
+            if scan is None:
+                scan = Scan(source_id=source.id, status="queued")
+                scans_by_source[source.id] = scan
+                db.add(scan)
+                db.flush()
+            old_processing_jobs = db.scalars(
+                select(PhotoJob).where(
+                    PhotoJob.photo_id == photo.id,
+                    PhotoJob.status == "processing",
+                )
+            ).all()
+            for old_job in old_processing_jobs:
+                if str(old_job.id) not in active_task_ids:
+                    old_job.status = "failed"
+                    old_job.error = (
+                        "Superseded by retry after its worker task was no longer active."
+                    )
+            job = PhotoJob(scan_id=scan.id, photo_id=photo.id)
+            db.add(job)
+            scan.jobs_total += 1
+            photo.processing_status = "queued"
+            enqueue.append((job, photo, scan))
+
+        db.commit()
+        scan_ids = [scan.id for scan in scans_by_source.values()]
+        for job, photo, scan in enqueue:
+            try:
+                process_photo.apply_async(args=[str(job.id)], task_id=str(job.id))
+            except Exception as error:
+                job.status = "failed"
+                job.error = str(error)
+                photo.processing_status = "failed"
+                photo.processing_error = f"Could not enqueue preview retry: {error}"
+                scan_error = f"Could not enqueue {photo.file_name}: {error}"
+                db.execute(
+                    update(Scan)
+                    .where(Scan.id == scan.id)
+                    .values(
+                        jobs_finished=Scan.jobs_finished + 1,
+                        error=func.coalesce(Scan.error, scan_error),
+                        status=case(
+                            (Scan.jobs_finished + 1 >= Scan.jobs_total, "failed"),
+                            else_=Scan.status,
+                        ),
+                        finished_at=case(
+                            (Scan.jobs_finished + 1 >= Scan.jobs_total, utc_now()),
+                            else_=Scan.finished_at,
+                        ),
+                    ),
+                    execution_options={"synchronize_session": False},
+                )
+                enqueue_errors.append(f"{photo.file_path}: {error}")
+                db.commit()
+                continue
+            queued += 1
+
+    return PreviewRetryResult(
+        queued=queued,
+        skipped_unavailable=skipped_unavailable,
+        skipped_active=skipped_active,
+        scan_ids=scan_ids,
+        enqueue_errors=enqueue_errors,
     )
 
 

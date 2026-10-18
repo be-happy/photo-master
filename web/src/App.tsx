@@ -91,6 +91,31 @@ type LibraryReport = {
   by_file_type: ReportBucket[];
 };
 
+type PreviewIssue = {
+  id: string;
+  file_name: string;
+  file_path: string;
+  processing_status: string;
+  processing_error: string | null;
+  retry_state: "ready" | "unavailable" | "queued" | "processing";
+};
+
+type PreviewIssueReport = {
+  total: number;
+  retryable: number;
+  offset: number;
+  limit: number;
+  items: PreviewIssue[];
+};
+
+type PreviewRetryResult = {
+  queued: number;
+  skipped_unavailable: number;
+  skipped_active: number;
+  scan_ids: string[];
+  enqueue_errors: string[];
+};
+
 type LibraryFilters = {
   query: string;
   camera: string;
@@ -275,6 +300,8 @@ function App() {
     recent_jobs: [],
   });
   const [report, setReport] = useState<LibraryReport | null>(null);
+  const [previewIssues, setPreviewIssues] = useState<PreviewIssueReport | null>(null);
+  const [previewIssueOffset, setPreviewIssueOffset] = useState(0);
   const [unsupportedInventory, setUnsupportedInventory] = useState<UnsupportedFileInventory | null>(null);
   const [unsupportedSelection, setUnsupportedSelection] = useState<{
     location: "library" | "inbox";
@@ -362,12 +389,16 @@ function App() {
     let cancelled = false;
     async function loadReport() {
       try {
-        const [result, unsupportedResult] = await Promise.all([
+        const [result, unsupportedResult, issuesResult] = await Promise.all([
           api<LibraryReport>("/reports/library"),
           api<UnsupportedFileInventory>("/unsupported-files"),
+          api<PreviewIssueReport>(
+            `/reports/library/preview-issues?limit=100&offset=${previewIssueOffset}`,
+          ),
         ]);
         if (!cancelled) {
           setReport(result);
+          setPreviewIssues(issuesResult);
           setUnsupportedInventory((current) =>
             current
               ? { ...current, buckets: unsupportedResult.buckets }
@@ -387,7 +418,7 @@ function App() {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [activeView]);
+  }, [activeView, previewIssueOffset]);
 
   async function showUnsupportedFiles(
     selection: { location: "library" | "inbox"; extension: string | null },
@@ -590,6 +621,50 @@ function App() {
     } catch (error) {
       await refresh(false);
       setNotice(error instanceof Error ? error.message : "Could not recover the library scan.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function retryPreviewIssues() {
+    if (!previewIssues?.retryable || busy) return;
+    const confirmed = window.confirm(
+      `Queue retries for ${previewIssues.retryable.toLocaleString()} photos whose originals are currently accessible?`,
+    );
+    if (!confirmed) return;
+
+    setBusy(true);
+    try {
+      const result = await api<PreviewRetryResult>(
+        "/reports/library/preview-issues/retry",
+        { method: "POST" },
+      );
+      await refresh(false);
+      const refreshedIssues = await api<PreviewIssueReport>(
+        `/reports/library/preview-issues?limit=100&offset=${previewIssueOffset}`,
+      );
+      setPreviewIssues(refreshedIssues);
+      const summary = [
+        `Queued ${result.queued} preview ${result.queued === 1 ? "retry" : "retries"}.`,
+        result.skipped_unavailable
+          ? `Skipped ${result.skipped_unavailable} unavailable originals.`
+          : "",
+        result.skipped_active
+          ? `Skipped ${result.skipped_active} already queued or active jobs.`
+          : "",
+        result.enqueue_errors.length
+          ? `${result.enqueue_errors.length} retries could not be queued: ${result.enqueue_errors
+              .slice(0, 3)
+              .join("; ")}`
+          : "",
+      ].filter(Boolean).join(" ");
+      setNotice(
+        result.scan_ids.length
+          ? `${summary} Follow retry progress in Activity.`
+          : summary || "No preview retries needed to be queued.",
+      );
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "Could not retry preview processing.");
     } finally {
       setBusy(false);
     }
@@ -1083,7 +1158,10 @@ function App() {
           <div className="catalog-header">
             <div>
               <h2>Library report</h2>
-              <p>Catalog metadata summary; this report does not rescan originals.</p>
+              <p>
+                Catalog metadata and preview status; originals are only read when you explicitly
+                retry preview processing.
+              </p>
             </div>
           </div>
           {!report ? (
@@ -1094,6 +1172,89 @@ function App() {
                 <div><strong>{report.total_photos.toLocaleString()}</strong><span>photos</span></div>
                 <div><strong>{formatBytes(report.total_bytes)}</strong><span>total file size</span></div>
               </div>
+              <section className="report-card preview-issues-card">
+                <div className="preview-issues-heading">
+                  <div>
+                    <h3>Failed and incomplete previews</h3>
+                    <p>
+                      {previewIssues
+                        ? `${previewIssues.total.toLocaleString()} need attention · ${previewIssues.retryable.toLocaleString()} eligible to retry`
+                        : "Checking preview status…"}
+                    </p>
+                  </div>
+                  <button
+                    className="button quiet"
+                    type="button"
+                    disabled={busy || !previewIssues?.retryable}
+                    onClick={() => void retryPreviewIssues()}
+                  >
+                    Retry all eligible
+                  </button>
+                </div>
+                {!previewIssues ? (
+                  <p className="muted-panel">Loading preview issues…</p>
+                ) : previewIssues.total === 0 ? (
+                  <p className="muted-panel">All catalog photos have generated previews.</p>
+                ) : (
+                  <>
+                    <div className="preview-issues-list">
+                      {previewIssues.items.map((issue) => (
+                        <article className="preview-issue-row" key={issue.id}>
+                          <div className="preview-issue-file">
+                            <strong title={issue.file_name}>{issue.file_name}</strong>
+                            <span title={issue.file_path}>{issue.file_path}</span>
+                          </div>
+                          <div className="preview-issue-status">
+                            <strong>{issue.processing_status.replaceAll("_", " ")}</strong>
+                            <span>
+                              {issue.retry_state === "ready"
+                                ? "Ready to retry"
+                                : issue.retry_state === "unavailable"
+                                  ? "Original unavailable"
+                                  : issue.retry_state === "queued"
+                                    ? "Retry queued"
+                                    : "Processing"}
+                            </span>
+                          </div>
+                          {issue.processing_error && (
+                            <p className="preview-issue-error" title={issue.processing_error}>
+                              {issue.processing_error}
+                            </p>
+                          )}
+                        </article>
+                      ))}
+                    </div>
+                    <div className="preview-issues-pagination">
+                      <span>
+                        Showing {previewIssues.offset + 1}–
+                        {Math.min(previewIssues.offset + previewIssues.items.length, previewIssues.total)}
+                        {" of "}{previewIssues.total.toLocaleString()}
+                      </span>
+                      <div>
+                        <button
+                          className="button quiet"
+                          type="button"
+                          disabled={busy || previewIssues.offset === 0}
+                          onClick={() => setPreviewIssueOffset(
+                            Math.max(0, previewIssues.offset - previewIssues.limit),
+                          )}
+                        >Previous</button>
+                        <button
+                          className="button quiet"
+                          type="button"
+                          disabled={
+                            busy ||
+                            previewIssues.offset + previewIssues.items.length >= previewIssues.total
+                          }
+                          onClick={() => setPreviewIssueOffset(
+                            previewIssues.offset + previewIssues.limit,
+                          )}
+                        >Next</button>
+                      </div>
+                    </div>
+                  </>
+                )}
+              </section>
               <div className="report-grid">
                 <ReportTable
                   title="Top-level folder"
