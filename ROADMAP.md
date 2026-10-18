@@ -20,7 +20,7 @@ This document tracks completed and planned work. Checked items are complete. See
 ## Near term
 
 - [x] Add an Activity/workers view showing worker online state and heartbeat, active photo/job, queue totals, and recent job successes/failures with file paths and error details.
-- [x] Add a Library report view summarizing cataloged metadata without rescanning originals: total photos and bytes, breakdowns by top-level folder (including library-root files), capture year, capture year-month, camera, GPS present/missing, and file type; include unknown metadata buckets and byte totals for each breakdown.
+- [x] Add a Library report view summarizing cataloged metadata without rescanning originals: total photos and bytes, breakdowns by top-level folder (including library-root files), capture year, capture year-month grouped under selectable year tabs, camera, GPS present/missing, and file type; include unknown metadata buckets and byte totals for each breakdown.
 - [x] Add a dedicated Preview issues tab for previews needing attention:
   - Include photos whose processing failed, is incomplete/stuck, or whose generated preview is missing; show processing status and any recorded error.
   - Provide an explicit bulk retry action that queues only eligible photos whose originals are currently present and accessible; skip missing originals, queued jobs, and processing jobs still reported active, while superseding stale processing records.

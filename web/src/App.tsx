@@ -284,6 +284,75 @@ function ReportTable({
   );
 }
 
+function YearMonthReportTable({
+  buckets,
+  onSelect,
+  disabled,
+}: {
+  buckets: ReportBucket[];
+  onSelect: (bucket: ReportBucket) => void;
+  disabled: boolean;
+}) {
+  const groups = new Map<string, ReportBucket[]>();
+  for (const bucket of buckets) {
+    const year = /^\d{4}-\d{2}$/.test(bucket.name)
+      ? bucket.name.slice(0, 4)
+      : "Unknown";
+    const yearBuckets = groups.get(year) ?? [];
+    yearBuckets.push(bucket);
+    groups.set(year, yearBuckets);
+  }
+  const years = [...groups.keys()].sort((left, right) => {
+    if (left === "Unknown") return 1;
+    if (right === "Unknown") return -1;
+    return right.localeCompare(left);
+  });
+  const [selectedYear, setSelectedYear] = useState(years[0] ?? "Unknown");
+  const selectedBuckets = groups.get(selectedYear) ?? [];
+
+  return (
+    <section className="report-card">
+      <h3>Capture year-month</h3>
+      {years.length === 0 ? (
+        <p className="muted-panel">No catalog data</p>
+      ) : (
+        <>
+          <div className="year-month-tabs" role="tablist" aria-label="Capture year">
+            {years.map((year) => (
+              <button
+                className={`year-month-tab ${selectedYear === year ? "active" : ""}`}
+                key={year}
+                type="button"
+                role="tab"
+                aria-selected={selectedYear === year}
+                onClick={() => setSelectedYear(year)}
+              >
+                {year}
+              </button>
+            ))}
+          </div>
+          <div className="report-table" role="tabpanel" aria-label={`Months in ${selectedYear}`}>
+            {selectedBuckets.map((bucket) => (
+              <button
+                className="report-row report-bucket-button"
+                key={bucket.name}
+                type="button"
+                disabled={disabled}
+                aria-label={`Show ${bucket.photos.toLocaleString()} photos for ${bucket.name} in Library`}
+                onClick={() => onSelect(bucket)}
+              >
+                <strong title={bucket.name}>{bucket.name}</strong>
+                <span>{bucket.photos.toLocaleString()} photos</span>
+                <span>{formatBytes(bucket.bytes)}</span>
+              </button>
+            ))}
+          </div>
+        </>
+      )}
+    </section>
+  );
+}
+
 function App() {
   const [photos, setPhotos] = useState<Photo[]>([]);
   const photosLoaded = useRef(false);
@@ -1196,8 +1265,7 @@ function App() {
                   disabled={busy}
                   onSelect={(bucket) => openReportBucket("year", bucket.name)}
                 />
-                <ReportTable
-                  title="Capture year-month"
+                <YearMonthReportTable
                   buckets={report.by_year_month}
                   disabled={busy}
                   onSelect={(bucket) => openReportBucket("year_month", bucket.name)}
