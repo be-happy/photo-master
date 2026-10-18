@@ -23,7 +23,7 @@ This document tracks completed and planned work. Checked items are complete. See
 - [x] Add a Library report view summarizing cataloged metadata without rescanning originals: total photos and bytes, breakdowns by top-level folder (including library-root files), capture year, capture year-month grouped under selectable year tabs, camera, GPS present/missing, and file type; include unknown metadata buckets and byte totals for each breakdown.
 - [x] Refine Library report bucket presentation:
   - Sort Top-level folder, Capture year, Camera, and Capture year-month bucket rows alphabetically.
-  - Add a compact horizontal bar to each bucket row showing its photo-count percentage of all catalog photos; preserve bucket counts, bytes, and click-through behavior.
+  - Add a compact horizontal bar to each bucket row showing its photo-count percentage; use all catalog photos for top-level folder, capture year, and camera, and the selected year's photos for capture year-month; preserve bucket counts, bytes, and click-through behavior.
   - Validate the web production build and verify sorting/percentage calculations against report data.
 - [x] Add a dedicated Preview issues tab for previews needing attention:
   - Include photos whose processing failed, is incomplete/stuck, or whose generated preview is missing; show processing status and any recorded error.

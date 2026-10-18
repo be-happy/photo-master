@@ -302,17 +302,20 @@ function ReportTable({
 function ReportShare({
   photos,
   totalPhotos,
+  denominatorDescription = "all catalog photos",
 }: {
   photos: number;
   totalPhotos: number;
+  denominatorDescription?: string;
 }) {
   const percentage = totalPhotos > 0 ? (photos / totalPhotos) * 100 : 0;
+  const description = `${percentage.toFixed(1)}% of ${denominatorDescription}`;
   return (
     <span
       className="report-share"
       role="img"
-      aria-label={`${percentage.toFixed(1)}% of all catalog photos`}
-      title={`${percentage.toFixed(1)}% of all catalog photos`}
+      aria-label={description}
+      title={description}
     >
       <span className="report-share-track">
         <span className="report-share-fill" style={{ width: `${percentage}%` }} />
@@ -326,12 +329,10 @@ function YearMonthReportTable({
   buckets,
   onSelect,
   disabled,
-  totalPhotos,
 }: {
   buckets: ReportBucket[];
   onSelect: (bucket: ReportBucket) => void;
   disabled: boolean;
-  totalPhotos: number;
 }) {
   const groups = new Map<string, ReportBucket[]>();
   for (const bucket of buckets) {
@@ -351,6 +352,10 @@ function YearMonthReportTable({
       numeric: true,
       sensitivity: "base",
     }),
+  );
+  const selectedYearTotalPhotos = selectedBuckets.reduce(
+    (total, bucket) => total + bucket.photos,
+    0,
   );
 
   return (
@@ -387,7 +392,15 @@ function YearMonthReportTable({
                 <strong title={bucket.name}>{bucket.name}</strong>
                 <span>{bucket.photos.toLocaleString()} photos</span>
                 <span>{formatBytes(bucket.bytes)}</span>
-                <ReportShare photos={bucket.photos} totalPhotos={totalPhotos} />
+                <ReportShare
+                  photos={bucket.photos}
+                  totalPhotos={selectedYearTotalPhotos}
+                  denominatorDescription={
+                    selectedYear === "Unknown"
+                      ? "photos with unknown capture year"
+                      : `photos captured in ${selectedYear}`
+                  }
+                />
               </button>
             ))}
           </div>
@@ -1316,7 +1329,6 @@ function App() {
                 <YearMonthReportTable
                   buckets={report.by_year_month}
                   disabled={busy}
-                  totalPhotos={report.total_photos}
                   onSelect={(bucket) => openReportBucket("year_month", bucket.name)}
                 />
                 <ReportTable
