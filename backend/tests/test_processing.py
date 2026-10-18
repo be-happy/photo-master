@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 from exifread.utils import Ratio
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageOps
 
 from app import processing
 from app.processing import (
@@ -16,6 +16,8 @@ from app.processing import (
     create_thumbnail,
     extract_metadata,
     visual_fingerprint,
+    visual_color_fingerprint,
+    visual_color_similarity,
     visual_hash_bands,
     visual_hash_distance,
 )
@@ -129,7 +131,7 @@ def test_analyze_cr2_uses_embedded_jpeg_and_reads_metadata(
     monkeypatch.setattr(processing.exifread, "process_file", lambda *_args, **_kwargs: tags)
     preview = tmp_path / "preview.jpg"
 
-    metadata, visual_hash = analyze_photo(raw_path, preview)
+    metadata, visual_hash, color_hash = analyze_photo(raw_path, preview)
 
     assert metadata == {
         "captured_at": datetime(2011, 10, 22, 12, 30),
@@ -142,6 +144,7 @@ def test_analyze_cr2_uses_embedded_jpeg_and_reads_metadata(
         "longitude": -(73 + 34 / 60),
     }
     assert len(visual_hash.split(":")) == 8
+    assert len(color_hash) == 48
     with Image.open(preview) as generated:
         assert generated.format == "JPEG"
         assert generated.size == (80, 60)
@@ -173,7 +176,7 @@ def test_analyze_cr2_falls_back_to_half_size_raw_render(
     monkeypatch.setattr(processing.exifread, "process_file", lambda *_args, **_kwargs: {})
     preview = tmp_path / "rendered.jpg"
 
-    metadata, visual_hash = analyze_photo(raw_path, preview)
+    metadata, visual_hash, color_hash = analyze_photo(raw_path, preview)
 
     assert metadata["camera_make"] is None
     assert metadata["camera_model"] is None
@@ -183,6 +186,7 @@ def test_analyze_cr2_falls_back_to_half_size_raw_render(
         {"half_size": True, "use_camera_wb": True, "output_bps": 8}
     ]
     assert len(visual_hash.split(":")) == 8
+    assert len(color_hash) == 48
     with Image.open(preview) as generated:
         assert generated.size == (160, 120)
 
@@ -221,3 +225,29 @@ def test_visual_fingerprint_is_rotation_flip_and_resize_tolerant(
     assert len(original_hash.split(":")) == 8
     assert len(visual_hash_bands(original_hash)) <= 32
     assert len({band for band, _ in visual_hash_bands(original_hash)}) == 4
+    assert visual_color_similarity(
+        visual_color_fingerprint(original),
+        visual_color_fingerprint(transformed_path),
+    ) >= 0.95
+
+
+def test_color_fingerprint_rejects_color_dissimilar_structural_lookalikes(
+    tmp_path: Path,
+) -> None:
+    original = tmp_path / "original.png"
+    recolored = tmp_path / "recolored.png"
+    _draw_visual_fixture(original)
+    with Image.open(original) as image:
+        ImageOps.colorize(
+            image.convert("L"),
+            black="#4f0000",
+            white="#00ffff",
+        ).save(recolored)
+
+    assert visual_hash_distance(
+        visual_fingerprint(original), visual_fingerprint(recolored)
+    ) <= 3
+    assert visual_color_similarity(
+        visual_color_fingerprint(original),
+        visual_color_fingerprint(recolored),
+    ) < 0.65

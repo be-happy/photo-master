@@ -54,6 +54,7 @@ def test_startup_columns_are_added_to_existing_tables() -> None:
     for table_name in ("photo_fingerprints", "inbox_items"):
         columns = {column["name"] for column in inspect(engine).get_columns(table_name)}
         assert "visual_hash" in columns
+        assert "visual_color_hash" in columns
     match_columns = {
         column["name"] for column in inspect(engine).get_columns("inbox_matches")
     }

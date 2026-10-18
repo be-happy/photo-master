@@ -207,12 +207,34 @@ def _visual_fingerprint(image: Image.Image) -> str:
     return ":".join(f"{value:016x}" for value in hashes)
 
 
-def analyze_photo(source: Path, destination: Path) -> tuple[dict[str, Any], str]:
+def _visual_color_fingerprint(image: Image.Image) -> str:
+    if "A" in image.getbands() or "transparency" in image.info:
+        rgba = image.convert("RGBA")
+        visible = Image.new("RGB", image.size, "white")
+        visible.paste(rgba, mask=rgba.getchannel("A"))
+        image = visible
+    else:
+        image = image.convert("RGB")
+    image.thumbnail((64, 64), Image.Resampling.LANCZOS)
+    values = bytearray()
+    for channel in ("R", "G", "B"):
+        histogram = image.getchannel(channel).histogram()
+        total = sum(histogram)
+        values.extend(
+            round(sum(histogram[index * 32 : (index + 1) * 32]) * 255 / total)
+            for index in range(8)
+        )
+    return values.hex()
+
+
+def analyze_photo(
+    source: Path, destination: Path
+) -> tuple[dict[str, Any], str, str]:
     image, metadata = _source_image_and_metadata(source)
     try:
-        visual_hash = _visual_fingerprint(image)
+        visual_hash, color_hash = _visual_fingerprints(image)
         _save_thumbnail(image, destination)
-        return metadata, visual_hash
+        return metadata, visual_hash, color_hash
     finally:
         image.close()
 
@@ -231,6 +253,36 @@ def visual_fingerprint(path: Path) -> str:
         return _visual_fingerprint(image)
     finally:
         image.close()
+
+
+def _visual_fingerprints(image: Image.Image) -> tuple[str, str]:
+    return _visual_fingerprint(image), _visual_color_fingerprint(image)
+
+
+def visual_fingerprints(path: Path) -> tuple[str, str]:
+    image, _ = _source_image_and_metadata(path)
+    try:
+        return _visual_fingerprints(image)
+    finally:
+        image.close()
+
+
+def visual_color_fingerprint(path: Path) -> str:
+    image, _ = _source_image_and_metadata(path)
+    try:
+        return _visual_color_fingerprint(image)
+    finally:
+        image.close()
+
+
+def visual_color_similarity(first: str, second: str) -> float:
+    first_values = bytes.fromhex(first)
+    second_values = bytes.fromhex(second)
+    if len(first_values) != 24 or len(second_values) != 24:
+        raise ValueError("Color fingerprints must contain 24 histogram bins")
+    intersection = sum(min(left, right) for left, right in zip(first_values, second_values))
+    total = max(sum(first_values), sum(second_values))
+    return intersection / total if total else 1.0
 
 
 def visual_hash_distance(first: str, second: str) -> int:

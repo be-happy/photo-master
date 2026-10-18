@@ -37,6 +37,11 @@ This document tracks completed and planned work. Checked items are complete. See
   - Keep unsupported-file inventory path inspection separate; those entries are not catalog photo results.
 - [x] Preserve per-photo processing errors in the catalog/API so an individual corrupt or truncated file is inspectable without obscuring the rest of a scan's results.
 - [x] Add indexed visual near-match candidates for inbox images. Persist eight orientation-aware perceptual hashes, rank the closest candidates despite resizing, rotation, or flipping, and show them for manual comparison without conflating them with exact matches or modifying originals.
+- [x] Reduce false positives in Inbox possible visual matches without losing rotation/resize matches:
+  - Keep perceptual-hash lookup and ranking, but require a complementary color-distribution fingerprint to agree before reporting a possible match.
+  - Persist the additional fingerprint and refresh it for existing catalog photos during Inbox fingerprint preparation; keep exact SHA-256 matches unchanged.
+  - Ensure the secondary check is invariant to image rotation and resizing, and add tests that retain a rotated/resized true match while rejecting a structurally similar but color-dissimilar image.
+  - Document the tradeoff that monochrome, recolored, or strongly color-shifted copies may be less likely to appear; preserve the manual-review-only behavior.
 - [ ] Add integration coverage for rescans, inaccessible sources, missing-and-returning originals, empty-scan confirmation, queue recovery, and worker pause behavior.
 - [x] Support Canon CR2 RAW photos in Library and Inbox:
   - Add `.cr2` to the centralized supported-format handling so scans catalog CR2 files instead of only listing them as unsupported.
@@ -45,7 +50,11 @@ This document tracks completed and planned work. Checked items are complete. See
   - Surface corrupt or unreadable CR2 files through existing photo/Inbox issue reporting without failing the scan.
   - Add required native/runtime dependencies to the API, worker, and test images; cover format detection, metadata, preview/fingerprint generation, unreadable files, and Inbox matching with tests. Document supported CR2 behavior and rendering/resource tradeoffs.
   - Keep other RAW formats out of scope until CR2 behavior is validated.
-- [ ] Shard thumbnail files into UUID-prefix subdirectories to avoid a flat directory for large catalogs.
+- [ ] Shard Library and Inbox thumbnail files into UUID-prefix subdirectories to avoid flat directories for large catalogs:
+  - Store Library previews under `previews/{first-two-UUID-hex}/{UUID}.jpg` and Inbox previews under `previews/inbox/{first-two-UUID-hex}/{UUID}.jpg`.
+  - Centralize preview path construction and update preview writers, API readers, missing-preview detection, and interrupted-job recovery checks; keep API URLs and original-file handling unchanged.
+  - Continue serving existing flat-path previews through a compatibility fallback. New and regenerated previews use sharded paths; do not eagerly move or rebuild the existing cache.
+  - Add backend tests for sharded paths, serving legacy flat previews, preview availability checks, and both Library and Inbox writers.
 - [x] Add a reviewed-inbox action to move the incoming file to `data/trash` while leaving matched library originals untouched; preserve relative paths, prevent overwrites, record actions, and support restore.
 - [x] Add a remembered skip-confirmation option and contextual Ctrl+X/Cmd+X shortcut for moving the open reviewed inbox candidate to Trash.
 - [x] Reconcile recorded Trash actions against files on disk whenever the Trash API is refreshed, so manual removals update the Trash list and badge on the next UI poll.

@@ -34,9 +34,10 @@ from app.models import (
 from app.processing import (
     SUPPORTED_EXTENSIONS,
     analyze_photo,
-    visual_fingerprint,
+    visual_fingerprints,
     visual_hash_bands,
     visual_hash_distance,
+    visual_color_similarity,
 )
 
 settings = get_settings()
@@ -53,6 +54,7 @@ celery_app.conf.update(
 control_redis = Redis.from_url(settings.control_redis_url, decode_responses=True)
 logger = logging.getLogger(__name__)
 _worker_heartbeat_threads: dict[str, threading.Event] = {}
+_MIN_VISUAL_COLOR_SIMILARITY = 0.65
 
 
 def _worker_key(hostname: str, kind: str) -> str:
@@ -178,7 +180,7 @@ def _index_visual_fingerprint(db, photo_id: UUID, value: str) -> None:
     )
 
 
-def _visual_candidates(db, value: str) -> list[tuple[Photo, int]]:
+def _visual_candidates(db, value: str, color_value: str) -> list[tuple[Photo, int]]:
     values_by_band: dict[int, set[int]] = {}
     for band, bucket in visual_hash_bands(value):
         values_by_band.setdefault(band, set()).add(bucket)
@@ -200,16 +202,17 @@ def _visual_candidates(db, value: str) -> list[tuple[Photo, int]]:
     if not candidate_ids:
         return []
     rows = db.execute(
-        select(Photo, PhotoFingerprint.visual_hash)
+        select(Photo, PhotoFingerprint.visual_hash, PhotoFingerprint.visual_color_hash)
         .join(PhotoFingerprint, PhotoFingerprint.photo_id == Photo.id)
         .where(Photo.id.in_(candidate_ids))
     ).all()
     candidates = []
-    for photo, fingerprint in rows:
-        if fingerprint is None:
+    for photo, fingerprint, color_fingerprint in rows:
+        if fingerprint is None or color_fingerprint is None:
             continue
         distance = visual_hash_distance(value, fingerprint)
-        if distance <= 3:
+        color_similarity = visual_color_similarity(color_value, color_fingerprint)
+        if distance <= 3 and color_similarity >= _MIN_VISUAL_COLOR_SIMILARITY:
             candidates.append((photo, distance))
     return sorted(candidates, key=lambda candidate: (candidate[1], candidate[0].file_path))[:5]
 
@@ -1216,16 +1219,20 @@ def process_inbox_item(self, item_id: str, scan_id_text: str) -> None:
                     or fingerprint.file_size != file_stat.st_size
                     or fingerprint.modified_ns != file_stat.st_mtime_ns
                 )
-                refresh_visual = refresh_hash or fingerprint.visual_hash is None
+                refresh_visual = (
+                    refresh_hash
+                    or fingerprint.visual_hash is None
+                    or fingerprint.visual_color_hash is None
+                )
                 if refresh_hash:
                     sha256 = _sha256_file(resolved_path)
                 else:
                     sha256 = fingerprint.sha256
-                visual_hash = (
-                    visual_fingerprint(resolved_path)
-                    if refresh_visual
-                    else fingerprint.visual_hash
-                )
+                if refresh_visual:
+                    visual_hash, visual_color_hash = visual_fingerprints(resolved_path)
+                else:
+                    visual_hash = fingerprint.visual_hash
+                    visual_color_hash = fingerprint.visual_color_hash
                 final_stat = resolved_path.stat()
                 if (final_stat.st_size, final_stat.st_mtime_ns) != (
                     file_stat.st_size,
@@ -1239,6 +1246,7 @@ def process_inbox_item(self, item_id: str, scan_id_text: str) -> None:
                         modified_ns=file_stat.st_mtime_ns,
                         sha256=sha256,
                         visual_hash=visual_hash,
+                        visual_color_hash=visual_color_hash,
                     )
                     db.add(fingerprint)
                 else:
@@ -1246,6 +1254,7 @@ def process_inbox_item(self, item_id: str, scan_id_text: str) -> None:
                     fingerprint.modified_ns = file_stat.st_mtime_ns
                     fingerprint.sha256 = sha256
                     fingerprint.visual_hash = visual_hash
+                    fingerprint.visual_color_hash = visual_color_hash
                 if visual_hash:
                     _index_visual_fingerprint(db, photo_id, visual_hash)
                 db.commit()
@@ -1322,6 +1331,7 @@ def process_inbox_item(self, item_id: str, scan_id_text: str) -> None:
                 inbox_item.error = None
                 inbox_item.sha256 = None
                 inbox_item.visual_hash = None
+                inbox_item.visual_color_hash = None
                 db.execute(
                     delete(InboxMatch).where(InboxMatch.inbox_item_id == inbox_item.id)
                 )
@@ -1333,7 +1343,11 @@ def process_inbox_item(self, item_id: str, scan_id_text: str) -> None:
                     inbox_item.file_size = file_stat.st_size
                     inbox_item.modified_ns = file_stat.st_mtime_ns
                     inbox_item.sha256 = _sha256_file(resolved_path)
-                    metadata, inbox_item.visual_hash = analyze_photo(
+                    (
+                        metadata,
+                        inbox_item.visual_hash,
+                        inbox_item.visual_color_hash,
+                    ) = analyze_photo(
                         resolved_path, thumbnail_path
                     )
                     final_stat = resolved_path.stat()
@@ -1353,6 +1367,7 @@ def process_inbox_item(self, item_id: str, scan_id_text: str) -> None:
                         thumbnail_path.unlink()
                     inbox_item.thumbnail_path = None
                     inbox_item.visual_hash = None
+                    inbox_item.visual_color_hash = None
                     inbox_item.status = "damaged"
                     inbox_item.error = f"Image could not be analyzed: {error}"
                     for key in (
@@ -1387,8 +1402,12 @@ def process_inbox_item(self, item_id: str, scan_id_text: str) -> None:
                         )
                     else:
                         candidates = (
-                            _visual_candidates(db, inbox_item.visual_hash)
-                            if inbox_item.visual_hash
+                            _visual_candidates(
+                                db,
+                                inbox_item.visual_hash,
+                                inbox_item.visual_color_hash,
+                            )
+                            if inbox_item.visual_hash and inbox_item.visual_color_hash
                             else []
                         )
                         if candidates:
@@ -1438,7 +1457,9 @@ def process_photo(self, job_id: str) -> None:
     try:
         initial_stat = photo_path.stat()
         _set_active_task_stage(job_id, self, "Reading metadata and generating preview")
-        metadata, visual_hash = analyze_photo(photo_path, thumbnail_path)
+        metadata, visual_hash, visual_color_hash = analyze_photo(
+            photo_path, thumbnail_path
+        )
         sha256 = _sha256_file(photo_path)
         final_stat = photo_path.stat()
         if (initial_stat.st_size, initial_stat.st_mtime_ns) != (
@@ -1492,6 +1513,7 @@ def process_photo(self, job_id: str) -> None:
                 modified_ns=final_stat.st_mtime_ns,
                 sha256=sha256,
                 visual_hash=visual_hash,
+                visual_color_hash=visual_color_hash,
             )
             db.add(fingerprint)
         else:
@@ -1499,6 +1521,7 @@ def process_photo(self, job_id: str) -> None:
             fingerprint.modified_ns = final_stat.st_mtime_ns
             fingerprint.sha256 = sha256
             fingerprint.visual_hash = visual_hash
+            fingerprint.visual_color_hash = visual_color_hash
         _index_visual_fingerprint(db, photo_id, visual_hash)
         photo.thumbnail_path = str(thumbnail_path)
         photo.processing_status = "complete"
