@@ -452,6 +452,7 @@ function App() {
   const [includeMissing, setIncludeMissing] = useState(false);
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
+  const [retryingPreviewIssues, setRetryingPreviewIssues] = useState(false);
   const [skipTrashConfirmation, setSkipTrashConfirmation] = useState(false);
   const [exclusionPatterns, setExclusionPatterns] = useState<string[]>([]);
   const [exclusionDraft, setExclusionDraft] = useState("");
@@ -755,13 +756,13 @@ function App() {
   }
 
   async function retryPreviewIssues() {
-    if (!previewIssues?.retryable || busy) return;
+    if (!previewIssues?.retryable || retryingPreviewIssues) return;
     const confirmed = window.confirm(
       `Queue retries for ${previewIssues.retryable.toLocaleString()} photos whose originals are currently accessible?`,
     );
     if (!confirmed) return;
 
-    setBusy(true);
+    setRetryingPreviewIssues(true);
     try {
       const result = await api<PreviewRetryResult>(
         "/reports/library/preview-issues/retry",
@@ -794,7 +795,7 @@ function App() {
     } catch (error) {
       setNotice(error instanceof Error ? error.message : "Could not retry preview processing.");
     } finally {
-      setBusy(false);
+      setRetryingPreviewIssues(false);
     }
   }
 
@@ -1503,10 +1504,11 @@ function App() {
               <button
                 className="button quiet"
                 type="button"
-                disabled={busy || !previewIssues?.retryable}
+                disabled={retryingPreviewIssues || !previewIssues?.retryable}
+                aria-busy={retryingPreviewIssues}
                 onClick={() => void retryPreviewIssues()}
               >
-                Retry all eligible
+                {retryingPreviewIssues ? "Queueing retries…" : "Retry all eligible"}
               </button>
             </div>
             {!previewIssues ? (
