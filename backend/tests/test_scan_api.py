@@ -11,7 +11,7 @@ from sqlalchemy.pool import StaticPool
 
 from app import main, tasks
 from app.db import Base
-from app.models import Photo, PhotoJob, Scan, ScanItem, Source
+from app.models import Photo, PhotoFingerprint, PhotoJob, Scan, ScanItem, Source
 
 
 @pytest.fixture
@@ -463,11 +463,19 @@ def test_library_preview_issues_reports_retry_state_and_paginates(
         (preview_root / f"{healthy.id}.jpg").write_bytes(b"valid cache entry")
 
     class ActiveTaskRedis:
-        def scan_iter(self, _pattern):
-            return ["workers:active:worker-one:active-job"]
+        def scan_iter(self, pattern):
+            if pattern == "workers:heartbeat:*":
+                return ["workers:heartbeat:worker-one"]
+            if pattern == "workers:active:*":
+                return ["workers:active:worker-one:active-job"]
+            return []
 
-        def hgetall(self, _key):
-            return {"task_name": "app.process_photo", "task_id": active_job_id}
+        def hgetall(self, key):
+            if key == "workers:heartbeat:worker-one":
+                return {"heartbeat_at": datetime.now(timezone.utc).isoformat()}
+            if key == "workers:active:worker-one:active-job":
+                return {"task_name": "app.process_photo", "task_id": active_job_id}
+            return {}
 
     monkeypatch.setattr(main, "control_redis", ActiveTaskRedis())
 
@@ -575,11 +583,19 @@ def test_bulk_preview_retry_queues_accessible_issues_and_skips_active_or_missing
         stuck_id = stuck.id
 
     class ActiveTaskRedis:
-        def scan_iter(self, _pattern):
-            return ["workers:active:worker-one:active-job"]
+        def scan_iter(self, pattern):
+            if pattern == "workers:heartbeat:*":
+                return ["workers:heartbeat:worker-one"]
+            if pattern == "workers:active:*":
+                return ["workers:active:worker-one:active-job"]
+            return []
 
-        def hgetall(self, _key):
-            return {"task_name": "app.process_photo", "task_id": active_job_id}
+        def hgetall(self, key):
+            if key == "workers:heartbeat:worker-one":
+                return {"heartbeat_at": datetime.now(timezone.utc).isoformat()}
+            if key == "workers:active:worker-one:active-job":
+                return {"task_name": "app.process_photo", "task_id": active_job_id}
+            return {}
 
     enqueued = []
     monkeypatch.setattr(main, "control_redis", ActiveTaskRedis())
@@ -660,6 +676,237 @@ def test_bulk_preview_retry_surfaces_enqueue_errors(
         photo = db.get(Photo, photo_id)
         assert photo.processing_status == "failed"
         assert "Could not enqueue preview retry" in photo.processing_error
+
+
+def test_recover_processing_jobs_reuses_verified_results_and_queues_incomplete(
+    test_client, monkeypatch, tmp_path
+) -> None:
+    client, test_session = test_client
+    photo_root = tmp_path / "photos"
+    photo_root.mkdir()
+    preview_root = tmp_path / "previews"
+    preview_root.mkdir()
+    monkeypatch.setattr(main.settings, "photo_root", photo_root)
+    monkeypatch.setattr(main.settings, "preview_root", preview_root)
+
+    active_path = photo_root / "active.jpg"
+    active_path.write_bytes(b"active")
+    queued_path = photo_root / "queued.jpg"
+    queued_path.write_bytes(b"queued")
+    incomplete_path = photo_root / "incomplete.jpg"
+    incomplete_path.write_bytes(b"incomplete")
+    missing_path = photo_root / "missing.jpg"
+    verified_path = photo_root / "verified.jpg"
+    verified_path.write_bytes(b"verified")
+
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        db.add(source)
+        db.flush()
+        scan = Scan(source_id=source.id, status="failed", error="old scan failure")
+        db.add(scan)
+        db.flush()
+        verified_photo = Photo(
+            source_id=source.id,
+            file_path=str(verified_path),
+            file_name=verified_path.name,
+            processing_status="complete",
+        )
+        incomplete_photo = Photo(
+            source_id=source.id,
+            file_path=str(incomplete_path),
+            file_name=incomplete_path.name,
+            processing_status="processing",
+        )
+        missing_photo = Photo(
+            source_id=source.id,
+            file_path=str(missing_path),
+            file_name=missing_path.name,
+            processing_status="processing",
+        )
+        active_photo = Photo(
+            source_id=source.id,
+            file_path=str(active_path),
+            file_name=active_path.name,
+            processing_status="processing",
+        )
+        queued_photo = Photo(
+            source_id=source.id,
+            file_path=str(queued_path),
+            file_name=queued_path.name,
+            processing_status="processing",
+        )
+        db.add_all(
+            [verified_photo, incomplete_photo, missing_photo, active_photo, queued_photo]
+        )
+        db.flush()
+        verified_jobs = [
+            PhotoJob(scan_id=scan.id, photo_id=verified_photo.id, status="processing")
+            for _ in range(2)
+        ]
+        incomplete_job = PhotoJob(
+            scan_id=scan.id, photo_id=incomplete_photo.id, status="processing"
+        )
+        missing_job = PhotoJob(
+            scan_id=scan.id, photo_id=missing_photo.id, status="processing"
+        )
+        active_job = PhotoJob(
+            scan_id=scan.id, photo_id=active_photo.id, status="processing"
+        )
+        duplicate_active_job = PhotoJob(
+            scan_id=scan.id, photo_id=active_photo.id, status="processing"
+        )
+        stale_queued_photo_job = PhotoJob(
+            scan_id=scan.id, photo_id=queued_photo.id, status="processing"
+        )
+        queued_job = PhotoJob(
+            scan_id=scan.id, photo_id=queued_photo.id, status="queued"
+        )
+        db.add_all(
+            [
+                *verified_jobs,
+                incomplete_job,
+                missing_job,
+                active_job,
+                duplicate_active_job,
+                stale_queued_photo_job,
+                queued_job,
+            ]
+        )
+        db.flush()
+        fingerprint = PhotoFingerprint(
+            photo_id=verified_photo.id,
+            file_size=verified_path.stat().st_size,
+            modified_ns=verified_path.stat().st_mtime_ns,
+            sha256="a" * 64,
+        )
+        db.add(fingerprint)
+        (preview_root / f"{verified_photo.id}.jpg").write_bytes(b"preview")
+        db.commit()
+        scan_id = scan.id
+        active_job_id = str(active_job.id)
+        verified_job_ids = [job.id for job in verified_jobs]
+        incomplete_job_id = incomplete_job.id
+        missing_job_id = missing_job.id
+        active_job_id_uuid = active_job.id
+        queued_stale_job_id = stale_queued_photo_job.id
+
+    class ActiveTaskRedis:
+        def scan_iter(self, pattern):
+            if pattern == "workers:heartbeat:*":
+                return ["workers:heartbeat:worker-one"]
+            if pattern == "workers:active:*":
+                return ["workers:active:worker-one:active-job"]
+            return []
+
+        def hgetall(self, key):
+            if key == "workers:heartbeat:worker-one":
+                return {"heartbeat_at": datetime.now(timezone.utc).isoformat()}
+            if key == "workers:active:worker-one:active-job":
+                return {"task_name": "app.process_photo", "task_id": active_job_id}
+            return {}
+
+    enqueued = []
+    monkeypatch.setattr(main, "control_redis", ActiveTaskRedis())
+    monkeypatch.setattr(
+        main.process_photo,
+        "apply_async",
+        lambda args, task_id: enqueued.append((args, task_id)),
+    )
+
+    response = client.post("/api/jobs/recover-processing")
+
+    assert response.status_code == 200
+    result = response.json()
+    assert result["stale_jobs_found"] == 7
+    assert result["reused"] == 2
+    assert result["queued"] == 1
+    assert result["skipped_active"] == 3
+    assert result["skipped_unavailable"] == 1
+    assert len(result["scan_ids"]) == 1
+    assert result["enqueue_errors"] == []
+    assert len(enqueued) == 1
+
+    with test_session() as db:
+        assert [db.get(PhotoJob, job_id).status for job_id in verified_job_ids] == [
+            "complete",
+            "complete",
+        ]
+        assert db.get(PhotoJob, incomplete_job_id).status == "failed"
+        assert db.get(PhotoJob, missing_job_id).status == "processing"
+        assert db.get(PhotoJob, active_job_id_uuid).status == "processing"
+        assert db.get(PhotoJob, queued_stale_job_id).status == "failed"
+        recovery_scan = db.get(Scan, UUID(result["scan_ids"][0]))
+        assert recovery_scan.status == "queued"
+        assert recovery_scan.jobs_total == 1
+        assert db.get(Scan, scan_id).status == "failed"
+        assert db.get(Scan, scan_id).error == "old scan failure"
+        incomplete_photo = db.scalar(
+            select(Photo).where(Photo.file_path == str(incomplete_path))
+        )
+        assert incomplete_photo.processing_status == "queued"
+        new_job = db.scalar(
+            select(PhotoJob).where(PhotoJob.scan_id == recovery_scan.id)
+        )
+        assert enqueued[0] == ([str(new_job.id)], str(new_job.id))
+
+
+def test_recover_processing_jobs_reports_enqueue_failures(
+    test_client, monkeypatch, tmp_path
+) -> None:
+    client, test_session = test_client
+    photo_root = tmp_path / "photos"
+    photo_root.mkdir()
+    original = photo_root / "retry.jpg"
+    original.write_bytes(b"retry")
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        db.add(source)
+        db.flush()
+        photo = Photo(
+            source_id=source.id,
+            file_path=str(original),
+            file_name=original.name,
+            processing_status="processing",
+        )
+        scan = Scan(source_id=source.id, status="failed")
+        db.add_all([photo, scan])
+        db.flush()
+        old_job = PhotoJob(scan_id=scan.id, photo_id=photo.id, status="processing")
+        db.add(old_job)
+        db.commit()
+        photo_id = photo.id
+        old_job_id = old_job.id
+
+    class EmptyWorkerRedis:
+        def scan_iter(self, _pattern):
+            return []
+
+        def hgetall(self, _key):
+            return {}
+
+    def fail_enqueue(*_args, **_kwargs):
+        raise OSError("broker unavailable")
+
+    monkeypatch.setattr(main, "control_redis", EmptyWorkerRedis())
+    monkeypatch.setattr(main.process_photo, "apply_async", fail_enqueue)
+
+    response = client.post("/api/jobs/recover-processing")
+
+    assert response.status_code == 200
+    result = response.json()
+    assert result["queued"] == 0
+    assert len(result["scan_ids"]) == 1
+    assert len(result["enqueue_errors"]) == 1
+    assert "broker unavailable" in result["enqueue_errors"][0]
+    with test_session() as db:
+        assert db.get(PhotoJob, old_job_id).status == "failed"
+        photo = db.get(Photo, photo_id)
+        assert photo.processing_status == "failed"
+        assert "Could not enqueue recovery job" in photo.processing_error
+        recovery_scan = db.get(Scan, UUID(result["scan_ids"][0]))
+        assert recovery_scan.status == "failed"
+        assert recovery_scan.jobs_finished == recovery_scan.jobs_total == 1
 
 
 def test_photo_search_filters_match_library_report_buckets(
@@ -797,7 +1044,13 @@ def test_worker_activity_includes_worker_heartbeat_and_recent_errors(test_client
             processing_status="processing",
             processing_error="image file is truncated",
         )
-        db.add_all([scan, photo])
+        orphaned_photo = Photo(
+            source_id=source.id,
+            file_path="/photos/orphaned.jpg",
+            file_name="orphaned.jpg",
+            processing_status="processing",
+        )
+        db.add_all([scan, photo, orphaned_photo])
         db.flush()
         job = PhotoJob(
             scan_id=scan.id,
@@ -805,7 +1058,12 @@ def test_worker_activity_includes_worker_heartbeat_and_recent_errors(test_client
             status="processing",
             error="image file is truncated",
         )
-        db.add(job)
+        orphaned_job = PhotoJob(
+            scan_id=scan.id,
+            photo_id=orphaned_photo.id,
+            status="processing",
+        )
+        db.add_all([job, orphaned_job])
         db.commit()
         job_id = job.id
         photo_id = photo.id
@@ -817,6 +1075,8 @@ def test_worker_activity_includes_worker_heartbeat_and_recent_errors(test_client
     result = response.json()
     assert result["workers"][0]["name"] == "worker-one"
     assert result["workers"][0]["online"] is True
+    assert result["processing_jobs"] == 2
+    assert result["orphaned_processing_jobs"] == 1
     active_task = result["workers"][0]["active_tasks"][0]
     assert active_task["task_name"] == "app.process_photo"
     assert active_task["active_photo_path"] == "/photos/broken.jpg"
@@ -827,8 +1087,10 @@ def test_worker_activity_includes_worker_heartbeat_and_recent_errors(test_client
     assert active_task["active_scan_status"] == "scanning"
     assert active_task["active_scan_jobs_finished"] == 1
     assert active_task["active_scan_jobs_total"] == 3
-    assert result["recent_jobs"][0]["photo_id"] == str(photo_id)
-    assert result["recent_jobs"][0]["error"] == "image file is truncated"
+    recent_photo_job = next(
+        item for item in result["recent_jobs"] if item["photo_id"] == str(photo_id)
+    )
+    assert recent_photo_job["error"] == "image file is truncated"
     photo_response = client.get("/api/photos")
     assert photo_response.json()[0]["processing_error"] == "image file is truncated"
 

@@ -87,6 +87,7 @@ class WorkerState(BaseModel):
     paused: bool
     pending_jobs: int
     processing_jobs: int
+    orphaned_processing_jobs: int = 0
     workers: list[WorkerInfo]
     recent_jobs: list[RecentJob]
 
@@ -129,6 +130,16 @@ class PreviewRetryResult(BaseModel):
     queued: int
     skipped_unavailable: int
     skipped_active: int
+    scan_ids: list[UUID]
+    enqueue_errors: list[str]
+
+
+class PhotoJobRecoveryResult(BaseModel):
+    stale_jobs_found: int
+    reused: int
+    queued: int
+    skipped_active: int
+    skipped_unavailable: int
     scan_ids: list[UUID]
     enqueue_errors: list[str]
 

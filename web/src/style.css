@@ -185,13 +185,15 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
 .comparison-grid img, .comparison-grid .comparison-unavailable { width: 100%; height: clamp(180px, 35vh, 380px); object-fit: contain; background: #11120f; }
 .comparison-grid figure p { margin: 9px 0 0; color: #b8baaf; font-size: 10px; line-height: 1.5; overflow-wrap: anywhere; }
 .activity-workspace, .report-workspace { display: grid; gap: 15px; }
-.activity-summary { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 18px; }
+.activity-summary { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; margin-bottom: 18px; }
 .report-totals { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-bottom: 18px; }
 .activity-summary > div, .report-totals > div { padding: 15px; border: 1px solid var(--line); border-radius: 7px; background: #20211e; }
 .activity-summary strong, .report-totals strong { display: block; margin-bottom: 5px; color: #e8eadd; font: 600 19px Manrope, sans-serif; }
 .activity-summary span, .report-totals span { color: var(--muted); font-size: 10px; }
 .activity-card, .report-card { min-width: 0; padding: 16px; border: 1px solid var(--line); border-radius: 7px; background: #20211e; }
 .activity-card h3, .report-card h3 { margin: 0 0 12px; font: 600 13px Manrope, sans-serif; }
+.activity-card p { margin: 8px 0; color: var(--muted); font-size: 10px; line-height: 1.5; }
+.activity-card .button { margin-top: 8px; }
 .worker-grid, .job-list { display: grid; gap: 8px; }
 .worker-card, .job-row { min-width: 0; padding: 10px; border: 1px solid var(--line); border-radius: 5px; background: #191a17; color: #d1d4c9; font-size: 10px; }
 .worker-card-heading { display: flex; align-items: center; gap: 8px; }

@@ -1416,7 +1416,9 @@ def process_inbox_item(self, item_id: str, scan_id_text: str) -> None:
 def process_photo(self, job_id: str) -> None:
     job_uuid = UUID(job_id)
     with SessionLocal() as db:
-        job = db.get(PhotoJob, job_uuid)
+        job = db.scalar(
+            select(PhotoJob).where(PhotoJob.id == job_uuid).with_for_update()
+        )
         if job is None:
             raise ValueError(f"Photo job {job_id} no longer exists")
         if job.status in {"complete", "failed"}:

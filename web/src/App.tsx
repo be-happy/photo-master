@@ -42,6 +42,7 @@ type WorkerState = {
   paused: boolean;
   pending_jobs: number;
   processing_jobs: number;
+  orphaned_processing_jobs: number;
   workers: {
     name: string;
     online: boolean;
@@ -116,6 +117,16 @@ type PreviewRetryResult = {
   queued: number;
   skipped_unavailable: number;
   skipped_active: number;
+  scan_ids: string[];
+  enqueue_errors: string[];
+};
+
+type PhotoJobRecoveryResult = {
+  stale_jobs_found: number;
+  reused: number;
+  queued: number;
+  skipped_active: number;
+  skipped_unavailable: number;
   scan_ids: string[];
   enqueue_errors: string[];
 };
@@ -433,6 +444,7 @@ function App() {
     paused: false,
     pending_jobs: 0,
     processing_jobs: 0,
+    orphaned_processing_jobs: 0,
     workers: [],
     recent_jobs: [],
   });
@@ -462,6 +474,7 @@ function App() {
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
   const [retryingPreviewIssues, setRetryingPreviewIssues] = useState(false);
+  const [recoveringPhotoJobs, setRecoveringPhotoJobs] = useState(false);
   const [skipTrashConfirmation, setSkipTrashConfirmation] = useState(false);
   const [exclusionPatterns, setExclusionPatterns] = useState<string[]>([]);
   const [exclusionDraft, setExclusionDraft] = useState("");
@@ -805,6 +818,46 @@ function App() {
       setNotice(error instanceof Error ? error.message : "Could not retry preview processing.");
     } finally {
       setRetryingPreviewIssues(false);
+    }
+  }
+
+  async function recoverProcessingJobs() {
+    if (!workers.orphaned_processing_jobs || recoveringPhotoJobs) return;
+    const confirmed = window.confirm(
+      `Recover ${workers.orphaned_processing_jobs.toLocaleString()} photo jobs with no active worker? Verified results will be reused; other accessible originals will be reprocessed.`,
+    );
+    if (!confirmed) return;
+
+    setRecoveringPhotoJobs(true);
+    try {
+      const result = await api<PhotoJobRecoveryResult>("/jobs/recover-processing", {
+        method: "POST",
+      });
+      await refresh(false);
+      const summary = [
+        `Reused ${result.reused.toLocaleString()} verified results.`,
+        `Queued ${result.queued.toLocaleString()} photos for recovery.`,
+        result.skipped_unavailable
+          ? `${result.skipped_unavailable.toLocaleString()} jobs remain blocked because originals are unavailable.`
+          : "",
+        result.skipped_active
+          ? `Skipped ${result.skipped_active.toLocaleString()} jobs with queued or active work.`
+          : "",
+        result.enqueue_errors.length
+          ? `${result.enqueue_errors.length} recovery jobs could not be queued: ${result.enqueue_errors
+              .slice(0, 3)
+              .join("; ")}`
+          : "",
+      ].filter(Boolean).join(" ");
+      setNotice(
+        result.scan_ids.length
+          ? `${summary} Follow recovery progress in Activity.`
+          : summary,
+      );
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "Could not recover photo jobs.");
+    } finally {
+      setRecoveringPhotoJobs(false);
     }
   }
 
@@ -1205,8 +1258,27 @@ function App() {
             <div><strong>{workers.workers.filter((worker) => worker.online).length}</strong><span>workers online</span></div>
             <div><strong>{workers.processing_jobs}</strong><span>processing</span></div>
             <div><strong>{workers.pending_jobs}</strong><span>queued</span></div>
+            <div><strong>{workers.orphaned_processing_jobs}</strong><span>without active worker</span></div>
             <div><strong>{workers.recent_jobs.filter((job) => job.status === "failed").length}</strong><span>recent failures</span></div>
           </div>
+          <section className="activity-card">
+            <h3>Recover interrupted photo jobs</h3>
+            <p>
+              {workers.orphaned_processing_jobs.toLocaleString()} jobs are marked processing
+              without a live worker. Verified previews and fingerprints are reused; other
+              readable originals are queued for recovery.
+            </p>
+            <p>Jobs whose originals are unavailable remain unchanged until the library is accessible.</p>
+            <button
+              className="button quiet"
+              type="button"
+              disabled={recoveringPhotoJobs || workers.orphaned_processing_jobs === 0}
+              aria-busy={recoveringPhotoJobs}
+              onClick={() => void recoverProcessingJobs()}
+            >
+              {recoveringPhotoJobs ? "Checking and queueing…" : "Recover incomplete jobs"}
+            </button>
+          </section>
           <h3 className="section-title">Workers</h3>
           {workers.workers.length === 0 ? (
             <p className="muted-panel">No worker heartbeat has been received yet.</p>

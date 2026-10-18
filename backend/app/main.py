@@ -25,6 +25,7 @@ from app.models import (
     InboxMatch,
     InboxScan,
     Photo,
+    PhotoFingerprint,
     PhotoJob,
     Scan,
     ScanExclusion,
@@ -40,6 +41,7 @@ from app.schemas import (
     InboxResult,
     InboxScanResult,
     LibraryReport,
+    PhotoJobRecoveryResult,
     PhotoResult,
     PreviewIssue,
     PreviewIssueReport,
@@ -162,9 +164,33 @@ def _library_scan_task(scan_id: UUID) -> dict[str, str]:
     return {}
 
 
+def _live_worker_hostnames() -> set[str]:
+    now = utc_now()
+    hosts = set()
+    for key in control_redis.scan_iter("workers:heartbeat:*"):
+        heartbeat = control_redis.hgetall(key)
+        value = heartbeat.get("heartbeat_at")
+        if not value:
+            continue
+        try:
+            heartbeat_at = datetime.fromisoformat(value)
+        except ValueError:
+            continue
+        if heartbeat_at.tzinfo is None:
+            heartbeat_at = heartbeat_at.replace(tzinfo=timezone.utc)
+        if now - heartbeat_at <= timedelta(seconds=30):
+            hosts.add(key.rsplit(":", 1)[-1])
+    return hosts
+
+
 def _active_photo_task_ids() -> set[str]:
     active_ids: set[str] = set()
+    live_hosts = _live_worker_hostnames()
     for key in control_redis.scan_iter("workers:active:*"):
+        parts = key.split(":")
+        hostname = parts[2] if len(parts) > 2 else ""
+        if hostname not in live_hosts:
+            continue
         task = control_redis.hgetall(key)
         if task.get("task_name") == "app.process_photo" and task.get("task_id"):
             active_ids.add(task["task_id"])
@@ -975,7 +1001,9 @@ def worker_state() -> WorkerState:
         ]
         active_job_ids: list[UUID] = []
         active_scan_ids: list[UUID] = []
-        for _, _, active_tasks in worker_rows:
+        for _, heartbeat_at, active_tasks in worker_rows:
+            if utc_now() - heartbeat_at > timedelta(seconds=30):
+                continue
             for active in active_tasks:
                 try:
                     task_id = UUID(active["task_id"])
@@ -992,6 +1020,17 @@ def worker_state() -> WorkerState:
                     except (KeyError, ValueError):
                         continue
 
+        active_processing_jobs = (
+            db.scalar(
+                select(func.count())
+                .select_from(PhotoJob)
+                .where(
+                    PhotoJob.status == "processing",
+                    PhotoJob.id.in_(active_job_ids),
+                )
+            )
+            or 0
+        )
         active_job_details = {
             str(job_id): (file_path, finished, total, status)
             for job_id, file_path, finished, total, status in db.execute(
@@ -1085,6 +1124,7 @@ def worker_state() -> WorkerState:
         paused=paused,
         pending_jobs=pending or 0,
         processing_jobs=processing or 0,
+        orphaned_processing_jobs=max((processing or 0) - active_processing_jobs, 0),
         workers=workers,
         recent_jobs=recent_jobs,
     )
@@ -1336,6 +1376,196 @@ def retry_library_preview_issues() -> PreviewRetryResult:
         queued=queued,
         skipped_unavailable=skipped_unavailable,
         skipped_active=skipped_active,
+        scan_ids=scan_ids,
+        enqueue_errors=enqueue_errors,
+    )
+
+
+@app.post(
+    "/api/jobs/recover-processing",
+    response_model=PhotoJobRecoveryResult,
+)
+def recover_processing_photo_jobs() -> PhotoJobRecoveryResult:
+    queued_jobs: list[tuple[PhotoJob, Photo, Scan]] = []
+    scan_ids: list[UUID] = []
+    scan_counts: dict[UUID, int] = defaultdict(int)
+    reused = 0
+    skipped_active = 0
+    skipped_unavailable = 0
+    enqueue_errors: list[str] = []
+
+    with SessionLocal() as db:
+        stale_jobs = db.scalars(
+            select(PhotoJob)
+            .where(PhotoJob.status == "processing")
+            .order_by(PhotoJob.created_at, PhotoJob.id)
+            .with_for_update(skip_locked=True)
+        ).all()
+        if not stale_jobs:
+            return PhotoJobRecoveryResult(
+                stale_jobs_found=0,
+                reused=0,
+                queued=0,
+                skipped_active=0,
+                skipped_unavailable=0,
+                scan_ids=[],
+                enqueue_errors=[],
+            )
+
+        try:
+            active_task_ids = _active_photo_task_ids()
+        except Exception as error:
+            raise HTTPException(
+                status_code=503,
+                detail=f"Could not inspect active photo jobs: {error}",
+            ) from error
+        active_job_ids: set[UUID] = set()
+        for task_id in active_task_ids:
+            try:
+                active_job_ids.add(UUID(task_id))
+            except ValueError:
+                continue
+        active_job_photo_ids = {
+            photo_id
+            for photo_id in db.scalars(
+                select(PhotoJob.photo_id).where(PhotoJob.id.in_(active_job_ids))
+            ).all()
+        } if active_job_ids else set()
+        candidate_jobs = [
+            job
+            for job in stale_jobs
+            if str(job.id) not in active_task_ids
+            and job.photo_id not in active_job_photo_ids
+        ]
+        skipped_active = len(stale_jobs) - len(candidate_jobs)
+        if not candidate_jobs:
+            return PhotoJobRecoveryResult(
+                stale_jobs_found=len(stale_jobs),
+                reused=0,
+                queued=0,
+                skipped_active=skipped_active,
+                skipped_unavailable=0,
+                scan_ids=[],
+                enqueue_errors=[],
+            )
+
+        candidate_photo_ids = {job.photo_id for job in candidate_jobs}
+        photos = {
+            photo.id: photo
+            for photo in db.scalars(
+                select(Photo).where(Photo.id.in_(candidate_photo_ids))
+            ).all()
+        }
+        queued_photo_ids = set(
+            db.scalars(
+                select(PhotoJob.photo_id).where(
+                    PhotoJob.photo_id.in_(candidate_photo_ids),
+                    PhotoJob.status == "queued",
+                )
+            ).all()
+        )
+        grouped_jobs: dict[UUID, list[PhotoJob]] = defaultdict(list)
+        for job in candidate_jobs:
+            grouped_jobs[job.photo_id].append(job)
+
+        sources = {
+            source.id: source
+            for source in db.scalars(select(Source)).all()
+        }
+        scans_by_source: dict[UUID, Scan] = {}
+        queued_count = 0
+
+        for photo_id, jobs in grouped_jobs.items():
+            photo = photos.get(photo_id)
+            if photo is None:
+                skipped_unavailable += len(jobs)
+                continue
+            if photo_id in queued_photo_ids:
+                for job in jobs:
+                    job.status = "failed"
+                    job.error = "Superseded by an already queued photo job."
+                    scan_counts[job.scan_id] += 1
+                skipped_active += len(jobs)
+                continue
+
+            path = Path(photo.file_path)
+            try:
+                file_stat = path.stat()
+                if not path.is_file() or not os.access(path, os.R_OK):
+                    raise OSError("Original is not a readable regular file")
+            except OSError:
+                skipped_unavailable += len(jobs)
+                continue
+
+            fingerprint = db.get(PhotoFingerprint, photo_id)
+            preview_path = settings.preview_root / f"{photo_id}.jpg"
+            has_verified_result = (
+                photo.processing_status == "complete"
+                and preview_path.is_file()
+                and fingerprint is not None
+                and fingerprint.file_size == file_stat.st_size
+                and fingerprint.modified_ns == file_stat.st_mtime_ns
+            )
+            if has_verified_result:
+                for job in jobs:
+                    job.status = "complete"
+                    job.error = None
+                    scan_counts[job.scan_id] += 1
+                reused += len(jobs)
+                continue
+
+            source = sources.get(photo.source_id)
+            if source is None:
+                skipped_unavailable += len(jobs)
+                continue
+            scan = scans_by_source.get(source.id)
+            if scan is None:
+                scan = Scan(source_id=source.id, status="queued")
+                scans_by_source[source.id] = scan
+                db.add(scan)
+                db.flush()
+                scan_ids.append(scan.id)
+            new_job = PhotoJob(scan_id=scan.id, photo_id=photo.id)
+            db.add(new_job)
+            db.flush()
+            scan.jobs_total += 1
+            photo.processing_status = "queued"
+            photo.processing_error = None
+            for job in jobs:
+                job.status = "failed"
+                job.error = f"Superseded by recovery job {new_job.id}."
+                scan_counts[job.scan_id] += 1
+            queued_jobs.append((new_job, photo, scan))
+
+        for scan_id, count in scan_counts.items():
+            scan = db.get(Scan, scan_id)
+            if scan is not None:
+                scan.jobs_finished += count
+        db.commit()
+
+        for job, photo, scan in queued_jobs:
+            try:
+                process_photo.apply_async(args=[str(job.id)], task_id=str(job.id))
+                queued_count += 1
+            except Exception as error:
+                job.status = "failed"
+                job.error = str(error)
+                photo.processing_status = "failed"
+                photo.processing_error = f"Could not enqueue recovery job: {error}"
+                scan.error = scan.error or f"Could not enqueue {photo.file_name}: {error}"
+                scan.jobs_finished += 1
+                if scan.jobs_finished >= scan.jobs_total:
+                    scan.status = "failed"
+                    scan.finished_at = utc_now()
+                enqueue_errors.append(f"{photo.file_path}: {error}")
+                db.commit()
+
+    return PhotoJobRecoveryResult(
+        stale_jobs_found=len(stale_jobs),
+        reused=reused,
+        queued=queued_count,
+        skipped_active=skipped_active,
+        skipped_unavailable=skipped_unavailable,
         scan_ids=scan_ids,
         enqueue_errors=enqueue_errors,
     )

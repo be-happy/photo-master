@@ -75,6 +75,12 @@ This document tracks completed and planned work. Checked items are complete. See
   - Reuse scan exclusions and existing traversal/safety rules; do not read or modify file contents or add another filesystem pass.
   - Reconcile unseen inventory entries only after a complete accessible scan, keeping library and Inbox entries separate.
   - Show counts and bytes by extension/location and allow inspecting the observed paths to guide future format support.
+- [x] Recover orphaned photo jobs left in `processing`:
+  - Add a user-triggered recovery action in the processing/Activity UI that identifies `PhotoJob` rows marked `processing` with no active worker task.
+  - Leave queued or actively executing jobs alone. Report inaccessible originals as blocked and do not enqueue until they are readable.
+  - Reuse results only when the photo is marked complete, its preview exists, and its stored fingerprint size and modification time match the accessible original; enqueue all other readable photos as new tracked recovery work.
+  - Preserve failed scan history, mark superseded orphaned job rows with an explanatory result, and expose counts for reused, queued, skipped-unavailable, and enqueue failures.
+  - Keep the action idempotent under repeated requests and Celery redelivery, respect worker pause behavior, and cover status reconciliation, fingerprints/previews, unavailable originals, active jobs, and enqueue failures with tests.
 - [ ] Refine scan progress, search and preview details, error reporting, and responsive layout based on use.
 
 ## Before regular use
