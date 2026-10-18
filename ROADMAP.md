@@ -10,6 +10,12 @@ This document tracks completed and planned work. Checked items are complete. See
 - [x] Add persistent wildcard exclusions shared by library and inbox scans, with scan-time snapshots, safe library missing-file reconciliation, and `.git` excluded by default.
 - [x] Follow configured external directory symlinks in library scans with read-only mounts and cycle protection; treat unavailable or unconfigured links as incomplete scans, and leave inbox scans limited to regular files.
 - [x] Support multiple configured external library symlink roots, each mounted read-only in the API and worker, so libraries can link to separate mounted host volumes.
+- [x] Continue library scans safely when a configured external symlink root is unavailable:
+  - Scan reachable library paths while identifying external symlink subtrees that cannot be verified, including missing or unreadable mount targets.
+  - Preserve catalog photos and unsupported-file inventory under unverifiable subtrees; do not treat an empty mount path as confirmed absence or reconcile its entries as missing.
+  - Report the scan as partial with an explicit warning, while allowing reachable paths to be scanned and reconciled normally.
+  - Prefer preserving entries when availability is ambiguous, even if a genuinely empty external root may retain stale records until a later verified scan.
+  - Cover unavailable, partially accessible, and recovered external roots, including the empty bind-path case, with tests.
 
 ## Near term
 

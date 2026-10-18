@@ -453,3 +453,263 @@ def test_broken_library_symlink_fails_without_empty_scan_confirmation(
         scan = db.get(Scan, scan_id)
         assert scan.status == "failed"
         assert "Library symlink is unavailable" in scan.error
+
+
+def test_empty_external_bind_path_is_partial_and_preserves_external_records(
+    exclusion_app, monkeypatch
+) -> None:
+    _, test_session, photo_root = exclusion_app
+    from PIL import Image
+
+    external_root = photo_root.parent / "external-library"
+    external_root.mkdir()
+    linked_path = photo_root / "external"
+    linked_path.symlink_to(external_root, target_is_directory=True)
+    Image.new("RGB", (20, 20), color="red").save(photo_root / "reachable.jpg")
+    (photo_root / "reachable.mov").write_bytes(b"reachable video")
+    monkeypatch.setattr(tasks.settings, "photo_library_symlink_root", str(external_root))
+    monkeypatch.setattr(
+        tasks.settings, "preview_root", photo_root.parent / "previews"
+    )
+    queued_jobs = []
+    monkeypatch.setattr(
+        tasks.process_photo,
+        "apply_async",
+        lambda *args, **kwargs: queued_jobs.append(kwargs["args"][0]),
+    )
+    monkeypatch.setattr(tasks, "_update_active_task", lambda *args, **kwargs: None)
+    monkeypatch.setattr(tasks, "_set_active_task_stage", lambda *args, **kwargs: None)
+    monkeypatch.setattr(tasks.control_redis, "get", lambda *args, **kwargs: None)
+
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        db.add(source)
+        db.flush()
+        external_photo = Photo(
+            source_id=source.id,
+            file_path=str(linked_path / "old.jpg"),
+            file_name="old.jpg",
+            availability="available",
+        )
+        scan = Scan(source_id=source.id, status="queued")
+        db.add_all(
+            [
+                external_photo,
+                scan,
+                UnsupportedFile(
+                    location="library",
+                    relative_path="external/old.mov",
+                    extension=".mov",
+                    file_size=25,
+                    modified_ns=0,
+                    last_seen_scan_id=uuid4(),
+                ),
+                UnsupportedFile(
+                    location="library",
+                    relative_path="removed.avi",
+                    extension=".avi",
+                    file_size=15,
+                    modified_ns=0,
+                    last_seen_scan_id=uuid4(),
+                ),
+            ]
+        )
+        db.commit()
+        scan_id = scan.id
+        source_id = source.id
+        external_photo_id = external_photo.id
+
+    tasks.scan_library.run(str(scan_id), str(source_id))
+
+    with test_session() as db:
+        scan = db.get(Scan, scan_id)
+        assert scan.status == "queued"
+        assert scan.error is None
+        assert "external" in scan.warning
+        assert db.get(Source, source_id).status == "error"
+        external_photo = db.get(Photo, external_photo_id)
+        assert external_photo.availability == "available"
+        assert external_photo.last_seen_scan_id == scan_id
+        inventory_paths = {
+            record.relative_path
+            for record in db.query(UnsupportedFile).all()
+        }
+        assert inventory_paths == {"external/old.mov", "reachable.mov"}
+
+    assert len(queued_jobs) == 1
+    tasks.process_photo.run(queued_jobs[0])
+
+    with test_session() as db:
+        assert db.get(Photo, external_photo_id).availability == "available"
+        scan = db.get(Scan, scan_id)
+        assert scan.status == "partial"
+        assert scan.jobs_finished == scan.jobs_total == 1
+
+
+def test_permission_error_in_external_symlink_preserves_only_that_subtree(
+    exclusion_app, monkeypatch
+) -> None:
+    _, test_session, photo_root = exclusion_app
+    external_root = photo_root.parent / "partially-readable-library"
+    external_root.mkdir()
+    linked_path = photo_root / "external"
+    linked_path.symlink_to(external_root, target_is_directory=True)
+    (photo_root / "reachable.jpg").write_bytes(b"reachable")
+    monkeypatch.setattr(tasks.settings, "photo_library_symlink_root", str(external_root))
+    monkeypatch.setattr(tasks, "_update_active_task", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        tasks.process_photo, "apply_async", lambda *args, **kwargs: None
+    )
+
+    def walk_with_external_permission_error(
+        root, *, topdown, onerror, followlinks
+    ):
+        yield str(photo_root), ["external"], ["reachable.jpg"]
+        onerror(
+            PermissionError(
+                13, "Permission denied", str(linked_path / "private")
+            )
+        )
+
+    monkeypatch.setattr(tasks.os, "walk", walk_with_external_permission_error)
+
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        db.add(source)
+        db.flush()
+        preserved_photo = Photo(
+            source_id=source.id,
+            file_path=str(linked_path / "old.jpg"),
+            file_name="old.jpg",
+            availability="available",
+        )
+        now_missing_photo = Photo(
+            source_id=source.id,
+            file_path=str(photo_root / "removed.jpg"),
+            file_name="removed.jpg",
+            availability="available",
+        )
+        scan = Scan(source_id=source.id, status="queued")
+        db.add_all(
+            [
+                preserved_photo,
+                now_missing_photo,
+                scan,
+                UnsupportedFile(
+                    location="library",
+                    relative_path="external/old.mov",
+                    extension=".mov",
+                    file_size=25,
+                    modified_ns=0,
+                    last_seen_scan_id=uuid4(),
+                ),
+                UnsupportedFile(
+                    location="library",
+                    relative_path="removed.mov",
+                    extension=".mov",
+                    file_size=15,
+                    modified_ns=0,
+                    last_seen_scan_id=uuid4(),
+                ),
+            ]
+        )
+        db.commit()
+        scan_id = scan.id
+        source_id = source.id
+        preserved_photo_id = preserved_photo.id
+        missing_photo_id = now_missing_photo.id
+
+    tasks.scan_library.run(str(scan_id), str(source_id))
+
+    with test_session() as db:
+        scan = db.get(Scan, scan_id)
+        assert scan.status == "queued"
+        assert "external" in scan.warning
+        assert db.get(Photo, preserved_photo_id).availability == "available"
+        assert db.get(Photo, preserved_photo_id).last_seen_scan_id == scan_id
+        assert db.get(Photo, missing_photo_id).availability == "missing"
+        assert {
+            record.relative_path for record in db.query(UnsupportedFile).all()
+        } == {"external/old.mov"}
+
+
+def test_unavailable_external_root_is_preserved_after_empty_scan_confirmation(
+    exclusion_app, monkeypatch
+) -> None:
+    client, test_session, photo_root = exclusion_app
+    external_root = photo_root.parent / "missing-external-library"
+    linked_path = photo_root / "external"
+    linked_path.symlink_to(external_root, target_is_directory=True)
+    monkeypatch.setattr(
+        tasks.settings, "photo_library_symlink_root_2", str(external_root)
+    )
+    monkeypatch.setattr(tasks, "_update_active_task", lambda *args, **kwargs: None)
+
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        db.add(source)
+        db.flush()
+        external_photo = Photo(
+            source_id=source.id,
+            file_path=str(linked_path / "old.jpg"),
+            file_name="old.jpg",
+            availability="available",
+        )
+        scan = Scan(source_id=source.id, status="queued")
+        db.add_all(
+            [
+                external_photo,
+                scan,
+                UnsupportedFile(
+                    location="library",
+                    relative_path="external/old.mov",
+                    extension=".mov",
+                    file_size=25,
+                    modified_ns=0,
+                    last_seen_scan_id=uuid4(),
+                ),
+            ]
+        )
+        db.commit()
+        scan_id = scan.id
+        source_id = source.id
+        photo_id = external_photo.id
+
+    tasks.scan_library.run(str(scan_id), str(source_id))
+
+    with test_session() as db:
+        scan = db.get(Scan, scan_id)
+        assert scan.status == "confirm_empty"
+        assert scan.warning
+        assert db.get(Photo, photo_id).last_seen_scan_id == scan_id
+
+    confirmed = client.post(f"/api/scans/{scan_id}/confirm-empty")
+    assert confirmed.status_code == 200
+    assert confirmed.json()["status"] == "partial"
+    assert confirmed.json()["warning"]
+    with test_session() as db:
+        assert db.get(Photo, photo_id).availability == "available"
+        assert db.query(UnsupportedFile).filter_by(relative_path="external/old.mov").one()
+
+    external_root.mkdir()
+    (external_root / "old.jpg").write_bytes(b"returned photo")
+    monkeypatch.setattr(
+        tasks.process_photo, "apply_async", lambda *args, **kwargs: None
+    )
+    with test_session() as db:
+        retry_scan = Scan(source_id=source_id, status="queued")
+        db.add(retry_scan)
+        db.commit()
+        retry_scan_id = retry_scan.id
+
+    tasks.scan_library.run(str(retry_scan_id), str(source_id))
+
+    with test_session() as db:
+        retry_scan = db.get(Scan, retry_scan_id)
+        assert retry_scan.warning is None
+        assert retry_scan.status == "queued"
+        assert db.get(Source, source_id).status == "online"
+        assert db.get(Photo, photo_id).last_seen_scan_id == retry_scan_id
+        assert db.query(UnsupportedFile).filter_by(
+            relative_path="external/old.mov"
+        ).one_or_none() is None

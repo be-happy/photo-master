@@ -532,8 +532,8 @@ def confirm_empty_scan(scan_id: UUID) -> ScanResult:
                 continue
             photo.availability = "missing"
         if source:
-            source.status = "online"
-        scan.status = "completed"
+            source.status = "error" if scan.warning else "online"
+        scan.status = "partial" if scan.warning else "completed"
         scan.error = None
         scan.finished_at = utc_now()
         db.commit()

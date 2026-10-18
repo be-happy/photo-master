@@ -24,6 +24,7 @@ def init_db() -> None:
     Base.metadata.create_all(bind=engine)
     ensure_photo_processing_error_column(engine)
     ensure_visual_fingerprint_columns(engine)
+    ensure_scan_warning_column(engine)
 
 
 def ensure_photo_processing_error_column(bind: Engine) -> None:
@@ -48,3 +49,10 @@ def ensure_visual_fingerprint_columns(bind: Engine) -> None:
                         f"ALTER TABLE {table_name} ADD COLUMN {column_name} {column_type}"
                     )
                 )
+
+
+def ensure_scan_warning_column(bind: Engine) -> None:
+    columns = {column["name"] for column in inspect(bind).get_columns("scans")}
+    if "warning" not in columns:
+        with bind.begin() as connection:
+            connection.execute(text("ALTER TABLE scans ADD COLUMN warning TEXT"))

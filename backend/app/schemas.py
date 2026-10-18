@@ -30,6 +30,7 @@ class ScanResult(BaseModel):
     jobs_total: int
     jobs_finished: int
     error: str | None
+    warning: str | None = None
     created_at: datetime
     task_state: str | None = None
     active_stage: str | None = None

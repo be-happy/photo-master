@@ -1,13 +1,18 @@
 from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.pool import StaticPool
 
-from app.db import ensure_photo_processing_error_column, ensure_visual_fingerprint_columns
+from app.db import (
+    ensure_photo_processing_error_column,
+    ensure_scan_warning_column,
+    ensure_visual_fingerprint_columns,
+)
 
 
 def test_startup_columns_are_added_to_existing_tables() -> None:
     engine = create_engine("sqlite://", poolclass=StaticPool)
     with engine.begin() as connection:
         connection.execute(text("CREATE TABLE photos (id VARCHAR(36) PRIMARY KEY)"))
+        connection.execute(text("CREATE TABLE scans (id VARCHAR(36) PRIMARY KEY)"))
         connection.execute(
             text("CREATE TABLE photo_fingerprints (photo_id VARCHAR(36) PRIMARY KEY)")
         )
@@ -18,9 +23,12 @@ def test_startup_columns_are_added_to_existing_tables() -> None:
 
     ensure_photo_processing_error_column(engine)
     ensure_visual_fingerprint_columns(engine)
+    ensure_scan_warning_column(engine)
 
     photo_columns = {column["name"] for column in inspect(engine).get_columns("photos")}
     assert "processing_error" in photo_columns
+    scan_columns = {column["name"] for column in inspect(engine).get_columns("scans")}
+    assert "warning" in scan_columns
     for table_name in ("photo_fingerprints", "inbox_items"):
         columns = {column["name"] for column in inspect(engine).get_columns(table_name)}
         assert "visual_hash" in columns

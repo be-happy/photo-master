@@ -23,6 +23,7 @@ type Scan = {
   jobs_total: number;
   jobs_finished: number;
   error: string | null;
+  warning: string | null;
   created_at: string;
   task_state: "queued" | "active" | "stale_queue" | "not_reported" | null;
   active_stage: string | null;
@@ -1528,13 +1529,25 @@ function App() {
             </div>
           ) : scans[0]?.status === "confirm_empty" ? (
             <div className="scan-warning" role="status">
+              {scans[0].warning && <p>{scans[0].warning}</p>}
               <p>{scans[0].error}</p>
               <button className="button quiet" onClick={confirmEmptyScan} disabled={busy}>
                 Confirm empty folder
               </button>
+              {scans[0].warning && (
+                <p>
+                  The confirmation applies only to reachable paths; unavailable external
+                  entries remain preserved.
+                </p>
+              )}
             </div>
-          ) : scans[0]?.error ? (
-            <p className="scan-error">{scans[0].error}</p>
+          ) : scans[0]?.warning || scans[0]?.error ? (
+            <div role="status">
+              {scans[0].warning && (
+                <p className="scan-warning">{scans[0].warning}</p>
+              )}
+              {scans[0].error && <p className="scan-error">{scans[0].error}</p>}
+            </div>
           ) : null}
 
           {photos.length === 0 ? (

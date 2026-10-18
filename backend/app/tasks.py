@@ -305,6 +305,49 @@ def _resolve_library_symlink(
     return target
 
 
+def _configured_external_symlink_target(
+    link_path: Path, external_roots: tuple[Path, ...]
+) -> Path | None:
+    try:
+        link_target = Path(os.readlink(link_path))
+        if not link_target.is_absolute():
+            link_target = link_path.parent / link_target
+        target = link_target.resolve()
+    except OSError:
+        return None
+    if any(_is_within(target, external_root) for external_root in external_roots):
+        return target
+    return None
+
+
+def _path_matches_prefix(path: str, prefix: str) -> bool:
+    return path == prefix or path.startswith(f"{prefix}/")
+
+
+def _preserve_library_prefixes(
+    root: Path,
+    scan_id: UUID,
+    photo_records: list[Photo],
+    unsupported_records: dict[str, UnsupportedFile],
+    prefixes: set[str],
+    patterns: list[str],
+) -> None:
+    for photo in photo_records:
+        relative_path = _relative_catalog_path(photo.file_path, root)
+        if (
+            relative_path is not None
+            and not is_excluded(relative_path, patterns)
+            and any(_path_matches_prefix(relative_path, prefix) for prefix in prefixes)
+        ):
+            photo.last_seen_scan_id = scan_id
+    for record in unsupported_records.values():
+        if any(
+            _path_matches_prefix(record.relative_path, prefix)
+            for prefix in prefixes
+        ):
+            record.last_seen_scan_id = scan_id
+
+
 @celery_app.task(bind=True, name="app.scan_library", max_retries=0)
 def scan_library(self, scan_id: str, source_id: str) -> None:
     scan_uuid = UUID(scan_id)
@@ -336,9 +379,6 @@ def scan_library(self, scan_id: str, source_id: str) -> None:
                 db.commit()
         return
 
-    def on_walk_error(error: OSError) -> None:
-        raise error
-
     try:
         with SessionLocal() as db:
             scan = db.get(Scan, scan_uuid)
@@ -357,6 +397,41 @@ def scan_library(self, scan_id: str, source_id: str) -> None:
             discovered_files = 0
             unsupported_files = 0
             visited_directories: set[Path] = set()
+            external_link_prefixes: set[str] = set()
+            external_prefix_file_counts: dict[str, int] = {}
+            preserved_prefixes: set[str] = set()
+            unavailable_paths: set[str] = set()
+
+            def report_unavailable_link(link_path: Path) -> bool:
+                target = _configured_external_symlink_target(link_path, external_roots)
+                if target is None:
+                    return False
+                relative_link = link_path.relative_to(root).as_posix()
+                preserved_prefixes.add(relative_link)
+                unavailable_paths.add(relative_link)
+                return True
+
+            def on_walk_error(error: OSError) -> None:
+                failed_path = Path(error.filename) if error.filename else None
+                if failed_path is not None:
+                    matching_prefixes = [
+                        prefix
+                        for prefix in external_link_prefixes
+                        if _path_matches_prefix(
+                            failed_path.relative_to(root).as_posix()
+                            if _is_within(failed_path, root)
+                            else "",
+                            prefix,
+                        )
+                    ]
+                    if matching_prefixes:
+                        prefix = sorted(matching_prefixes, key=len)[-1]
+                        unavailable_paths.add(prefix)
+                        preserved_prefixes.add(prefix)
+                        return
+                    if report_unavailable_link(failed_path):
+                        return
+                raise error
 
             for directory, dirnames, filenames in os.walk(
                 root, topdown=True, onerror=on_walk_error, followlinks=True
@@ -386,21 +461,54 @@ def scan_library(self, scan_id: str, source_id: str) -> None:
                     if is_excluded(relative_child, patterns, is_directory=True):
                         continue
                     if child_path.is_symlink():
-                        target = _resolve_library_symlink(child_path, root, external_roots)
-                        if not target.is_dir():
+                        try:
+                            target = _resolve_library_symlink(
+                                child_path, root, external_roots
+                            )
+                        except OSError:
+                            if report_unavailable_link(child_path):
+                                continue
+                            raise
+                        try:
+                            target_stat = target.stat()
+                        except OSError:
+                            if report_unavailable_link(child_path):
+                                continue
+                            raise
+                        if not stat_module.S_ISDIR(target_stat.st_mode):
                             raise OSError(f"Library symlink is not a directory: {child_path}")
                         if target in visited_directories:
                             continue
+                        if any(
+                            _is_within(target, external_root)
+                            for external_root in external_roots
+                        ):
+                            external_link_prefixes.add(relative_child)
+                            external_prefix_file_counts[relative_child] = 0
                     included_directories.append(dirname)
                 dirnames[:] = included_directories
                 for filename in filenames:
                     path = Path(directory) / filename
                     relative_path = path.relative_to(root).as_posix()
+                    for prefix in external_link_prefixes:
+                        if _path_matches_prefix(relative_path, prefix):
+                            external_prefix_file_counts[prefix] += 1
                     if path.is_symlink():
-                        target = _resolve_library_symlink(path, root, external_roots)
-                        if target.is_dir():
+                        try:
+                            target = _resolve_library_symlink(path, root, external_roots)
+                        except OSError:
+                            if report_unavailable_link(path):
+                                continue
+                            raise
+                        try:
+                            target_stat = target.stat()
+                        except OSError:
+                            if report_unavailable_link(path):
+                                continue
+                            raise
+                        if stat_module.S_ISDIR(target_stat.st_mode):
                             raise OSError(f"Library directory symlink was not traversed: {path}")
-                        if not target.is_file():
+                        if not stat_module.S_ISREG(target_stat.st_mode):
                             raise OSError(f"Library symlink is not a regular file: {path}")
                     if is_excluded(relative_path, patterns):
                         continue
@@ -485,6 +593,34 @@ def scan_library(self, scan_id: str, source_id: str) -> None:
                     else:
                         db.commit()
 
+            preserved_prefixes.update(
+                prefix
+                for prefix, file_count in external_prefix_file_counts.items()
+                if file_count == 0
+            )
+            unavailable_paths.update(
+                prefix
+                for prefix in external_prefix_file_counts
+                if prefix in preserved_prefixes
+            )
+            if preserved_prefixes:
+                _preserve_library_prefixes(
+                    root,
+                    scan_uuid,
+                    previous_photos,
+                    unsupported_records,
+                    preserved_prefixes,
+                    patterns,
+                )
+            if unavailable_paths:
+                scan.warning = (
+                    "Partial library scan. Could not verify external library paths: "
+                    + ", ".join(sorted(unavailable_paths))
+                    + ". Existing catalog and unsupported-file entries under those paths "
+                    "were preserved; run another scan when the paths are available."
+                )
+                source.status = "error"
+
             _set_active_task_stage(
                 self.request.id or scan_id, self, "Reconciling missing photos"
             )
@@ -508,7 +644,7 @@ def scan_library(self, scan_id: str, source_id: str) -> None:
                 if relative_path is not None and is_excluded(relative_path, patterns):
                     photo.last_seen_scan_id = scan_uuid
             if discovered_files == 0 and previous_photo_count > 0:
-                source.status = "needs_confirmation"
+                source.status = "error" if scan.warning else "needs_confirmation"
                 scan.status = "confirm_empty"
                 scan.error = (
                     "No supported photos were found. No catalog entries were marked missing; "
@@ -539,13 +675,19 @@ def scan_library(self, scan_id: str, source_id: str) -> None:
                     status=case(
                         (
                             all_jobs_finished,
-                            case((Scan.error.is_not(None), "failed"), else_="completed"),
+                            case(
+                                (Scan.error.is_not(None), "failed"),
+                                (Scan.warning.is_not(None), "partial"),
+                                else_="completed",
+                            ),
                         ),
                         else_="queued",
                     ),
                     finished_at=case((all_jobs_finished, utc_now()), else_=None),
                 )
             )
+            if scan.warning:
+                source.status = "error"
             db.commit()
     except OSError as error:
         with SessionLocal() as db:
@@ -1022,6 +1164,12 @@ def process_photo(self, job_id: str) -> None:
             and progress.jobs_finished >= progress.jobs_total
         ):
             db.refresh(scan)
-            scan.status = "failed" if scan.error else "completed"
+            scan.status = (
+                "failed"
+                if scan.error
+                else "partial"
+                if scan.warning
+                else "completed"
+            )
             scan.finished_at = utc_now()
         db.commit()
