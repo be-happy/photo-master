@@ -36,6 +36,24 @@ def test_extract_metadata_reads_dimensions_and_empty_exif(tmp_path: Path) -> Non
     assert metadata["camera_model"] is None
 
 
+def test_extract_metadata_removes_null_bytes_from_camera_fields(tmp_path: Path) -> None:
+    photo = tmp_path / "padded-exif.jpg"
+    exif = Image.Exif()
+    exif[271] = "SAMSUNG\x00\x00"
+    exif[272] = "VLUU PL65/ SAMSUNG PL65\x00\x00\x00"
+    Image.new("RGB", (64, 48), "navy").save(photo, exif=exif)
+
+    metadata = extract_metadata(photo)
+
+    assert metadata["camera_make"] == "SAMSUNG"
+    assert metadata["camera_model"] == "VLUU PL65/ SAMSUNG PL65"
+    assert all(
+        "\x00" not in metadata[key]
+        for key in ("camera_make", "camera_model")
+        if metadata[key] is not None
+    )
+
+
 def test_create_thumbnail_resizes_and_writes_jpeg(tmp_path: Path) -> None:
     photo = tmp_path / "sample.png"
     preview = tmp_path / "previews" / "sample.jpg"

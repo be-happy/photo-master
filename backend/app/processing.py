@@ -31,6 +31,13 @@ def _gps_coordinate(value: Any, reference: str) -> float | None:
     return -coordinate if reference in {"S", "W"} else coordinate
 
 
+def _metadata_text(value: Any) -> str | None:
+    if not value:
+        return None
+    cleaned = str(value).replace("\x00", "").strip()
+    return cleaned or None
+
+
 def extract_metadata(path: Path) -> dict[str, Any]:
     with Image.open(path) as image:
         exif = image.getexif()
@@ -49,9 +56,9 @@ def extract_metadata(path: Path) -> dict[str, Any]:
         lens = exif_ifd.get(42036)
         return {
             "captured_at": captured_at,
-            "camera_make": str(make).strip() if make else None,
-            "camera_model": str(model).strip() if model else None,
-            "lens_model": str(lens).strip() if lens else None,
+            "camera_make": _metadata_text(make),
+            "camera_model": _metadata_text(model),
+            "lens_model": _metadata_text(lens),
             "width": image.width,
             "height": image.height,
             "latitude": _gps_coordinate(gps.get("GPSLatitude"), gps.get("GPSLatitudeRef")),
