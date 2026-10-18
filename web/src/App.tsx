@@ -252,16 +252,15 @@ function ReportTable({
   onSelect,
   disabled,
   alphabetical = false,
-  showShare = false,
+  totalPhotos,
 }: {
   title: string;
   buckets: ReportBucket[];
   onSelect: (bucket: ReportBucket) => void;
   disabled: boolean;
   alphabetical?: boolean;
-  showShare?: boolean;
+  totalPhotos?: number;
 }) {
-  const totalPhotos = buckets.reduce((total, bucket) => total + bucket.photos, 0);
   const displayedBuckets = alphabetical
     ? [...buckets].sort((left, right) =>
         left.name.localeCompare(right.name, undefined, {
@@ -279,25 +278,18 @@ function ReportTable({
         <div className="report-table">
           {displayedBuckets.map((bucket) => (
             <button
-              className={`report-row report-bucket-button ${showShare ? "with-share" : ""}`}
+              className={`report-row report-bucket-button ${totalPhotos !== undefined ? "with-share" : ""}`}
               key={bucket.name}
               type="button"
               disabled={disabled}
               aria-label={`Show ${bucket.photos.toLocaleString()} photos for ${bucket.name} in Library`}
               onClick={() => onSelect(bucket)}
             >
-              {showShare && (
-                <span
-                  className="report-row-share-fill"
-                  aria-hidden="true"
-                  style={{ width: `${reportSharePercentage(bucket.photos, totalPhotos)}%` }}
-                />
-              )}
               <strong title={bucket.name}>{bucket.name}</strong>
               <span>{bucket.photos.toLocaleString()} photos</span>
               <span>{formatBytes(bucket.bytes)}</span>
-              {showShare && (
-                <ReportShare photos={bucket.photos} totalPhotos={totalPhotos} title={title} />
+              {totalPhotos !== undefined && (
+                <ReportShare photos={bucket.photos} totalPhotos={totalPhotos} />
               )}
             </button>
           ))}
@@ -307,29 +299,25 @@ function ReportTable({
   );
 }
 
-function reportSharePercentage(photos: number, totalPhotos: number) {
-  return totalPhotos > 0 ? (photos / totalPhotos) * 100 : 0;
-}
-
 function ReportShare({
   photos,
   totalPhotos,
-  title,
 }: {
   photos: number;
   totalPhotos: number;
-  title: string;
 }) {
-  const percentage = reportSharePercentage(photos, totalPhotos);
-  const description = `${percentage.toFixed(1)}% of photos in ${title}`;
+  const percentage = totalPhotos > 0 ? (photos / totalPhotos) * 100 : 0;
   return (
     <span
       className="report-share"
       role="img"
-      aria-label={description}
-      title={description}
+      aria-label={`${percentage.toFixed(1)}% of all catalog photos`}
+      title={`${percentage.toFixed(1)}% of all catalog photos`}
     >
-      {percentage.toFixed(1)}%
+      <span className="report-share-track">
+        <span className="report-share-fill" style={{ width: `${percentage}%` }} />
+      </span>
+      <span className="report-share-value">{percentage.toFixed(1)}%</span>
     </span>
   );
 }
@@ -338,12 +326,13 @@ function YearMonthReportTable({
   buckets,
   onSelect,
   disabled,
+  totalPhotos,
 }: {
   buckets: ReportBucket[];
   onSelect: (bucket: ReportBucket) => void;
   disabled: boolean;
+  totalPhotos: number;
 }) {
-  const totalPhotos = buckets.reduce((total, bucket) => total + bucket.photos, 0);
   const groups = new Map<string, ReportBucket[]>();
   for (const bucket of buckets) {
     const year = /^\d{4}-\d{2}$/.test(bucket.name)
@@ -395,19 +384,10 @@ function YearMonthReportTable({
                 aria-label={`Show ${bucket.photos.toLocaleString()} photos for ${bucket.name} in Library`}
                 onClick={() => onSelect(bucket)}
               >
-                <span
-                  className="report-row-share-fill"
-                  aria-hidden="true"
-                  style={{ width: `${reportSharePercentage(bucket.photos, totalPhotos)}%` }}
-                />
                 <strong title={bucket.name}>{bucket.name}</strong>
                 <span>{bucket.photos.toLocaleString()} photos</span>
                 <span>{formatBytes(bucket.bytes)}</span>
-                <ReportShare
-                  photos={bucket.photos}
-                  totalPhotos={totalPhotos}
-                  title="Capture year-month"
-                />
+                <ReportShare photos={bucket.photos} totalPhotos={totalPhotos} />
               </button>
             ))}
           </div>
@@ -1322,7 +1302,7 @@ function App() {
                   buckets={report.by_root_folder}
                   disabled={busy}
                   alphabetical
-                  showShare
+                  totalPhotos={report.total_photos}
                   onSelect={(bucket) => openReportBucket("root_folder", bucket.name)}
                 />
                 <ReportTable
@@ -1330,12 +1310,13 @@ function App() {
                   buckets={report.by_year}
                   disabled={busy}
                   alphabetical
-                  showShare
+                  totalPhotos={report.total_photos}
                   onSelect={(bucket) => openReportBucket("year", bucket.name)}
                 />
                 <YearMonthReportTable
                   buckets={report.by_year_month}
                   disabled={busy}
+                  totalPhotos={report.total_photos}
                   onSelect={(bucket) => openReportBucket("year_month", bucket.name)}
                 />
                 <ReportTable
@@ -1343,7 +1324,7 @@ function App() {
                   buckets={report.by_camera}
                   disabled={busy}
                   alphabetical
-                  showShare
+                  totalPhotos={report.total_photos}
                   onSelect={(bucket) => openReportBucket("camera", bucket.name)}
                 />
                 <ReportTable
