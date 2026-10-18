@@ -153,6 +153,15 @@ def test_git_is_excluded_by_default_from_library_and_inbox(
         and update.get("library_files_discovered") == 1
         for update in progress_updates
     )
+    item_updates = [
+        update
+        for update in progress_updates
+        if update.get("current_path") == str(visible_dir / "visible.jpg")
+        and "scan_id" in update
+    ]
+    assert item_updates
+    assert item_updates[0]["scan_id"] == str(scan_id)
+    assert isinstance(item_updates[0]["scan_id"], str)
     assert progress_updates[-1]["library_jobs_queued"] == 1
     assert progress_updates[-1]["library_files_discovered"] == 1
 

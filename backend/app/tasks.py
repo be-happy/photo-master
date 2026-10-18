@@ -870,7 +870,9 @@ def process_library_item(self, item_id: str, scan_id: str) -> None:
 
     try:
         _set_active_task_stage(item_id, self, "Inspecting library file")
-        _update_active_task(item_id, self, current_path=str(path), scan_id=scan_id)
+        _update_active_task(
+            item_id, self, current_path=str(path), scan_id=str(scan_id)
+        )
         if is_excluded(relative_path, patterns):
             _finish_scan_item(item_uuid)
             return
