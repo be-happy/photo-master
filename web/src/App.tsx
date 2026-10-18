@@ -290,7 +290,9 @@ function App() {
   const lastPhotoQuery = useRef("include_missing=false");
   const [inbox, setInbox] = useState<InboxState>({ scan: null, items: [] });
   const [trash, setTrash] = useState<TrashItem[]>([]);
-  const [activeView, setActiveView] = useState<"library" | "inbox" | "trash" | "activity" | "report">("library");
+  const [activeView, setActiveView] = useState<
+    "library" | "inbox" | "trash" | "activity" | "report" | "preview-issues"
+  >("library");
   const [scans, setScans] = useState<Scan[]>([]);
   const [workers, setWorkers] = useState<WorkerState>({
     paused: false,
@@ -385,7 +387,7 @@ function App() {
   }, []);
 
   useEffect(() => {
-    if (activeView !== "report") return;
+    if (activeView !== "report" && activeView !== "preview-issues") return;
     let cancelled = false;
     async function loadReport() {
       try {
@@ -916,6 +918,12 @@ function App() {
             Report
           </button>
           <button
+            className={`button quiet view-tab ${activeView === "preview-issues" ? "active" : ""}`}
+            onClick={() => setActiveView("preview-issues")}
+          >
+            Preview issues{previewIssues?.total ? ` · ${previewIssues.total}` : ""}
+          </button>
+          <button
             className={`button quiet view-tab ${exclusionsOpen ? "active" : ""}`}
             onClick={() => {
               if (!exclusionsOpen) setExclusionDraft(exclusionPatterns.join("\n"));
@@ -958,6 +966,8 @@ function App() {
                   ? "REVIEWED INBOX FILES"
                 : activeView === "activity"
                   ? "PROCESSING ACTIVITY"
+                  : activeView === "preview-issues"
+                    ? "PREVIEW STATUS"
                   : "LIBRARY INSIGHTS"}
           </p>
           <h1>
@@ -969,6 +979,8 @@ function App() {
                   ? "Files you set aside."
                 : activeView === "activity"
                   ? "See what’s happening."
+                  : activeView === "preview-issues"
+                    ? "Fix missing previews."
                   : "Understand your collection."}
           </h1>
           <p className="subtitle">
@@ -980,6 +992,8 @@ function App() {
                   ? "Restore a reviewed incoming file to its original inbox path."
                 : activeView === "activity"
                   ? "Worker health and photo processing details."
+                  : activeView === "preview-issues"
+                    ? "Review failed or incomplete previews and retry eligible originals."
                   : "Explore catalog size and metadata at a glance."}
           </p>
         </div>
@@ -1158,10 +1172,7 @@ function App() {
           <div className="catalog-header">
             <div>
               <h2>Library report</h2>
-              <p>
-                Catalog metadata and preview status; originals are only read when you explicitly
-                retry preview processing.
-              </p>
+              <p>Catalog metadata summary; this report does not scan original files.</p>
             </div>
           </div>
           {!report ? (
@@ -1172,89 +1183,6 @@ function App() {
                 <div><strong>{report.total_photos.toLocaleString()}</strong><span>photos</span></div>
                 <div><strong>{formatBytes(report.total_bytes)}</strong><span>total file size</span></div>
               </div>
-              <section className="report-card preview-issues-card">
-                <div className="preview-issues-heading">
-                  <div>
-                    <h3>Failed and incomplete previews</h3>
-                    <p>
-                      {previewIssues
-                        ? `${previewIssues.total.toLocaleString()} need attention · ${previewIssues.retryable.toLocaleString()} eligible to retry`
-                        : "Checking preview status…"}
-                    </p>
-                  </div>
-                  <button
-                    className="button quiet"
-                    type="button"
-                    disabled={busy || !previewIssues?.retryable}
-                    onClick={() => void retryPreviewIssues()}
-                  >
-                    Retry all eligible
-                  </button>
-                </div>
-                {!previewIssues ? (
-                  <p className="muted-panel">Loading preview issues…</p>
-                ) : previewIssues.total === 0 ? (
-                  <p className="muted-panel">All catalog photos have generated previews.</p>
-                ) : (
-                  <>
-                    <div className="preview-issues-list">
-                      {previewIssues.items.map((issue) => (
-                        <article className="preview-issue-row" key={issue.id}>
-                          <div className="preview-issue-file">
-                            <strong title={issue.file_name}>{issue.file_name}</strong>
-                            <span title={issue.file_path}>{issue.file_path}</span>
-                          </div>
-                          <div className="preview-issue-status">
-                            <strong>{issue.processing_status.replaceAll("_", " ")}</strong>
-                            <span>
-                              {issue.retry_state === "ready"
-                                ? "Ready to retry"
-                                : issue.retry_state === "unavailable"
-                                  ? "Original unavailable"
-                                  : issue.retry_state === "queued"
-                                    ? "Retry queued"
-                                    : "Processing"}
-                            </span>
-                          </div>
-                          {issue.processing_error && (
-                            <p className="preview-issue-error" title={issue.processing_error}>
-                              {issue.processing_error}
-                            </p>
-                          )}
-                        </article>
-                      ))}
-                    </div>
-                    <div className="preview-issues-pagination">
-                      <span>
-                        Showing {previewIssues.offset + 1}–
-                        {Math.min(previewIssues.offset + previewIssues.items.length, previewIssues.total)}
-                        {" of "}{previewIssues.total.toLocaleString()}
-                      </span>
-                      <div>
-                        <button
-                          className="button quiet"
-                          type="button"
-                          disabled={busy || previewIssues.offset === 0}
-                          onClick={() => setPreviewIssueOffset(
-                            Math.max(0, previewIssues.offset - previewIssues.limit),
-                          )}
-                        >Previous</button>
-                        <button
-                          className="button quiet"
-                          type="button"
-                          disabled={
-                            busy ||
-                            previewIssues.offset + previewIssues.items.length >= previewIssues.total
-                          }
-                          onClick={() => setPreviewIssueOffset(
-                            previewIssues.offset + previewIssues.limit,
-                          )}
-                        >Next</button>
-                      </div>
-                    </div>
-                  </>
-                )}
-              </section>
               <div className="report-grid">
                 <ReportTable
                   title="Top-level folder"
@@ -1418,6 +1346,103 @@ function App() {
                   </>
                 )}
               </section>
+            )}
+          </section>
+        </section>
+      ) : activeView === "preview-issues" ? (
+        <section className="catalog-page">
+          <div className="catalog-header">
+            <div>
+              <h2>Failed and incomplete previews</h2>
+              <p>
+                Originals are only read when you explicitly retry preview processing.
+              </p>
+            </div>
+          </div>
+          <section className="report-card preview-issues-card">
+            <div className="preview-issues-heading">
+              <div>
+                <h3>Preview status</h3>
+                <p>
+                  {previewIssues
+                    ? `${previewIssues.total.toLocaleString()} need attention · ${previewIssues.retryable.toLocaleString()} eligible to retry`
+                    : "Checking preview status…"}
+                </p>
+              </div>
+              <button
+                className="button quiet"
+                type="button"
+                disabled={busy || !previewIssues?.retryable}
+                onClick={() => void retryPreviewIssues()}
+              >
+                Retry all eligible
+              </button>
+            </div>
+            {!previewIssues ? (
+              <p className="muted-panel">Loading preview issues…</p>
+            ) : previewIssues.total === 0 ? (
+              <p className="muted-panel">All catalog photos have generated previews.</p>
+            ) : (
+              <>
+                <div className="preview-issues-list">
+                  {previewIssues.items.map((issue) => (
+                    <article className="preview-issue-row" key={issue.id}>
+                      <div className="preview-issue-file">
+                        <strong title={issue.file_name}>{issue.file_name}</strong>
+                        <span title={issue.file_path}>{issue.file_path}</span>
+                      </div>
+                      <div className="preview-issue-status">
+                        <strong>{issue.processing_status.replaceAll("_", " ")}</strong>
+                        <span>
+                          {issue.retry_state === "ready"
+                            ? "Ready to retry"
+                            : issue.retry_state === "unavailable"
+                              ? "Original unavailable"
+                              : issue.retry_state === "queued"
+                                ? "Retry queued"
+                                : "Processing"}
+                        </span>
+                      </div>
+                      {issue.processing_error && (
+                        <p className="preview-issue-error" title={issue.processing_error}>
+                          {issue.processing_error}
+                        </p>
+                      )}
+                    </article>
+                  ))}
+                </div>
+                <div className="preview-issues-pagination">
+                  <span>
+                    Showing {previewIssues.offset + 1}–
+                    {Math.min(
+                      previewIssues.offset + previewIssues.items.length,
+                      previewIssues.total,
+                    )}
+                    {" of "}{previewIssues.total.toLocaleString()}
+                  </span>
+                  <div>
+                    <button
+                      className="button quiet"
+                      type="button"
+                      disabled={busy || previewIssues.offset === 0}
+                      onClick={() => setPreviewIssueOffset(
+                        Math.max(0, previewIssues.offset - previewIssues.limit),
+                      )}
+                    >Previous</button>
+                    <button
+                      className="button quiet"
+                      type="button"
+                      disabled={
+                        busy ||
+                        previewIssues.offset + previewIssues.items.length >= previewIssues.total
+                      }
+                      onClick={() => setPreviewIssueOffset(
+                        previewIssues.offset + previewIssues.limit,
+                      )}
+                    >Next</button>
+                  </div>
+                </div>
+              </>
             )}
           </section>
         </section>
