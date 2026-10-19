@@ -803,7 +803,9 @@ def inbox_items(
     limit: int = Query(default=200, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
     scan_id: UUID | None = None,
-    status: Literal["exact_duplicate", "possible_match"] | None = None,
+    status: Literal[
+        "exact_duplicate", "possible_match", "unmatched", "damaged"
+    ] | None = None,
 ) -> InboxResult:
     with SessionLocal() as db:
         _reconcile_inbox_items(db)

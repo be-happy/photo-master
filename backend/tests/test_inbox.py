@@ -528,7 +528,7 @@ def test_inbox_stale_scan_recovery_preserves_live_task(inbox_client, monkeypatch
         assert db.get(InboxScan, scan_id).status == "scanning"
 
 
-def test_inbox_items_can_page_exact_and_possible_matches_for_a_scan(inbox_client) -> None:
+def test_inbox_items_can_page_each_match_status_during_scan(inbox_client) -> None:
     client, test_session, _, inbox_root = inbox_client
     relative_paths = (
         "a-exact.jpg",
@@ -536,11 +536,12 @@ def test_inbox_items_can_page_exact_and_possible_matches_for_a_scan(inbox_client
         "c-possible.jpg",
         "d-possible.jpg",
         "e-unmatched.jpg",
+        "f-damaged.jpg",
     )
     for path in relative_paths:
         (inbox_root / path).write_bytes(b"inbox file")
     with test_session() as db:
-        scan = InboxScan(status="completed")
+        scan = InboxScan(status="scanning")
         db.add(scan)
         db.flush()
         db.add_all(
@@ -557,6 +558,7 @@ def test_inbox_items_can_page_exact_and_possible_matches_for_a_scan(inbox_client
                     ("c-possible.jpg", "possible_match"),
                     ("d-possible.jpg", "possible_match"),
                     ("e-unmatched.jpg", "unmatched"),
+                    ("f-damaged.jpg", "damaged"),
                 )
             ]
         )
@@ -569,6 +571,12 @@ def test_inbox_items_can_page_exact_and_possible_matches_for_a_scan(inbox_client
     possible_page = client.get(
         f"/api/inbox?scan_id={scan_id}&status=possible_match&limit=1&offset=1"
     )
+    unmatched_page = client.get(
+        f"/api/inbox?scan_id={scan_id}&status=unmatched"
+    )
+    damaged_page = client.get(
+        f"/api/inbox?scan_id={scan_id}&status=damaged"
+    )
 
     assert exact_page.status_code == 200
     assert [item["relative_path"] for item in exact_page.json()["items"]] == [
@@ -579,6 +587,12 @@ def test_inbox_items_can_page_exact_and_possible_matches_for_a_scan(inbox_client
     assert possible_page.status_code == 200
     assert [item["relative_path"] for item in possible_page.json()["items"]] == [
         "d-possible.jpg"
+    ]
+    assert [item["relative_path"] for item in unmatched_page.json()["items"]] == [
+        "e-unmatched.jpg"
+    ]
+    assert [item["relative_path"] for item in damaged_page.json()["items"]] == [
+        "f-damaged.jpg"
     ]
 
 

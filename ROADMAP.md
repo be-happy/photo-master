@@ -68,6 +68,10 @@ This document tracks completed and planned work. Checked items are complete. See
   - Provide **Skip** to advance without changing the file or database record, and **Stop** to exit while leaving unreviewed candidates untouched.
   - Keep individual comparisons from the Inbox grid and the existing explicit Move to Trash action; after a successful trash action, continue to the next session candidate.
   - Support pagination so the session covers all candidates represented by the count, and verify both categories and session actions.
+- [x] Make Inbox result counts actionable whenever they are nonzero:
+  - Enable Exact and Possible comparison sessions as soon as matching items exist, including while a scan is queued, running, or has failed; sessions review the candidates found so far.
+  - Make Unmatched and Damaged counts filter the Inbox grid to matching items, with a clear way to return to all items.
+  - Extend the Inbox API status filter to support all four categories, keep live counts and per-scan filtering consistent, test the API filters during active and completed scans, and validate the production UI build.
 - [x] Show more live worker activity in the Activity view:
   - Report every concurrent task's processing stage and elapsed time, alongside photo paths and worker heartbeat/online state.
   - Show scan progress (completed versus total photos) where it can be determined reliably.

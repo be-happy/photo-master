@@ -158,6 +158,9 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
 .scan-count-button { padding: 0; border: 0; color: var(--accent); background: transparent; font: inherit; text-decoration: underline; text-underline-offset: 2px; }
 .scan-count-button:disabled { color: var(--muted); text-decoration: none; }
 .scan-count-button:hover:not(:disabled) { color: #e0f3aa; }
+.inbox-filter-bar, .inbox-filter-pagination, .inbox-filter-pagination > div { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.inbox-filter-bar { margin: -7px 0 14px; color: var(--muted); font-size: 10px; }
+.inbox-filter-pagination { margin-top: 16px; color: var(--muted); font-size: 10px; }
 .inbox-card .photo-info strong { line-height: 1.5; }
 .inbox-badge { position: absolute; bottom: 7px; left: 7px; padding: 5px 7px; border-radius: 4px; color: #d8e3c3; background: #181a16e8; font-size: 8px; text-transform: capitalize; }
 .inbox-badge.exact_duplicate { color: #c6e27a; }
@@ -277,4 +280,5 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
   .unsupported-file-path { grid-template-columns: minmax(0, 1fr) auto; }
   .unsupported-file-path time { grid-column: 1 / -1; }
   .unsupported-file-pagination { align-items: flex-start; flex-direction: column; }
+ .inbox-filter-bar, .inbox-filter-pagination { align-items: flex-start; flex-direction: column; }
 }

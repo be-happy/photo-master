@@ -226,6 +226,26 @@ type InboxState = {
   items: InboxItem[];
 };
 
+type InboxFilterStatus = InboxItem["status"];
+
+const INBOX_PAGE_SIZE = 200;
+
+function inboxStatusCount(
+  scan: NonNullable<InboxState["scan"]>,
+  status: InboxFilterStatus,
+): number {
+  switch (status) {
+    case "exact_duplicate":
+      return scan.exact_matches;
+    case "possible_match":
+      return scan.possible_matches;
+    case "unmatched":
+      return scan.unmatched;
+    case "damaged":
+      return scan.damaged;
+  }
+}
+
 type TrashItem = {
   action_id: string;
   inbox_item_id: string;
@@ -440,6 +460,8 @@ function App() {
   const photosLoaded = useRef(false);
   const lastPhotoQuery = useRef("include_missing=false");
   const [inbox, setInbox] = useState<InboxState>({ scan: null, items: [] });
+  const [inboxFilterStatus, setInboxFilterStatus] = useState<InboxFilterStatus | null>(null);
+  const [inboxOffset, setInboxOffset] = useState(0);
   const [trash, setTrash] = useState<TrashItem[]>([]);
   const [activeView, setActiveView] = useState<
     "library" | "inbox" | "trash" | "activity" | "report" | "preview-issues"
@@ -488,11 +510,16 @@ function App() {
 
   const refresh = useCallback(async (loadPhotos = true) => {
     try {
+      const inboxParams = new URLSearchParams({
+        limit: String(INBOX_PAGE_SIZE),
+        offset: String(inboxOffset),
+      });
+      if (inboxFilterStatus) inboxParams.set("status", inboxFilterStatus);
       const [photoResult, inboxResult, trashResult, scanResult, workerResult, libraryResult] = await Promise.all([
         loadPhotos || !photosLoaded.current
           ? api<Photo[]>(`/photos?${lastPhotoQuery.current}`)
           : Promise.resolve(null),
-        api<InboxState>("/inbox"),
+        api<InboxState>(`/inbox?${inboxParams.toString()}`),
         api<TrashItem[]>("/trash"),
         api<Scan[]>("/scans"),
         api<WorkerState>("/workers"),
@@ -511,7 +538,7 @@ function App() {
     } catch (error) {
       setNotice(error instanceof Error ? error.message : "Could not load the catalog.");
     }
-  }, []);
+  }, [inboxFilterStatus, inboxOffset]);
 
   useEffect(() => {
     void refresh();
@@ -908,8 +935,11 @@ function App() {
 
   async function startInboxReview(status: InboxReviewStatus) {
     const scan = inbox.scan;
-    if (!scan || scan.status !== "completed") return;
+    if (!scan || inboxStatusCount(scan, status) === 0) return;
 
+    setActiveView("inbox");
+    setInboxFilterStatus(null);
+    setInboxOffset(0);
     setBusy(true);
     try {
       const items: InboxItem[] = [];
@@ -944,6 +974,28 @@ function App() {
     } finally {
       setBusy(false);
     }
+  }
+
+  function filterInboxItems(status: InboxFilterStatus) {
+    const scan = inbox.scan;
+    if (!scan || inboxStatusCount(scan, status) === 0) return;
+    setActiveView("inbox");
+    setInboxReviewSession(null);
+    setSelectedInboxItem(null);
+    setInbox((current) => ({ ...current, items: [] }));
+    setInboxOffset(0);
+    setInboxFilterStatus(status);
+  }
+
+  function clearInboxFilter() {
+    setInbox((current) => ({ ...current, items: [] }));
+    setInboxOffset(0);
+    setInboxFilterStatus(null);
+  }
+
+  function pageInboxItems(offset: number) {
+    setInbox((current) => ({ ...current, items: [] }));
+    setInboxOffset(offset);
   }
 
   function openInboxItem(item: InboxItem) {
@@ -2048,7 +2100,7 @@ function App() {
               </span>
               {inbox.scan && (
                 <span className="inbox-scan-counts">
-                  {inbox.scan.status === "completed" && inbox.scan.exact_matches > 0 ? (
+                  {inbox.scan.exact_matches > 0 ? (
                     <button
                       className="scan-count-button"
                       type="button"
@@ -2061,7 +2113,7 @@ function App() {
                     <span>{inbox.scan.exact_matches} exact</span>
                   )}
                   {" · "}
-                  {inbox.scan.status === "completed" && inbox.scan.possible_matches > 0 ? (
+                  {inbox.scan.possible_matches > 0 ? (
                     <button
                       className="scan-count-button"
                       type="button"
@@ -2074,15 +2126,50 @@ function App() {
                     <span>{inbox.scan.possible_matches} possible</span>
                   )}
                   {" · "}
-                  <span>{inbox.scan.unmatched} unmatched</span>
+                  {inbox.scan.unmatched > 0 ? (
+                    <button
+                      className="scan-count-button"
+                      type="button"
+                      disabled={busy}
+                      onClick={() => filterInboxItems("unmatched")}
+                    >
+                      {inbox.scan.unmatched} unmatched
+                    </button>
+                  ) : (
+                    <span>{inbox.scan.unmatched} unmatched</span>
+                  )}
                   {" · "}
-                  <span>{inbox.scan.damaged} damaged</span>
+                  {inbox.scan.damaged > 0 ? (
+                    <button
+                      className="scan-count-button"
+                      type="button"
+                      disabled={busy}
+                      onClick={() => filterInboxItems("damaged")}
+                    >
+                      {inbox.scan.damaged} damaged
+                    </button>
+                  ) : (
+                    <span>{inbox.scan.damaged} damaged</span>
+                  )}
                 </span>
               )}
             </div>
           </div>
+          {inboxFilterStatus && (
+            <div className="inbox-filter-bar">
+              <span>
+                Showing {inboxFilterStatus.replaceAll("_", " ")} items
+                {inbox.scan && ` · ${inboxStatusCount(inbox.scan, inboxFilterStatus).toLocaleString()} total`}
+              </span>
+              <button className="button quiet" type="button" onClick={clearInboxFilter}>
+                Show all inbox items
+              </button>
+            </div>
+          )}
           {inbox.scan?.error && <p className="scan-error">{inbox.scan.error}</p>}
-          {inbox.scan?.status === "queued" || inbox.scan?.status === "scanning" ? (
+          {!inboxFilterStatus &&
+          inbox.items.length === 0 &&
+          (inbox.scan?.status === "queued" || inbox.scan?.status === "scanning") ? (
             <div className="empty-state">
               <div className="empty-icon" aria-hidden="true">↻</div>
               <h3>Scanning incoming photos</h3>
@@ -2098,6 +2185,15 @@ function App() {
                   scan” to mark it interrupted and start again.
                 </p>
               )}
+            </div>
+          ) : inboxFilterStatus && inbox.items.length === 0 ? (
+            <div className="empty-state">
+              <div className="empty-icon" aria-hidden="true">▧</div>
+              <h3>No {inboxFilterStatus.replaceAll("_", " ")} items on this page</h3>
+              <p>The scan results may have changed since this category was selected.</p>
+              <button className="button quiet" type="button" onClick={clearInboxFilter}>
+                Show all inbox items
+              </button>
             </div>
           ) : inbox.items.length === 0 ? (
             <div className="empty-state">
@@ -2165,6 +2261,36 @@ function App() {
                   </div>
                 </article>
               ))}
+            </div>
+          )}
+          {inboxFilterStatus && inbox.scan && (
+            <div className="inbox-filter-pagination">
+              <span>
+                Showing {inbox.items.length === 0 ? 0 : inboxOffset + 1}–
+                {Math.min(inboxOffset + inbox.items.length, inboxStatusCount(inbox.scan, inboxFilterStatus))}
+                {" of "}{inboxStatusCount(inbox.scan, inboxFilterStatus).toLocaleString()}
+              </span>
+              <div>
+                <button
+                  className="button quiet"
+                  type="button"
+                  disabled={busy || inboxOffset === 0}
+                  onClick={() => pageInboxItems(Math.max(0, inboxOffset - INBOX_PAGE_SIZE))}
+                >
+                  Previous
+                </button>
+                <button
+                  className="button quiet"
+                  type="button"
+                  disabled={
+                    busy ||
+                    inboxOffset + inbox.items.length >= inboxStatusCount(inbox.scan, inboxFilterStatus)
+                  }
+                  onClick={() => pageInboxItems(inboxOffset + INBOX_PAGE_SIZE)}
+                >
+                  Next
+                </button>
+              </div>
             </div>
           )}
         </section>
