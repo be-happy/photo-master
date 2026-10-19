@@ -58,10 +58,15 @@ This document tracks completed and planned work. Checked items are complete. See
 - [ ] Shard Library and Inbox thumbnail files into UUID-prefix subdirectories to avoid flat directories for large catalogs:
   - Store Library previews under `previews/{first-two-UUID-hex}/{UUID}.jpg` and Inbox previews under `previews/inbox/{first-two-UUID-hex}/{UUID}.jpg`.
   - Centralize preview path construction and update preview writers, API readers, missing-preview detection, and interrupted-job recovery checks; keep API URLs and original-file handling unchanged.
-  - Continue serving existing flat-path previews through a compatibility fallback. New and regenerated previews use sharded paths; do not eagerly move or rebuild the existing cache.
+  - Continue serving existing flat-path previews through a compatibility fallback. New and regenerated previews use sharded paths; eagerly move and rebuild the existing cache.
   - Add backend tests for sharded paths, serving legacy flat previews, preview availability checks, and both Library and Inbox writers.
 - [x] Add a reviewed-inbox action to move the incoming file to `data/trash` while leaving matched library originals untouched; preserve relative paths, prevent overwrites, record actions, and support restore.
 - [x] Add a remembered skip-confirmation option and contextual Ctrl+X/Cmd+X shortcut for moving the open reviewed inbox candidate to Trash.
+- [x] Add a bulk action to move all damaged Inbox files to `data/trash/damaged/`:
+  - Preserve each Inbox-relative path beneath the damaged Trash folder and retain the original path so restore returns the file to its original Inbox location.
+  - Keep the action limited to damaged Inbox files; leave unreadable-file details available for review and never modify Library originals.
+  - Confirm the bulk operation and report per-file successes and failures; continue processing other files after a collision or access error.
+  - Keep normal Trash reconciliation and restore behavior safe for both ordinary and damaged Trash paths, and test path preservation, collisions, failures, and restore.
 - [x] Reconcile recorded Trash actions against files on disk whenever the Trash API is refreshed, so manual removals update the Trash list and badge on the next UI poll.
 - [x] Reconcile Inbox and Trash records against their respective folders when each view is refreshed:
   - Require the corresponding folder to be accessible before reconciling; report inspection errors rather than treating them as missing files.

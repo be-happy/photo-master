@@ -250,9 +250,21 @@ type TrashItem = {
   action_id: string;
   inbox_item_id: string;
   relative_path: string;
+  trash_relative_path: string;
   file_name: string;
   file_size: number;
+  error: string | null;
   created_at: string;
+};
+
+type DamagedTrashResult = {
+  results: {
+    inbox_item_id: string;
+    relative_path: string;
+    trash_relative_path: string | null;
+    status: "trashed" | "failed";
+    error: string | null;
+  }[];
 };
 
 type ExclusionSettings = {
@@ -463,6 +475,7 @@ function App() {
   const [inboxFilterStatus, setInboxFilterStatus] = useState<InboxFilterStatus | null>(null);
   const [inboxOffset, setInboxOffset] = useState(0);
   const [trash, setTrash] = useState<TrashItem[]>([]);
+  const [damagedTrashReport, setDamagedTrashReport] = useState<DamagedTrashResult | null>(null);
   const [activeView, setActiveView] = useState<
     "library" | "inbox" | "trash" | "activity" | "report" | "preview-issues"
   >("library");
@@ -1072,6 +1085,42 @@ function App() {
     }
   }
 
+  async function moveDamagedInboxItemsToTrash() {
+    const damagedCount = inbox.scan?.damaged ?? 0;
+    if (damagedCount === 0) return;
+    if (
+      !window.confirm(
+        `Move all ${damagedCount} damaged Inbox files to Trash/Damaged? Their folder paths will be preserved, and they can be restored to the Inbox. Library originals will not be changed.`,
+      )
+    ) {
+      return;
+    }
+    setBusy(true);
+    setDamagedTrashReport(null);
+    try {
+      const result = await api<DamagedTrashResult>("/inbox/damaged/trash", {
+        method: "POST",
+      });
+      setDamagedTrashReport(result);
+      await refresh(false);
+      const moved = result.results.filter((item) => item.status === "trashed").length;
+      const failed = result.results.length - moved;
+      setNotice(
+        result.results.length === 0
+          ? "No damaged Inbox files remained to move."
+          : `Moved ${moved} damaged file${moved === 1 ? "" : "s"} to Trash/Damaged; ${failed} failed. See per-file results below.`,
+      );
+    } catch (error) {
+      setNotice(
+        error instanceof Error
+          ? error.message
+          : "Could not move damaged Inbox files to Trash/Damaged.",
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function restoreTrashItem(item: TrashItem) {
     setBusy(true);
     try {
@@ -1269,7 +1318,7 @@ function App() {
               : activeView === "inbox"
                 ? "Compare incoming files with originals before deciding what to do."
                 : activeView === "trash"
-                  ? "Restore a reviewed incoming file to its original inbox path."
+                    ? "Restore an Inbox file to its original path."
                 : activeView === "activity"
                   ? "Worker health and photo processing details."
                   : activeView === "preview-issues"
@@ -1333,6 +1382,25 @@ function App() {
       )}
 
       {notice && <div className="notice" role="alert">{notice}</div>}
+      {damagedTrashReport && (
+        <details className="damaged-trash-report">
+          <summary>
+            Damaged-file move results:{" "}
+            {damagedTrashReport.results.filter((item) => item.status === "trashed").length} moved,{" "}
+            {damagedTrashReport.results.filter((item) => item.status === "failed").length} failed
+          </summary>
+          <ul>
+            {damagedTrashReport.results.map((item) => (
+              <li key={item.inbox_item_id}>
+                <code>{item.relative_path}</code>
+                {item.status === "trashed"
+                  ? ` → Trash/${item.trash_relative_path}`
+                  : ` · not moved: ${item.error ?? "unknown error"}`}
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
 
       {activeView === "activity" ? (
         <section className="catalog-page">
@@ -1758,14 +1826,14 @@ function App() {
           <div className="catalog-header">
             <div>
               <h2>Trash</h2>
-              <p>Only reviewed incoming files are here. Library originals are never moved.</p>
+              <p>Files explicitly moved from the Inbox are here. Library originals are never moved.</p>
             </div>
           </div>
           {trash.length === 0 ? (
             <div className="empty-state">
               <div className="empty-icon" aria-hidden="true">▧</div>
               <h3>Trash is empty</h3>
-              <p>Reviewed inbox files moved to Trash will appear here and can be restored.</p>
+              <p>Inbox files moved to Trash will appear here and can be restored to their original paths.</p>
             </div>
           ) : (
             <div className="photo-grid">
@@ -1780,10 +1848,14 @@ function App() {
                     <span className="inbox-badge">in trash</span>
                   </div>
                   <div className="photo-info">
-                    <strong title={item.relative_path}>{item.relative_path}</strong>
+                    <strong title={item.trash_relative_path}>{item.trash_relative_path}</strong>
                     <span>
+                      {item.trash_relative_path.startsWith("damaged/")
+                        ? `Damaged Inbox file · restores to ${item.relative_path} · `
+                        : ""}
                       {formatBytes(item.file_size)} · moved {new Date(item.created_at).toLocaleString()}
                     </span>
+                    {item.error && <span>{item.error}</span>}
                     <button
                       className="text-button compare-button"
                       type="button"
@@ -2155,15 +2227,35 @@ function App() {
               )}
             </div>
           </div>
-          {inboxFilterStatus && (
+          {(inboxFilterStatus || (inbox.scan?.damaged ?? 0) > 0) && (
             <div className="inbox-filter-bar">
-              <span>
-                Showing {inboxFilterStatus.replaceAll("_", " ")} items
-                {inbox.scan && ` · ${inboxStatusCount(inbox.scan, inboxFilterStatus).toLocaleString()} total`}
-              </span>
-              <button className="button quiet" type="button" onClick={clearInboxFilter}>
-                Show all inbox items
-              </button>
+              {inboxFilterStatus ? (
+                <span>
+                  Showing {inboxFilterStatus.replaceAll("_", " ")} items
+                  {inbox.scan && ` · ${inboxStatusCount(inbox.scan, inboxFilterStatus).toLocaleString()} total`}
+                </span>
+              ) : (
+                <span>
+                  {inbox.scan?.damaged.toLocaleString()} damaged files can be moved to Trash/Damaged.
+                </span>
+              )}
+              <div className="damaged-trash-controls">
+                {(inbox.scan?.damaged ?? 0) > 0 && (
+                  <button
+                    className="button quiet"
+                    type="button"
+                    onClick={() => void moveDamagedInboxItemsToTrash()}
+                    disabled={busy}
+                  >
+                    Move all to Trash/Damaged
+                  </button>
+                )}
+                {inboxFilterStatus && (
+                  <button className="button quiet" type="button" onClick={clearInboxFilter}>
+                    Show all inbox items
+                  </button>
+                )}
+              </div>
             </div>
           )}
           {inbox.scan?.error && <p className="scan-error">{inbox.scan.error}</p>}

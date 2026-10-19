@@ -24,6 +24,7 @@ def init_db() -> None:
     Base.metadata.create_all(bind=engine)
     ensure_photo_processing_error_column(engine)
     ensure_visual_fingerprint_columns(engine)
+    ensure_inbox_file_action_trash_path_column(engine)
     ensure_scan_warning_column(engine)
     ensure_scan_pipeline_columns(engine)
 
@@ -54,6 +55,20 @@ def ensure_visual_fingerprint_columns(bind: Engine) -> None:
                         f"ALTER TABLE {table_name} ADD COLUMN {column_name} {column_type}"
                     )
                 )
+
+
+def ensure_inbox_file_action_trash_path_column(bind: Engine) -> None:
+    columns = {
+        column["name"] for column in inspect(bind).get_columns("inbox_file_actions")
+    }
+    if "trash_relative_path" not in columns:
+        with bind.begin() as connection:
+            connection.execute(
+                text(
+                    "ALTER TABLE inbox_file_actions "
+                    "ADD COLUMN trash_relative_path VARCHAR(4096)"
+                )
+            )
 
 
 def ensure_scan_warning_column(bind: Engine) -> None:

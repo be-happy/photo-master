@@ -229,6 +229,7 @@ class InboxFileAction(Base):
     id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
     inbox_item_id: Mapped[UUID] = mapped_column(ForeignKey("inbox_items.id"), index=True)
     relative_path: Mapped[str] = mapped_column(String(4096))
+    trash_relative_path: Mapped[str | None] = mapped_column(String(4096))
     status: Mapped[str] = mapped_column(String(20), default="moving", index=True)
     error: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)

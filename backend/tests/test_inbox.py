@@ -834,6 +834,109 @@ def test_reviewed_inbox_duplicate_can_be_trashed_and_restored(inbox_client) -> N
         assert action.restored_at is not None
 
 
+def test_bulk_damaged_inbox_trash_preserves_paths_and_continues_after_failures(
+    inbox_client,
+) -> None:
+    client, test_session, _, inbox_root = inbox_client
+    damaged_paths = (
+        "a/collision.jpg",
+        "b/nested/broken.jpg",
+        "c/missing.jpg",
+    )
+    files = {}
+    with test_session() as db:
+        scan = InboxScan(status="completed")
+        db.add(scan)
+        db.flush()
+        for relative_path in damaged_paths:
+            file_path = inbox_root / relative_path
+            if relative_path != "c/missing.jpg":
+                file_path.parent.mkdir(parents=True, exist_ok=True)
+                file_path.write_bytes(f"unreadable:{relative_path}".encode())
+                files[relative_path] = file_path
+            file_stat = file_path.stat() if file_path.exists() else None
+            db.add(
+                InboxItem(
+                    scan_id=scan.id,
+                    relative_path=relative_path,
+                    file_name=file_path.name,
+                    file_size=file_stat.st_size if file_stat else 0,
+                    modified_ns=file_stat.st_mtime_ns if file_stat else 0,
+                    status="damaged",
+                    error="Image could not be analyzed",
+                )
+            )
+        unmatched_path = inbox_root / "leave.jpg"
+        unmatched_path.write_bytes(b"unmatched")
+        unmatched_stat = unmatched_path.stat()
+        db.add(
+            InboxItem(
+                scan_id=scan.id,
+                relative_path="leave.jpg",
+                file_name="leave.jpg",
+                file_size=unmatched_stat.st_size,
+                modified_ns=unmatched_stat.st_mtime_ns,
+                status="unmatched",
+            )
+        )
+        db.commit()
+
+    collision = main.settings.trash_root / "damaged" / "a" / "collision.jpg"
+    collision.parent.mkdir(parents=True)
+    collision.write_bytes(b"do not overwrite")
+
+    response = client.post("/api/inbox/damaged/trash")
+
+    assert response.status_code == 200
+    results = response.json()["results"]
+    assert [(result["relative_path"], result["status"]) for result in results] == [
+        ("a/collision.jpg", "failed"),
+        ("b/nested/broken.jpg", "trashed"),
+        ("c/missing.jpg", "failed"),
+    ]
+    assert "already exists" in results[0]["error"]
+    assert "parent folder" in results[2]["error"]
+    assert collision.read_bytes() == b"do not overwrite"
+    assert not files["b/nested/broken.jpg"].exists()
+    assert (
+        main.settings.trash_root / "damaged" / "b" / "nested" / "broken.jpg"
+    ).read_bytes() == b"unreadable:b/nested/broken.jpg"
+    assert files["a/collision.jpg"].read_bytes() == b"unreadable:a/collision.jpg"
+    assert unmatched_path.read_bytes() == b"unmatched"
+
+    trash_item = client.get("/api/trash").json()[0]
+    assert trash_item["relative_path"] == "b/nested/broken.jpg"
+    assert trash_item["trash_relative_path"] == "damaged/b/nested/broken.jpg"
+    inbox_item_id = UUID(trash_item["inbox_item_id"])
+    restore = client.post(f"/api/trash/{trash_item['action_id']}/restore")
+    assert restore.status_code == 200
+    assert files["b/nested/broken.jpg"].read_bytes() == b"unreadable:b/nested/broken.jpg"
+    assert not (
+        main.settings.trash_root / "damaged" / "b" / "nested" / "broken.jpg"
+    ).exists()
+    assert client.get("/api/trash").json() == []
+
+    second_move = client.post("/api/inbox/damaged/trash").json()["results"]
+    assert next(
+        result
+        for result in second_move
+        if result["relative_path"] == "b/nested/broken.jpg"
+    )["status"] == "trashed"
+    damaged_trash_file = (
+        main.settings.trash_root / "damaged" / "b" / "nested" / "broken.jpg"
+    )
+    damaged_trash_file.unlink()
+    assert client.get("/api/trash").json() == []
+    client.get("/api/inbox")
+    with test_session() as db:
+        assert db.get(InboxItem, inbox_item_id) is None
+        assert db.scalar(
+            select(InboxFileAction).where(
+                InboxFileAction.inbox_item_id == inbox_item_id
+            )
+        ) is None
+
+
 def test_trash_rejects_unmatched_inbox_files_and_path_traversal(inbox_client) -> None:
     client, test_session, _, inbox_root = inbox_client
     outside = inbox_root.parent / "outside.jpg"

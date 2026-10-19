@@ -217,9 +217,23 @@ class TrashItemResult(BaseModel):
     action_id: UUID
     inbox_item_id: UUID
     relative_path: str
+    trash_relative_path: str
     file_name: str
     file_size: int
+    error: str | None
     created_at: datetime
+
+
+class DamagedTrashFileResult(BaseModel):
+    inbox_item_id: UUID
+    relative_path: str
+    trash_relative_path: str | None
+    status: Literal["trashed", "failed"]
+    error: str | None
+
+
+class DamagedTrashResult(BaseModel):
+    results: list[DamagedTrashFileResult]
 
 
 class InboxResult(BaseModel):

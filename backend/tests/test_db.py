@@ -2,6 +2,7 @@ from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.pool import StaticPool
 
 from app.db import (
+    ensure_inbox_file_action_trash_path_column,
     ensure_photo_processing_error_column,
     ensure_scan_pipeline_columns,
     ensure_scan_warning_column,
@@ -20,11 +21,18 @@ def test_startup_columns_are_added_to_existing_tables() -> None:
         )
         connection.execute(text("CREATE TABLE inbox_items (id VARCHAR(36) PRIMARY KEY)"))
         connection.execute(
+            text(
+                "CREATE TABLE inbox_file_actions "
+                "(id VARCHAR(36) PRIMARY KEY, relative_path VARCHAR(4096))"
+            )
+        )
+        connection.execute(
             text("CREATE TABLE inbox_matches (inbox_item_id VARCHAR(36), photo_id VARCHAR(36))")
         )
 
     ensure_photo_processing_error_column(engine)
     ensure_visual_fingerprint_columns(engine)
+    ensure_inbox_file_action_trash_path_column(engine)
     ensure_scan_warning_column(engine)
     ensure_scan_pipeline_columns(engine)
 
@@ -60,4 +68,8 @@ def test_startup_columns_are_added_to_existing_tables() -> None:
         column["name"] for column in inspect(engine).get_columns("inbox_matches")
     }
     assert "distance" in match_columns
+    action_columns = {
+        column["name"] for column in inspect(engine).get_columns("inbox_file_actions")
+    }
+    assert "trash_relative_path" in action_columns
     engine.dispose()

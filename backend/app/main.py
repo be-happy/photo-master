@@ -35,6 +35,8 @@ from app.models import (
     utc_now,
 )
 from app.schemas import (
+    DamagedTrashFileResult,
+    DamagedTrashResult,
     ExclusionPatternSettings,
     ExclusionPatterns,
     InboxItemResult,
@@ -500,10 +502,83 @@ def _trash_result(action: InboxFileAction, item: InboxItem) -> TrashItemResult:
         action_id=action.id,
         inbox_item_id=item.id,
         relative_path=action.relative_path,
+        trash_relative_path=action.trash_relative_path or action.relative_path,
         file_name=item.file_name,
         file_size=item.file_size,
+        error=item.error,
         created_at=action.created_at,
     )
+
+
+def _trash_relative_path(action: InboxFileAction) -> str:
+    return action.trash_relative_path or action.relative_path
+
+
+def _move_inbox_item_file(
+    db, item: InboxItem, *, trash_relative_path: str
+) -> InboxFileAction:
+    latest_action = db.scalar(
+        select(InboxFileAction)
+        .where(InboxFileAction.inbox_item_id == item.id)
+        .order_by(InboxFileAction.created_at.desc())
+        .limit(1)
+    )
+    if latest_action and latest_action.status in {"moving", "trashed", "restoring"}:
+        raise HTTPException(status_code=409, detail="This inbox file is already in trash")
+    try:
+        inbox_root, trash_root = _move_roots()
+        source = _safe_file_path(inbox_root, item.relative_path, create_parents=False)
+        if source.is_symlink() or not stat.S_ISREG(source.lstat().st_mode):
+            raise ValueError("Only regular inbox files can be moved")
+        if (source.stat().st_size, source.stat().st_mtime_ns) != (
+            item.file_size,
+            item.modified_ns,
+        ):
+            raise FileNotFoundError("The inbox file changed after it was scanned")
+        destination = _safe_file_path(
+            trash_root, trash_relative_path, create_parents=True
+        )
+        if destination.exists() or destination.is_symlink():
+            raise FileExistsError("A file already exists at the corresponding trash path")
+    except FileExistsError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except FileNotFoundError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    except OSError as error:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Could not access inbox or trash: {error}",
+        ) from error
+
+    action = InboxFileAction(
+        inbox_item_id=item.id,
+        relative_path=item.relative_path,
+        trash_relative_path=trash_relative_path,
+        status="moving",
+    )
+    db.add(action)
+    db.commit()
+    db.refresh(action)
+    try:
+        _move_file_no_overwrite(source, destination)
+    except (OSError, ValueError) as error:
+        action.status = "failed"
+        action.error = str(error)
+        db.commit()
+        if isinstance(error, FileExistsError):
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        if isinstance(error, FileNotFoundError):
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        raise HTTPException(
+            status_code=500,
+            detail=f"Could not move inbox file to trash: {error}",
+        ) from error
+    action.status = "trashed"
+    action.error = None
+    db.commit()
+    return action
 
 
 @app.get("/api/health")
@@ -920,67 +995,56 @@ def move_inbox_item_to_trash(item_id: UUID) -> TrashItemResult:
                 status_code=409,
                 detail="Only reviewed duplicate candidates can be moved to trash",
             )
-        latest_action = db.scalar(
-            select(InboxFileAction)
-            .where(InboxFileAction.inbox_item_id == item.id)
-            .order_by(InboxFileAction.created_at.desc())
-            .limit(1)
+        action = _move_inbox_item_file(
+            db, item, trash_relative_path=item.relative_path
         )
-        if latest_action and latest_action.status in {"moving", "trashed", "restoring"}:
-            raise HTTPException(status_code=409, detail="This inbox file is already in trash")
-        try:
-            inbox_root, trash_root = _move_roots()
-            source = _safe_file_path(inbox_root, item.relative_path, create_parents=False)
-            if source.is_symlink() or not stat.S_ISREG(source.lstat().st_mode):
-                raise ValueError("Only regular inbox files can be moved")
-            if (source.stat().st_size, source.stat().st_mtime_ns) != (
-                item.file_size,
-                item.modified_ns,
-            ):
-                raise FileNotFoundError("The inbox file changed after it was scanned")
-            destination = _safe_file_path(
-                trash_root, item.relative_path, create_parents=True
-            )
-            if destination.exists() or destination.is_symlink():
-                raise FileExistsError("A file already exists at the corresponding trash path")
-        except FileExistsError as error:
-            raise HTTPException(status_code=409, detail=str(error)) from error
-        except FileNotFoundError as error:
-            raise HTTPException(status_code=409, detail=str(error)) from error
-        except ValueError as error:
-            raise HTTPException(status_code=400, detail=str(error)) from error
-        except OSError as error:
-            raise HTTPException(
-                status_code=500,
-                detail=f"Could not access inbox or trash: {error}",
-            ) from error
-
-        action = InboxFileAction(
-            inbox_item_id=item.id,
-            relative_path=item.relative_path,
-            status="moving",
-        )
-        db.add(action)
-        db.commit()
-        db.refresh(action)
-        try:
-            _move_file_no_overwrite(source, destination)
-        except (OSError, ValueError) as error:
-            action.status = "failed"
-            action.error = str(error)
-            db.commit()
-            if isinstance(error, FileExistsError):
-                raise HTTPException(status_code=409, detail=str(error)) from error
-            if isinstance(error, FileNotFoundError):
-                raise HTTPException(status_code=409, detail=str(error)) from error
-            raise HTTPException(
-                status_code=500,
-                detail=f"Could not move inbox file to trash: {error}",
-            ) from error
-        action.status = "trashed"
-        action.error = None
-        db.commit()
         return _trash_result(action, item)
+
+
+@app.post(
+    "/api/inbox/damaged/trash",
+    response_model=DamagedTrashResult,
+)
+def move_damaged_inbox_items_to_trash() -> DamagedTrashResult:
+    with SessionLocal() as db:
+        active_actions = select(InboxFileAction.inbox_item_id).where(
+            InboxFileAction.status.in_(("moving", "trashed", "restoring"))
+        )
+        items = db.scalars(
+            select(InboxItem)
+            .where(
+                InboxItem.status == "damaged",
+                InboxItem.id.not_in(active_actions),
+            )
+            .order_by(InboxItem.relative_path)
+        ).all()
+        results = []
+        for item in items:
+            trash_relative_path = f"damaged/{item.relative_path}"
+            try:
+                action = _move_inbox_item_file(
+                    db, item, trash_relative_path=trash_relative_path
+                )
+                results.append(
+                    DamagedTrashFileResult(
+                        inbox_item_id=item.id,
+                        relative_path=item.relative_path,
+                        trash_relative_path=trash_relative_path,
+                        status="trashed",
+                        error=None,
+                    )
+                )
+            except HTTPException as error:
+                results.append(
+                    DamagedTrashFileResult(
+                        inbox_item_id=item.id,
+                        relative_path=item.relative_path,
+                        trash_relative_path=None,
+                        status="failed",
+                        error=str(error.detail),
+                    )
+                )
+        return DamagedTrashResult(results=results)
 
 
 @app.get("/api/trash", response_model=list[TrashItemResult])
@@ -1001,7 +1065,7 @@ def list_trash(
         stale_ids: list[UUID] = []
         for action, item in rows:
             if action.status == "removed" or not _regular_file_exists(
-                trash_root, action.relative_path, "Trash"
+                trash_root, _trash_relative_path(action), "Trash"
             ):
                 stale_ids.append(action.id)
                 continue
@@ -1030,7 +1094,9 @@ def restore_trash_item(action_id: UUID) -> TrashItemResult:
             raise HTTPException(status_code=409, detail="The associated inbox record is missing")
         try:
             inbox_root, trash_root = _move_roots()
-            source = _safe_file_path(trash_root, action.relative_path, create_parents=False)
+            source = _safe_file_path(
+                trash_root, _trash_relative_path(action), create_parents=False
+            )
             if source.is_symlink() or not stat.S_ISREG(source.lstat().st_mode):
                 raise ValueError("Only regular files can be restored")
             destination = _safe_file_path(
