@@ -16,6 +16,7 @@ from app.processing import (
     create_thumbnail,
     extract_metadata,
     visual_fingerprint,
+    visual_analysis_fingerprints,
     visual_color_fingerprint,
     visual_color_similarity,
     visual_hash_bands,
@@ -131,7 +132,7 @@ def test_analyze_cr2_uses_embedded_jpeg_and_reads_metadata(
     monkeypatch.setattr(processing.exifread, "process_file", lambda *_args, **_kwargs: tags)
     preview = tmp_path / "preview.jpg"
 
-    metadata, visual_hash, color_hash = analyze_photo(raw_path, preview)
+    metadata, visual_hash, color_hash, region_hashes = analyze_photo(raw_path, preview)
 
     assert metadata == {
         "captured_at": datetime(2011, 10, 22, 12, 30),
@@ -145,6 +146,7 @@ def test_analyze_cr2_uses_embedded_jpeg_and_reads_metadata(
     }
     assert len(visual_hash.split(":")) == 8
     assert len(color_hash) == 48
+    assert region_hashes
     with Image.open(preview) as generated:
         assert generated.format == "JPEG"
         assert generated.size == (80, 60)
@@ -176,7 +178,7 @@ def test_analyze_cr2_falls_back_to_half_size_raw_render(
     monkeypatch.setattr(processing.exifread, "process_file", lambda *_args, **_kwargs: {})
     preview = tmp_path / "rendered.jpg"
 
-    metadata, visual_hash, color_hash = analyze_photo(raw_path, preview)
+    metadata, visual_hash, color_hash, region_hashes = analyze_photo(raw_path, preview)
 
     assert metadata["camera_make"] is None
     assert metadata["camera_model"] is None
@@ -187,6 +189,7 @@ def test_analyze_cr2_falls_back_to_half_size_raw_render(
     ]
     assert len(visual_hash.split(":")) == 8
     assert len(color_hash) == 48
+    assert region_hashes
     with Image.open(preview) as generated:
         assert generated.size == (160, 120)
 
@@ -251,3 +254,33 @@ def test_color_fingerprint_rejects_color_dissimilar_structural_lookalikes(
         visual_color_fingerprint(original),
         visual_color_fingerprint(recolored),
     ) < 0.65
+
+
+@pytest.mark.parametrize(
+    ("width_fraction", "height_fraction"),
+    [(0.55, 0.55), (0.75, 0.75), (0.70, 0.90)],
+)
+def test_visual_region_fingerprints_find_cropped_resized_rotated_copy(
+    tmp_path: Path, width_fraction: float, height_fraction: float
+) -> None:
+    original = tmp_path / "original.png"
+    _draw_visual_fixture(original)
+    with Image.open(original) as source:
+        crop_width = round(source.width * width_fraction)
+        crop_height = round(source.height * height_fraction)
+        left = (source.width - crop_width) // 2
+        top = (source.height - crop_height) // 2
+        crop = source.crop((left, top, left + crop_width, top + crop_height))
+        crop = crop.transpose(Image.Transpose.ROTATE_90)
+        crop.thumbnail((120, 180), Image.Resampling.LANCZOS)
+        converted = tmp_path / f"crop-{width_fraction}-{height_fraction}.webp"
+        crop.save(converted, format="WEBP", quality=72)
+
+    original_regions = set(visual_analysis_fingerprints(original)[2])
+    copy_hash = visual_fingerprint(converted)
+    regional_distance = min(
+        visual_hash_distance(copy_hash, region_hash)
+        for region_hash in original_regions
+    )
+
+    assert regional_distance <= 6

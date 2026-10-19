@@ -16,7 +16,7 @@ from app.processing import (
     create_thumbnail,
     extract_metadata,
     visual_color_fingerprint,
-    visual_fingerprints,
+    visual_analysis_fingerprints,
 )
 from app.db import Base
 from app.models import (
@@ -26,6 +26,7 @@ from app.models import (
     InboxScan,
     Photo,
     PhotoFingerprint,
+    PhotoVisualBucket,
     ScanExclusion,
     ScanItem,
     Source,
@@ -123,7 +124,7 @@ def test_inbox_scan_classifies_exact_unmatched_and_damaged_files(
     def analyze_with_mock_cr2(path: Path, destination: Path):
         if path.suffix.lower() == ".cr2":
             create_thumbnail(original, destination)
-            return extract_metadata(original), *visual_fingerprints(original)
+            return extract_metadata(original), *visual_analysis_fingerprints(original)
         return analyze_regular_photo(path, destination)
 
     monkeypatch.setattr(tasks, "analyze_photo", analyze_with_mock_cr2)
@@ -131,6 +132,15 @@ def test_inbox_scan_classifies_exact_unmatched_and_damaged_files(
         source.transpose(Image.Transpose.ROTATE_90).resize(
             (180, 240), Image.Resampling.LANCZOS
         ).save(inbox_root / "rotated-resized.jpg", quality=78)
+        crop_width = round(source.width * 0.55)
+        crop_height = round(source.height * 0.55)
+        left = (source.width - crop_width) // 2
+        top = (source.height - crop_height) // 2
+        source.crop((left, top, left + crop_width, top + crop_height)).transpose(
+            Image.Transpose.ROTATE_90
+        ).resize((120, 180), Image.Resampling.LANCZOS).save(
+            inbox_root / "cropped-copy.webp", format="WEBP", quality=72
+        )
         ImageOps.colorize(
             source.convert("L"),
             black="#4f0000",
@@ -177,7 +187,7 @@ def test_inbox_scan_classifies_exact_unmatched_and_damaged_files(
         }
         assert scan.status == "completed"
         assert (scan.total_items, scan.exact_matches, scan.unmatched, scan.damaged) == (
-            6,
+            7,
             2,
             2,
             1,
@@ -188,6 +198,7 @@ def test_inbox_scan_classifies_exact_unmatched_and_damaged_files(
         assert items["color-lookalike.jpg"].status == "unmatched"
         assert items["broken.jpg"].status == "damaged"
         assert items["rotated-resized.jpg"].status == "possible_match"
+        assert items["cropped-copy.webp"].status == "possible_match"
         assert db.scalar(select(PhotoFingerprint).where(PhotoFingerprint.photo_id == photo.id))
         assert db.scalar(
             select(InboxMatch).where(InboxMatch.inbox_item_id == items["copy.jpg"].id)
@@ -205,6 +216,14 @@ def test_inbox_scan_classifies_exact_unmatched_and_damaged_files(
         assert visual_match.photo_id == photo.id
         assert visual_match.match_type == "visual"
         assert visual_match.distance <= 3
+        cropped_match = db.scalar(
+            select(InboxMatch).where(
+                InboxMatch.inbox_item_id == items["cropped-copy.webp"].id
+            )
+        )
+        assert cropped_match.photo_id == photo.id
+        assert cropped_match.match_type == "visual"
+        assert cropped_match.distance <= 6
 
     tasks.process_inbox_item.run(str(copy_item_id), str(scan_id))
     with test_session() as db:
@@ -213,7 +232,7 @@ def test_inbox_scan_classifies_exact_unmatched_and_damaged_files(
             db.scalars(
                 select(InboxItem).where(InboxItem.scan_id == scan_id)
             ).all()
-        ) == 6
+        ) == 7
 
     assert any(
         update.get("current_path", "").startswith(str(inbox_root))
@@ -226,9 +245,9 @@ def test_inbox_scan_classifies_exact_unmatched_and_damaged_files(
         and update["inbox_catalog_photos_checked"] == 1
     )
     assert catalog_progress["inbox_catalog_photos_total"] == 1
-    assert progress_updates[-1]["inbox_items_checked"] == 6
+    assert progress_updates[-1]["inbox_items_checked"] == 7
     assert progress_updates[-1]["inbox_exact_matches"] == 2
-    assert progress_updates[-1]["inbox_possible_matches"] == 1
+    assert progress_updates[-1]["inbox_possible_matches"] == 2
     assert progress_updates[-1]["inbox_unmatched"] == 2
     assert progress_updates[-1]["inbox_damaged"] == 1
 
@@ -239,8 +258,9 @@ def test_inbox_scan_classifies_exact_unmatched_and_damaged_files(
     assert result["rotated-resized.jpg"]["visual_matches"][0]["distance"] <= 3
     assert result["copy.jpg"]["matches"][0]["file_path"] == str(original)
     assert result["copy.CR2"]["matches"][0]["file_path"] == str(original)
-    assert response.json()["scan"]["possible_matches"] == 1
+    assert response.json()["scan"]["possible_matches"] == 2
     assert result["new.jpg"]["visual_matches"] == []
+    assert result["cropped-copy.webp"]["visual_matches"][0]["photo"]["file_path"] == str(original)
     assert result["copy.jpg"]["thumbnail_available"] is True
     thumbnail = client.get(f"/api/inbox/items/{result['copy.jpg']['id']}/thumbnail")
     assert thumbnail.status_code == 200
@@ -248,7 +268,7 @@ def test_inbox_scan_classifies_exact_unmatched_and_damaged_files(
     assert inbox_copy.read_bytes() == inbox_copy_bytes
 
 
-def test_inbox_fingerprint_preparation_refreshes_legacy_color_hash(inbox_client) -> None:
+def test_inbox_fingerprint_preparation_refreshes_legacy_visual_hashes(inbox_client) -> None:
     _, test_session, photo_root, _ = inbox_client
     original = photo_root / "legacy.jpg"
     _visual_fixture().save(original)
@@ -294,6 +314,8 @@ def test_inbox_fingerprint_preparation_refreshes_legacy_color_hash(inbox_client)
         fingerprint = db.get(PhotoFingerprint, photo_id)
         assert fingerprint.visual_hash != old_hash
         assert fingerprint.visual_color_hash == visual_color_fingerprint(original)
+        assert fingerprint.visual_region_hashes is not None
+        assert db.query(PhotoVisualBucket).filter_by(photo_id=photo_id).count() > 32
         assert fingerprint.sha256 == "a" * 64
 
 

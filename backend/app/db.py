@@ -39,8 +39,10 @@ def ensure_visual_fingerprint_columns(bind: Engine) -> None:
     columns_to_add = (
         ("photo_fingerprints", "visual_hash", "VARCHAR(135)"),
         ("photo_fingerprints", "visual_color_hash", "VARCHAR(48)"),
+        ("photo_fingerprints", "visual_region_hashes", "TEXT"),
         ("inbox_items", "visual_hash", "VARCHAR(135)"),
         ("inbox_items", "visual_color_hash", "VARCHAR(48)"),
+        ("inbox_items", "visual_region_hashes", "TEXT"),
         ("inbox_matches", "distance", "INTEGER"),
     )
     for table_name, column_name, column_type in columns_to_add:

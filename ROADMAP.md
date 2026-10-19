@@ -42,6 +42,11 @@ This document tracks completed and planned work. Checked items are complete. See
   - Persist the additional fingerprint and refresh it for existing catalog photos during Inbox fingerprint preparation; keep exact SHA-256 matches unchanged.
   - Ensure the secondary check is invariant to image rotation and resizing, and add tests that retain a rotated/resized true match while rejecting a structurally similar but color-dissimilar image.
   - Document the tradeoff that monochrome, recolored, or strongly color-shifted copies may be less likely to appear; preserve the manual-review-only behavior.
+- [x] Improve Inbox duplicate matching for cropped copies:
+  - Keep whole-image visual fingerprints and add indexed overlapping, multi-scale regional perceptual fingerprints for catalog and Inbox images.
+  - Match regional candidates to support same-photo duplicates that have been cropped, resized, rotated, or re-encoded into another supported format; do not require global color-histogram similarity to accept crop candidates.
+  - Refresh missing regional fingerprints for existing catalog photos during Inbox fingerprint preparation; leave exact SHA-256 matching unchanged and keep visual matches as manual-review suggestions.
+  - Test several crop sizes, crop combined with rotation/resizing/re-encoding, unrelated images, index lookup, and migration/refresh of existing catalog fingerprints. Document expected storage/compute overhead and that very tight crops may remain difficult.
 - [ ] Add integration coverage for rescans, inaccessible sources, missing-and-returning originals, empty-scan confirmation, queue recovery, and worker pause behavior.
 - [x] Support Canon CR2 RAW photos in Library and Inbox:
   - Add `.cr2` to the centralized supported-format handling so scans catalog CR2 files instead of only listing them as unsupported.

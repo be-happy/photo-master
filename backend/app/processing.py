@@ -1,5 +1,6 @@
 from datetime import datetime
 from io import BytesIO
+from math import sqrt
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +15,8 @@ SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".heic", ".cr2"}
 _HASH_SIZE = 64
 _HASH_BANDS = 4
 _HASH_BAND_BITS = _HASH_SIZE // _HASH_BANDS
+_REGION_HASH_BANDS = 8
+_REGION_HASH_BAND_BITS = _HASH_SIZE // _REGION_HASH_BANDS
 _VISUAL_ORIENTATIONS = (
     None,
     Image.Transpose.ROTATE_90,
@@ -207,6 +210,39 @@ def _visual_fingerprint(image: Image.Image) -> str:
     return ":".join(f"{value:016x}" for value in hashes)
 
 
+def _visual_region_fingerprints(image: Image.Image) -> list[str]:
+    image = ImageOps.exif_transpose(image).convert("L")
+    image.thumbnail((512, 512), Image.Resampling.LANCZOS)
+    width, height = image.size
+    image_aspect = width / height
+    aspect_ratios = {
+        round(ratio, 4)
+        for ratio in (image_aspect, 1, 4 / 3, 3 / 2, 16 / 9, 3 / 4, 2 / 3, 9 / 16)
+    }
+    fingerprints: set[str] = set()
+    for aspect in aspect_ratios:
+        for area_fraction in (0.30, 0.35, 0.55, 0.75):
+            width_fraction = sqrt(area_fraction * aspect / image_aspect)
+            height_fraction = sqrt(area_fraction * image_aspect / aspect)
+            if width_fraction > 1 or height_fraction > 1:
+                continue
+            region_width = round(width * width_fraction)
+            region_height = round(height * height_fraction)
+            if region_width < 32 or region_height < 32:
+                continue
+            max_x = width - region_width
+            max_y = height - region_height
+            for x_fraction in (0, 0.5, 1):
+                for y_fraction in (0, 0.5, 1):
+                    left = round(max_x * x_fraction)
+                    top = round(max_y * y_fraction)
+                    region = image.crop(
+                        (left, top, left + region_width, top + region_height)
+                    )
+                    fingerprints.add(min(_visual_fingerprint(region).split(":")))
+    return sorted(fingerprints)
+
+
 def _visual_color_fingerprint(image: Image.Image) -> str:
     if "A" in image.getbands() or "transparency" in image.info:
         rgba = image.convert("RGBA")
@@ -229,12 +265,13 @@ def _visual_color_fingerprint(image: Image.Image) -> str:
 
 def analyze_photo(
     source: Path, destination: Path
-) -> tuple[dict[str, Any], str, str]:
+) -> tuple[dict[str, Any], str, str, list[str]]:
     image, metadata = _source_image_and_metadata(source)
     try:
         visual_hash, color_hash = _visual_fingerprints(image)
+        region_hashes = _visual_region_fingerprints(image)
         _save_thumbnail(image, destination)
-        return metadata, visual_hash, color_hash
+        return metadata, visual_hash, color_hash, region_hashes
     finally:
         image.close()
 
@@ -263,6 +300,15 @@ def visual_fingerprints(path: Path) -> tuple[str, str]:
     image, _ = _source_image_and_metadata(path)
     try:
         return _visual_fingerprints(image)
+    finally:
+        image.close()
+
+
+def visual_analysis_fingerprints(path: Path) -> tuple[str, str, list[str]]:
+    image, _ = _source_image_and_metadata(path)
+    try:
+        visual_hash, color_hash = _visual_fingerprints(image)
+        return visual_hash, color_hash, _visual_region_fingerprints(image)
     finally:
         image.close()
 
@@ -304,6 +350,23 @@ def visual_hash_bands(value: str) -> tuple[tuple[int, int], ...]:
                 for variant in value.split(":")
                 for fingerprint in (int(variant, 16),)
                 for band in range(_HASH_BANDS)
+            }
+        )
+    )
+
+
+def visual_region_bands(value: str) -> tuple[tuple[int, int], ...]:
+    mask = (1 << _REGION_HASH_BAND_BITS) - 1
+    return tuple(
+        sorted(
+            {
+                (
+                    _HASH_BANDS + band,
+                    (fingerprint >> (band * _REGION_HASH_BAND_BITS)) & mask,
+                )
+                for variant in value.split(":")
+                for fingerprint in (int(variant, 16),)
+                for band in range(_REGION_HASH_BANDS)
             }
         )
     )

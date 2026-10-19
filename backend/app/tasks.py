@@ -1,4 +1,5 @@
 import hashlib
+import json
 import logging
 import os
 import stat as stat_module
@@ -34,9 +35,10 @@ from app.models import (
 from app.processing import (
     SUPPORTED_EXTENSIONS,
     analyze_photo,
-    visual_fingerprints,
+    visual_analysis_fingerprints,
     visual_hash_bands,
     visual_hash_distance,
+    visual_region_bands,
     visual_color_similarity,
 )
 
@@ -172,18 +174,45 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _index_visual_fingerprint(db, photo_id: UUID, value: str) -> None:
+def _index_visual_fingerprint(
+    db, photo_id: UUID, value: str, region_hashes: list[str] | None = None
+) -> None:
     db.execute(delete(PhotoVisualBucket).where(PhotoVisualBucket.photo_id == photo_id))
+    buckets = set(visual_hash_bands(value)) | set(visual_region_bands(value))
+    for fingerprint in region_hashes or []:
+        buckets.update(visual_region_bands(fingerprint))
     db.add_all(
         PhotoVisualBucket(photo_id=photo_id, band=band, value=bucket)
-        for band, bucket in visual_hash_bands(value)
+        for band, bucket in buckets
     )
 
 
-def _visual_candidates(db, value: str, color_value: str) -> list[tuple[Photo, int]]:
+def _decode_region_hashes(value: str | None) -> list[str]:
+    if value is None:
+        return []
+    hashes = json.loads(value)
+    if not isinstance(hashes, list) or not all(
+        isinstance(fingerprint, str) and len(fingerprint) == 16
+        for fingerprint in hashes
+    ):
+        raise ValueError("Stored regional visual fingerprints are malformed")
+    return hashes
+
+
+def _visual_candidates(
+    db,
+    value: str,
+    color_value: str,
+    region_hashes: list[str] | None = None,
+) -> list[tuple[Photo, int]]:
+    query_hashes = [value, *(region_hashes or [])]
     values_by_band: dict[int, set[int]] = {}
-    for band, bucket in visual_hash_bands(value):
-        values_by_band.setdefault(band, set()).add(bucket)
+    for fingerprint in query_hashes:
+        for band, bucket in (
+            *visual_hash_bands(fingerprint),
+            *visual_region_bands(fingerprint),
+        ):
+            values_by_band.setdefault(band, set()).add(bucket)
     candidate_ids = db.scalars(
         select(PhotoVisualBucket.photo_id)
         .join(Photo, Photo.id == PhotoVisualBucket.photo_id)
@@ -202,18 +231,38 @@ def _visual_candidates(db, value: str, color_value: str) -> list[tuple[Photo, in
     if not candidate_ids:
         return []
     rows = db.execute(
-        select(Photo, PhotoFingerprint.visual_hash, PhotoFingerprint.visual_color_hash)
+        select(
+            Photo,
+            PhotoFingerprint.visual_hash,
+            PhotoFingerprint.visual_color_hash,
+            PhotoFingerprint.visual_region_hashes,
+        )
         .join(PhotoFingerprint, PhotoFingerprint.photo_id == Photo.id)
         .where(Photo.id.in_(candidate_ids))
     ).all()
     candidates = []
-    for photo, fingerprint, color_fingerprint in rows:
+    for photo, fingerprint, color_fingerprint, stored_regions in rows:
         if fingerprint is None or color_fingerprint is None:
             continue
-        distance = visual_hash_distance(value, fingerprint)
+        catalog_hashes = [fingerprint, *_decode_region_hashes(stored_regions)]
+        full_frame_distance = visual_hash_distance(value, fingerprint)
         color_similarity = visual_color_similarity(color_value, color_fingerprint)
-        if distance <= 3 and color_similarity >= _MIN_VISUAL_COLOR_SIMILARITY:
-            candidates.append((photo, distance))
+        if (
+            full_frame_distance <= 3
+            and color_similarity >= _MIN_VISUAL_COLOR_SIMILARITY
+        ):
+            candidates.append((photo, full_frame_distance))
+            continue
+        if full_frame_distance <= 3:
+            continue
+        regional_distances = [
+            visual_hash_distance(query_hash, catalog_hash)
+            for query_index, query_hash in enumerate(query_hashes)
+            for catalog_index, catalog_hash in enumerate(catalog_hashes)
+            if query_index == 0 or catalog_index == 0
+        ]
+        if regional_distances and min(regional_distances) <= 6:
+            candidates.append((photo, min(regional_distances)))
     return sorted(candidates, key=lambda candidate: (candidate[1], candidate[0].file_path))[:5]
 
 
@@ -1223,16 +1272,24 @@ def process_inbox_item(self, item_id: str, scan_id_text: str) -> None:
                     refresh_hash
                     or fingerprint.visual_hash is None
                     or fingerprint.visual_color_hash is None
+                    or fingerprint.visual_region_hashes is None
                 )
                 if refresh_hash:
                     sha256 = _sha256_file(resolved_path)
                 else:
                     sha256 = fingerprint.sha256
                 if refresh_visual:
-                    visual_hash, visual_color_hash = visual_fingerprints(resolved_path)
+                    (
+                        visual_hash,
+                        visual_color_hash,
+                        region_hashes,
+                    ) = visual_analysis_fingerprints(resolved_path)
                 else:
                     visual_hash = fingerprint.visual_hash
                     visual_color_hash = fingerprint.visual_color_hash
+                    region_hashes = _decode_region_hashes(
+                        fingerprint.visual_region_hashes
+                    )
                 final_stat = resolved_path.stat()
                 if (final_stat.st_size, final_stat.st_mtime_ns) != (
                     file_stat.st_size,
@@ -1247,6 +1304,7 @@ def process_inbox_item(self, item_id: str, scan_id_text: str) -> None:
                         sha256=sha256,
                         visual_hash=visual_hash,
                         visual_color_hash=visual_color_hash,
+                        visual_region_hashes=json.dumps(region_hashes),
                     )
                     db.add(fingerprint)
                 else:
@@ -1255,8 +1313,9 @@ def process_inbox_item(self, item_id: str, scan_id_text: str) -> None:
                     fingerprint.sha256 = sha256
                     fingerprint.visual_hash = visual_hash
                     fingerprint.visual_color_hash = visual_color_hash
+                    fingerprint.visual_region_hashes = json.dumps(region_hashes)
                 if visual_hash:
-                    _index_visual_fingerprint(db, photo_id, visual_hash)
+                    _index_visual_fingerprint(db, photo_id, visual_hash, region_hashes)
                 db.commit()
             _finish_scan_item(item_uuid)
             with SessionLocal() as db:
@@ -1332,6 +1391,7 @@ def process_inbox_item(self, item_id: str, scan_id_text: str) -> None:
                 inbox_item.sha256 = None
                 inbox_item.visual_hash = None
                 inbox_item.visual_color_hash = None
+                inbox_item.visual_region_hashes = None
                 db.execute(
                     delete(InboxMatch).where(InboxMatch.inbox_item_id == inbox_item.id)
                 )
@@ -1347,9 +1407,11 @@ def process_inbox_item(self, item_id: str, scan_id_text: str) -> None:
                         metadata,
                         inbox_item.visual_hash,
                         inbox_item.visual_color_hash,
+                        region_hashes,
                     ) = analyze_photo(
                         resolved_path, thumbnail_path
                     )
+                    inbox_item.visual_region_hashes = json.dumps(region_hashes)
                     final_stat = resolved_path.stat()
                     if (final_stat.st_size, final_stat.st_mtime_ns) != (
                         file_stat.st_size,
@@ -1368,6 +1430,7 @@ def process_inbox_item(self, item_id: str, scan_id_text: str) -> None:
                     inbox_item.thumbnail_path = None
                     inbox_item.visual_hash = None
                     inbox_item.visual_color_hash = None
+                    inbox_item.visual_region_hashes = None
                     inbox_item.status = "damaged"
                     inbox_item.error = f"Image could not be analyzed: {error}"
                     for key in (
@@ -1406,6 +1469,9 @@ def process_inbox_item(self, item_id: str, scan_id_text: str) -> None:
                                 db,
                                 inbox_item.visual_hash,
                                 inbox_item.visual_color_hash,
+                                _decode_region_hashes(
+                                    inbox_item.visual_region_hashes
+                                ),
                             )
                             if inbox_item.visual_hash and inbox_item.visual_color_hash
                             else []
@@ -1457,7 +1523,12 @@ def process_photo(self, job_id: str) -> None:
     try:
         initial_stat = photo_path.stat()
         _set_active_task_stage(job_id, self, "Reading metadata and generating preview")
-        metadata, visual_hash, visual_color_hash = analyze_photo(
+        (
+            metadata,
+            visual_hash,
+            visual_color_hash,
+            region_hashes,
+        ) = analyze_photo(
             photo_path, thumbnail_path
         )
         sha256 = _sha256_file(photo_path)
@@ -1514,6 +1585,7 @@ def process_photo(self, job_id: str) -> None:
                 sha256=sha256,
                 visual_hash=visual_hash,
                 visual_color_hash=visual_color_hash,
+                visual_region_hashes=json.dumps(region_hashes),
             )
             db.add(fingerprint)
         else:
@@ -1522,7 +1594,8 @@ def process_photo(self, job_id: str) -> None:
             fingerprint.sha256 = sha256
             fingerprint.visual_hash = visual_hash
             fingerprint.visual_color_hash = visual_color_hash
-        _index_visual_fingerprint(db, photo_id, visual_hash)
+            fingerprint.visual_region_hashes = json.dumps(region_hashes)
+        _index_visual_fingerprint(db, photo_id, visual_hash, region_hashes)
         photo.thumbnail_path = str(thumbnail_path)
         photo.processing_status = "complete"
         photo.processing_error = None

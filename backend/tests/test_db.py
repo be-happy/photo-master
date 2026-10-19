@@ -55,6 +55,7 @@ def test_startup_columns_are_added_to_existing_tables() -> None:
         columns = {column["name"] for column in inspect(engine).get_columns(table_name)}
         assert "visual_hash" in columns
         assert "visual_color_hash" in columns
+        assert "visual_region_hashes" in columns
     match_columns = {
         column["name"] for column in inspect(engine).get_columns("inbox_matches")
     }
