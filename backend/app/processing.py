@@ -32,7 +32,10 @@ _VISUAL_ORIENTATIONS = (
 def _gps_coordinate(value: Any, reference: str) -> float | None:
     if not value or not reference:
         return None
-    degrees, minutes, seconds = (float(part) for part in value)
+    try:
+        degrees, minutes, seconds = (float(part) for part in value)
+    except (TypeError, ValueError, ZeroDivisionError):
+        return None
     coordinate = degrees + minutes / 60 + seconds / 3600
     return -coordinate if reference in {"S", "W"} else coordinate
 

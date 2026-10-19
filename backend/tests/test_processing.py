@@ -198,6 +198,7 @@ def test_gps_coordinate_applies_southern_and_western_signs() -> None:
     assert _gps_coordinate((10, 30, 0), "N") == 10.5
     assert _gps_coordinate((10, 30, 0), "W") == -10.5
     assert _gps_coordinate(None, "N") is None
+    assert _gps_coordinate((Ratio(10, 1), Ratio(30, 0), Ratio(0, 1)), "N") is None
 
 
 @pytest.mark.parametrize(
