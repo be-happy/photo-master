@@ -32,6 +32,7 @@ from app.models import (
     UnsupportedFile,
     utc_now,
 )
+from app.previews import inbox_preview_path, library_preview_path
 from app.processing import (
     SUPPORTED_EXTENSIONS,
     analyze_photo,
@@ -980,7 +981,9 @@ def process_library_item(self, item_id: str, scan_id: str) -> None:
                     or photo.file_size != file_stat.st_size
                     or photo.modified_at != modified_at
                     or not photo.thumbnail_path
-                    or not Path(photo.thumbnail_path).is_file()
+                    or not library_preview_path(
+                        settings.preview_root, photo.id
+                    ).is_file()
                 )
                 photo.file_name = path.name
                 photo.file_size = file_stat.st_size
@@ -1395,8 +1398,8 @@ def process_inbox_item(self, item_id: str, scan_id_text: str) -> None:
                 db.execute(
                     delete(InboxMatch).where(InboxMatch.inbox_item_id == inbox_item.id)
                 )
-                thumbnail_path = (
-                    settings.preview_root / "inbox" / f"{inbox_item.id}.jpg"
+                thumbnail_path = inbox_preview_path(
+                    settings.preview_root, inbox_item.id
                 )
                 analysis_error = None
                 try:
@@ -1518,7 +1521,7 @@ def process_photo(self, job_id: str) -> None:
         db.commit()
         photo_id = photo.id
         photo_path = Path(photo.file_path)
-        thumbnail_path = settings.preview_root / f"{photo.id}.jpg"
+        thumbnail_path = library_preview_path(settings.preview_root, photo.id)
 
     try:
         initial_stat = photo_path.stat()

@@ -55,11 +55,12 @@ This document tracks completed and planned work. Checked items are complete. See
   - Surface corrupt or unreadable CR2 files through existing photo/Inbox issue reporting without failing the scan.
   - Add required native/runtime dependencies to the API, worker, and test images; cover format detection, metadata, preview/fingerprint generation, unreadable files, and Inbox matching with tests. Document supported CR2 behavior and rendering/resource tradeoffs.
   - Keep other RAW formats out of scope until CR2 behavior is validated.
-- [ ] Shard Library and Inbox thumbnail files into UUID-prefix subdirectories to avoid flat directories for large catalogs:
+- [x] Shard Library and Inbox thumbnail files into UUID-prefix subdirectories to avoid flat directories for large catalogs:
   - Store Library previews under `previews/{first-two-UUID-hex}/{UUID}.jpg` and Inbox previews under `previews/inbox/{first-two-UUID-hex}/{UUID}.jpg`.
   - Centralize preview path construction and update preview writers, API readers, missing-preview detection, and interrupted-job recovery checks; keep API URLs and original-file handling unchanged.
-  - Continue serving existing flat-path previews through a compatibility fallback. New and regenerated previews use sharded paths; eagerly move and rebuild the existing cache.
-  - Add backend tests for sharded paths, serving legacy flat previews, preview availability checks, and both Library and Inbox writers.
+  - Eagerly and idempotently move existing flat Library and Inbox preview JPEGs to their sharded paths without regenerating them from originals; do not overwrite existing files, and report migration collisions or filesystem errors explicitly.
+  - Update persisted preview paths during migration. New and regenerated previews use sharded paths; original files remain untouched.
+  - Add backend tests for migration of existing Library and Inbox previews, collision/error handling, sharded path construction, preview availability checks, and both Library and Inbox writers.
 - [x] Add a reviewed-inbox action to move the incoming file to `data/trash` while leaving matched library originals untouched; preserve relative paths, prevent overwrites, record actions, and support restore.
 - [x] Add a remembered skip-confirmation option and contextual Ctrl+X/Cmd+X shortcut for moving the open reviewed inbox candidate to Trash.
 - [x] Add a bulk action to move all damaged Inbox files to `data/trash/damaged/`:

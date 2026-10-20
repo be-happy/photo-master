@@ -20,6 +20,7 @@ from app.models import (
     Source,
     UnsupportedFile,
 )
+from app.previews import library_preview_path
 
 
 @pytest.fixture
@@ -672,7 +673,16 @@ def test_empty_external_bind_path_is_partial_and_preserves_external_records(
     tasks.process_photo.run(queued_jobs[0])
 
     with test_session() as db:
-        assert db.get(Photo, external_photo_id).availability == "available"
+        external_photo = db.query(Photo).filter_by(
+            file_path=str(photo_root / "reachable.jpg")
+        ).one()
+        assert external_photo.availability == "available"
+        assert external_photo.thumbnail_path == str(
+            library_preview_path(tasks.settings.preview_root, external_photo.id)
+        )
+        assert library_preview_path(
+            tasks.settings.preview_root, external_photo.id
+        ).is_file()
         scan = db.get(Scan, scan_id)
         assert scan.status == "partial"
         assert scan.jobs_finished == scan.jobs_total == 1

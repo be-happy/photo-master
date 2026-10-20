@@ -12,6 +12,7 @@ from sqlalchemy.pool import StaticPool
 from app import main, tasks
 from app.db import Base
 from app.models import Photo, PhotoFingerprint, PhotoJob, Scan, ScanItem, Source
+from app.previews import library_preview_path
 
 
 @pytest.fixture
@@ -57,6 +58,43 @@ def test_confirm_empty_scan_marks_unseen_photo_missing(test_client) -> None:
     assert response.json()["status"] == "completed"
     with test_session() as db:
         assert db.scalar(select(Photo).where(Photo.id == photo_id)).availability == "missing"
+
+
+def test_api_startup_migrates_flat_library_preview_and_keeps_thumbnail_url(
+    test_client, monkeypatch, tmp_path
+) -> None:
+    _, test_session = test_client
+    preview_root = tmp_path / "previews"
+    preview_root.mkdir()
+    monkeypatch.setattr(main.settings, "preview_root", preview_root)
+    with test_session() as db:
+        source = Source(root_path="/photos")
+        db.add(source)
+        db.flush()
+        photo = Photo(
+            source_id=source.id,
+            file_path="/photos/photo.jpg",
+            file_name="photo.jpg",
+        )
+        db.add(photo)
+        db.flush()
+        photo.thumbnail_path = str(preview_root / f"{photo.id}.jpg")
+        db.commit()
+        photo_id = photo.id
+
+    legacy_path = preview_root / f"{photo_id}.jpg"
+    legacy_path.write_bytes(b"cached jpeg")
+    with TestClient(main.app) as restarted_client:
+        assert not legacy_path.exists()
+        assert library_preview_path(preview_root, photo_id).read_bytes() == b"cached jpeg"
+        with test_session() as db:
+            assert db.get(Photo, photo_id).thumbnail_path == str(
+                library_preview_path(preview_root, photo_id)
+            )
+        response = restarted_client.get(f"/api/photos/{photo_id}/thumbnail")
+
+    assert response.status_code == 200
+    assert response.content == b"cached jpeg"
 
 
 def test_stale_library_scan_is_reported_and_can_be_recovered(
@@ -460,7 +498,8 @@ def test_library_preview_issues_reports_retry_state_and_paginates(
         db.add_all([active_job, queued_job])
         db.commit()
         active_job_id = str(active_job.id)
-        (preview_root / f"{healthy.id}.jpg").write_bytes(b"valid cache entry")
+        library_preview_path(preview_root, healthy.id).parent.mkdir()
+        library_preview_path(preview_root, healthy.id).write_bytes(b"valid cache entry")
 
     class ActiveTaskRedis:
         def scan_iter(self, pattern):
@@ -781,7 +820,8 @@ def test_recover_processing_jobs_reuses_verified_results_and_queues_incomplete(
             sha256="a" * 64,
         )
         db.add(fingerprint)
-        (preview_root / f"{verified_photo.id}.jpg").write_bytes(b"preview")
+        library_preview_path(preview_root, verified_photo.id).parent.mkdir()
+        library_preview_path(preview_root, verified_photo.id).write_bytes(b"preview")
         db.commit()
         scan_id = scan.id
         active_job_id = str(active_job.id)

@@ -39,7 +39,7 @@ Original files remain in their existing folders. The catalog and generated previ
 - **Core processor/workers:** scan traversal, durable per-file item work, metadata extraction, preview generation, exact content hashing, visual fingerprints with indexed candidate lookup, and catalog updates. Process one library photo per job so workers can pause between photos.
 - **Database:** durable photo metadata, source state, scan-item/photo-job state, and worker control state.
 - **Queue:** Redis/Celery persists pending traversal, item, and photo-processing work so it survives service restarts.
-- **File access and persistence:** mount `./data/photos` read-only. The API can move reviewed inbox files between `./data/inbox` and `./data/trash`; the worker sees inbox read-only. Store generated thumbnails and cache files under `./data/cache`, PostgreSQL data under `./data/postgres`, and Redis data under `./data/redis`. These are host folders, independent of Docker-managed volumes.
+- **File access and persistence:** mount `./data/photos` read-only. The API can move reviewed inbox files between `./data/inbox` and `./data/trash`; the worker sees inbox read-only. Store Library previews under `previews/{UUID-prefix}/{UUID}.jpg` and Inbox previews under `previews/inbox/{UUID-prefix}/{UUID}.jpg` within `./data/cache`. The API has write access to the cache to migrate existing flat preview files at startup into this layout without regenerating them from originals; migration never overwrites a destination and reports collisions or filesystem errors. API thumbnail URLs remain unchanged. PostgreSQL data lives under `./data/postgres`, and Redis data under `./data/redis`. These are host folders, independent of Docker-managed volumes.
 
 ### Selected implementation stack
 

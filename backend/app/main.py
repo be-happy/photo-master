@@ -34,6 +34,7 @@ from app.models import (
     UnsupportedFile,
     utc_now,
 )
+from app.previews import inbox_preview_path, library_preview_path, migrate_flat_previews
 from app.schemas import (
     DamagedTrashFileResult,
     DamagedTrashResult,
@@ -69,6 +70,7 @@ control_redis = Redis.from_url(settings.control_redis_url, decode_responses=True
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     init_db()
+    migrate_flat_previews(SessionLocal, settings.preview_root)
     yield
 
 
@@ -964,7 +966,8 @@ def inbox_items(
                     status=item.status,
                     error=item.error,
                     thumbnail_available=bool(
-                        item.thumbnail_path and Path(item.thumbnail_path).is_file()
+                        item.thumbnail_path
+                        and inbox_preview_path(settings.preview_root, item.id).is_file()
                     ),
                     captured_at=item.captured_at,
                     camera_make=item.camera_make,
@@ -1145,7 +1148,7 @@ def inbox_thumbnail(item_id: UUID) -> FileResponse:
         item = db.get(InboxItem, item_id)
         if item is None or not item.thumbnail_path:
             raise HTTPException(status_code=404, detail="Inbox preview is not available")
-    path = settings.preview_root / "inbox" / f"{item_id}.jpg"
+    path = inbox_preview_path(settings.preview_root, item_id)
     if not path.is_file():
         raise HTTPException(status_code=404, detail="Inbox preview is not available")
     return FileResponse(path, media_type="image/jpeg")
@@ -1430,7 +1433,7 @@ def _preview_issue_rows(db, active_task_ids: set[str]) -> list[PreviewIssue]:
         ).order_by(Photo.file_path, Photo.id)
     ).yield_per(2000)
     for photo_id, file_name, file_path, processing_status, processing_error in photos:
-        preview_path = settings.preview_root / f"{photo_id}.jpg"
+        preview_path = library_preview_path(settings.preview_root, photo_id)
         if processing_status == "complete" and preview_path.is_file():
             continue
 
@@ -1713,7 +1716,7 @@ def recover_processing_photo_jobs() -> PhotoJobRecoveryResult:
                 continue
 
             fingerprint = db.get(PhotoFingerprint, photo_id)
-            preview_path = settings.preview_root / f"{photo_id}.jpg"
+            preview_path = library_preview_path(settings.preview_root, photo_id)
             has_verified_result = (
                 photo.processing_status == "complete"
                 and preview_path.is_file()
@@ -2012,7 +2015,7 @@ def photo_thumbnail(photo_id: UUID) -> FileResponse:
             raise HTTPException(status_code=404, detail="Photo not found")
         if not photo.thumbnail_path:
             raise HTTPException(status_code=404, detail="Preview is not available")
-    path = settings.preview_root / f"{photo_id}.jpg"
+    path = library_preview_path(settings.preview_root, photo_id)
     if not path.is_file():
         raise HTTPException(status_code=404, detail="Preview is not available")
     return FileResponse(path, media_type="image/jpeg")

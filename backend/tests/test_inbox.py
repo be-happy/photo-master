@@ -32,6 +32,7 @@ from app.models import (
     Source,
     UnsupportedFile,
 )
+from app.previews import inbox_preview_path
 
 
 def _visual_fixture(color: str = "#ddd8c8") -> Image.Image:
@@ -264,6 +265,12 @@ def test_inbox_scan_classifies_exact_unmatched_and_damaged_files(
     assert result["copy.jpg"]["thumbnail_available"] is True
     thumbnail = client.get(f"/api/inbox/items/{result['copy.jpg']['id']}/thumbnail")
     assert thumbnail.status_code == 200
+    item_id = UUID(result["copy.jpg"]["id"])
+    with test_session() as db:
+        assert db.get(InboxItem, item_id).thumbnail_path == str(
+            inbox_preview_path(main.settings.preview_root, item_id)
+        )
+    assert inbox_preview_path(main.settings.preview_root, item_id).is_file()
     assert original.read_bytes() == original_bytes
     assert inbox_copy.read_bytes() == inbox_copy_bytes
 
