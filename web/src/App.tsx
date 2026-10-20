@@ -2247,7 +2247,7 @@ function App() {
                     onClick={() => void moveDamagedInboxItemsToTrash()}
                     disabled={busy}
                   >
-                    Move all to Trash/Damaged
+                    Damaged to Trash
                   </button>
                 )}
                 {inboxFilterStatus && (
