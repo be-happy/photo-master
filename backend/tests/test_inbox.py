@@ -1,3 +1,4 @@
+import json
 from datetime import timedelta
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -32,7 +33,7 @@ from app.models import (
     Source,
     UnsupportedFile,
 )
-from app.previews import inbox_preview_path
+from app.previews import inbox_preview_path, library_preview_path
 
 
 def _visual_fixture(color: str = "#ddd8c8") -> Image.Image:
@@ -322,6 +323,50 @@ def test_inbox_fingerprint_preparation_refreshes_legacy_visual_hashes(inbox_clie
         assert fingerprint.visual_region_hashes is not None
         assert db.query(PhotoVisualBucket).filter_by(photo_id=photo_id).count() > 32
         assert fingerprint.sha256 == "a" * 64
+
+
+def test_inbox_preparation_backfills_missing_photo_from_reachable_original(
+    inbox_client,
+) -> None:
+    _, test_session, photo_root, inbox_root = inbox_client
+    original = photo_root / "restored-original.jpg"
+    _visual_fixture().save(original, quality=95)
+    with Image.open(original) as source_image:
+        source_image.transpose(Image.Transpose.ROTATE_90).resize(
+            (180, 240), Image.Resampling.LANCZOS
+        ).save(inbox_root / "rotated-copy.jpg", quality=78)
+
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        db.add(source)
+        db.flush()
+        photo = Photo(
+            source_id=source.id,
+            file_path=str(original),
+            file_name=original.name,
+            availability="missing",
+        )
+        scan = InboxScan(status="queued")
+        db.add_all([photo, scan])
+        db.commit()
+        photo_id = photo.id
+        scan_id = scan.id
+
+    tasks.scan_inbox.run(str(scan_id))
+
+    with test_session() as db:
+        fingerprint = db.get(PhotoFingerprint, photo_id)
+        item = db.scalar(select(InboxItem).where(InboxItem.scan_id == scan_id))
+        match = db.scalar(
+            select(InboxMatch).where(InboxMatch.inbox_item_id == item.id)
+        )
+        assert fingerprint is not None
+        assert fingerprint.sha256 == tasks._sha256_file(original)
+        assert fingerprint.visual_hash == visual_analysis_fingerprints(original)[0]
+        assert item.status == "possible_match"
+        assert match.photo_id == photo_id
+        assert match.match_type == "visual"
+        assert db.get(Photo, photo_id).availability == "missing"
 
 
 def test_inbox_file_item_waits_for_catalog_fingerprints(inbox_client, monkeypatch) -> None:
@@ -775,6 +820,93 @@ def test_visual_candidates_are_ranked_by_hash_distance(
 
     assert [photo.file_name for photo, _ in candidates] == ["nearer.jpg", "nearest.jpg"]
     assert [distance for _, distance in candidates] == [0, 1]
+
+
+def test_missing_catalog_photo_uses_persisted_original_fingerprint_and_preview(
+    inbox_client, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _, test_session, photo_root, _ = inbox_client
+    original = photo_root / "missing-original.jpg"
+    _visual_fixture().save(original, quality=95)
+    visual_hash, color_hash, region_hashes = visual_analysis_fingerprints(original)
+    preview_path: Path
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        db.add(source)
+        db.flush()
+        photo = Photo(
+            source_id=source.id,
+            file_path=str(original),
+            file_name=original.name,
+            availability="missing",
+        )
+        db.add(photo)
+        db.flush()
+        preview_path = library_preview_path(tasks.settings.preview_root, photo.id)
+        create_thumbnail(original, preview_path)
+        fingerprint = PhotoFingerprint(
+            photo_id=photo.id,
+            file_size=original.stat().st_size,
+            modified_ns=original.stat().st_mtime_ns,
+            sha256="a" * 64,
+            visual_hash=visual_hash,
+            visual_color_hash=color_hash,
+            visual_region_hashes=json.dumps(region_hashes),
+        )
+        db.add(fingerprint)
+        tasks._index_visual_fingerprint(db, photo.id, visual_hash, region_hashes)
+        db.commit()
+        photo_id = photo.id
+    original.unlink()
+
+    verification_paths = []
+
+    def verify(_query: Path, catalog_path: Path) -> bool:
+        verification_paths.append(catalog_path)
+        if catalog_path == original:
+            raise FileNotFoundError(original)
+        return catalog_path == preview_path
+
+    monkeypatch.setattr(tasks, "images_are_geometric_matches", verify)
+    with test_session() as db:
+        candidates = tasks._visual_candidates(
+            db,
+            visual_hash,
+            color_hash,
+            region_hashes,
+            tmp_path / "query.jpg",
+        )
+
+    assert [photo.id for photo, _ in candidates] == [photo_id]
+    assert verification_paths == [original, preview_path]
+
+
+def test_missing_catalog_photo_without_original_fingerprint_is_not_suggested(
+    inbox_client, tmp_path: Path
+) -> None:
+    _, test_session, photo_root, _ = inbox_client
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        db.add(source)
+        db.flush()
+        photo = Photo(
+            source_id=source.id,
+            file_path=str(photo_root / "missing-original.jpg"),
+            file_name="missing-original.jpg",
+            availability="missing",
+        )
+        db.add(photo)
+        db.commit()
+
+        candidates = tasks._visual_candidates(
+            db,
+            ":".join(["1122334455667788"] * 8),
+            "ff" * 24,
+            [],
+            tmp_path / "query.jpg",
+        )
+
+    assert candidates == []
 
 
 def test_regional_visual_matches_need_two_distinct_close_regions() -> None:

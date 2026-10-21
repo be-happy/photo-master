@@ -57,6 +57,11 @@ This document tracks completed and planned work. Checked items are complete. See
   - Apply verification to both whole-frame and crop-derived visual candidates while leaving exact SHA-256 matching unchanged and keeping possible matches review-only.
   - Reject all four user-reported false-positive Inbox examples against their suggested catalog photos; use generated fixtures for committed regression tests and do not add personal photo files to the repository.
   - Cover true resized, rotated, cropped, and re-encoded copies as well as unrelated pairs sharing similar local patches; document dependency, processing/storage costs, and reduced recall for low-detail or very tight crops.
+- [x] Keep original-derived visual fingerprints searchable when Library originals are unavailable:
+  - Generate and persist visual fingerprints from Library originals whenever they are readable, including backfilling legacy catalog entries during fingerprint preparation.
+  - Include missing catalog photos in visual candidate retrieval only when they already have an original-derived fingerprint; use the managed cached preview for geometric verification when the original cannot be read.
+  - Never generate visual or exact fingerprints from previews; exact SHA-256 matching remains based only on original bytes, and visual matches remain manual-review suggestions.
+  - Test that a persisted original fingerprint still finds a photo after it becomes missing, that geometric verification uses its cached preview, and that a missing photo without an original-derived fingerprint is not suggested until the original is accessible for backfill.
 - [ ] Add integration coverage for rescans, inaccessible sources, missing-and-returning originals, empty-scan confirmation, queue recovery, and worker pause behavior.
 - [x] Support Canon CR2 RAW photos in Library and Inbox:
   - Add `.cr2` to the centralized supported-format handling so scans catalog CR2 files instead of only listing them as unsupported.

@@ -13,7 +13,7 @@ from celery import Celery
 from celery.exceptions import Retry
 from celery.signals import task_postrun, task_prerun, worker_ready, worker_shutdown
 from redis import Redis
-from sqlalchemy import case, delete, func, or_, select, update
+from sqlalchemy import and_, case, delete, func, or_, select, update
 
 from app.config import get_settings
 from app.db import SessionLocal
@@ -257,7 +257,6 @@ def _visual_candidates(
         select(PhotoVisualBucket.photo_id)
         .join(Photo, Photo.id == PhotoVisualBucket.photo_id)
         .where(
-            Photo.availability == "available",
             or_(
                 *[
                     (PhotoVisualBucket.band == band)
@@ -308,14 +307,22 @@ def _visual_candidates(
     )
     verified = []
     for photo, distance in ranked_candidates[:_MAX_VISUAL_CANDIDATES_TO_VERIFY]:
+        verification_path = Path(photo.file_path)
         try:
-            if images_are_geometric_matches(query_path, Path(photo.file_path)):
+            try:
+                is_match = images_are_geometric_matches(query_path, verification_path)
+            except (OSError, ValueError, rawpy.LibRawError):
+                verification_path = library_preview_path(settings.preview_root, photo.id)
+                if not verification_path.is_file():
+                    raise
+                is_match = images_are_geometric_matches(query_path, verification_path)
+            if is_match:
                 verified.append((photo, distance))
         except (OSError, ValueError, rawpy.LibRawError) as error:
             logger.warning(
                 "Could not verify visual candidate %s against %s: %s",
                 query_path,
-                photo.file_path,
+                verification_path,
                 error,
             )
     return verified[:5]
@@ -1126,13 +1133,33 @@ def scan_inbox(self, scan_id: str) -> None:
             return
 
         try:
-            photos = db.scalars(select(Photo).where(Photo.availability == "available")).all()
+            photos = db.scalars(
+                select(Photo)
+                .outerjoin(PhotoFingerprint, PhotoFingerprint.photo_id == Photo.id)
+                .where(
+                    or_(
+                        Photo.availability == "available",
+                        and_(
+                            Photo.availability == "missing",
+                            or_(
+                                PhotoFingerprint.visual_hash.is_(None),
+                                PhotoFingerprint.visual_color_hash.is_(None),
+                                PhotoFingerprint.visual_region_hashes.is_(None),
+                            ),
+                        ),
+                    )
+                )
+            ).all()
             eligible_photos = [
                 photo
                 for photo in photos
                 if (relative := _relative_catalog_path(photo.file_path, photo_root))
                 is not None
                 and not is_excluded(relative, patterns)
+                and (
+                    photo.availability != "missing"
+                    or Path(photo.file_path).is_file()
+                )
             ]
             for index, photo in enumerate(eligible_photos, start=1):
                 _update_active_task(
