@@ -87,6 +87,8 @@ class WorkerState(BaseModel):
     paused: bool
     pending_jobs: int
     processing_jobs: int
+    queued_scan_items: int = 0
+    processing_scan_items: int = 0
     orphaned_processing_jobs: int = 0
     workers: list[WorkerInfo]
     recent_jobs: list[RecentJob]

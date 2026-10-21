@@ -11,7 +11,15 @@ from sqlalchemy.pool import StaticPool
 
 from app import main, tasks
 from app.db import Base
-from app.models import Photo, PhotoFingerprint, PhotoJob, Scan, ScanItem, Source
+from app.models import (
+    InboxScan,
+    Photo,
+    PhotoFingerprint,
+    PhotoJob,
+    Scan,
+    ScanItem,
+    Source,
+)
 from app.previews import library_preview_path
 
 
@@ -1065,6 +1073,9 @@ def test_photo_search_filters_match_library_report_buckets(
 
 def test_worker_activity_includes_worker_heartbeat_and_recent_errors(test_client, monkeypatch) -> None:
     client, test_session = test_client
+    inbox_processing_item_id = uuid4()
+    inbox_queued_item_id = uuid4()
+    inbox_stale_item_id = uuid4()
 
     class FakeRedis:
         def get(self, key):
@@ -1074,7 +1085,11 @@ def test_worker_activity_includes_worker_heartbeat_and_recent_errors(test_client
             if pattern == "workers:heartbeat:*":
                 return ["workers:heartbeat:worker-one"]
             if pattern == "workers:active:worker-one:*":
-                return [f"workers:active:worker-one:{job_id}"]
+                return [
+                    f"workers:active:worker-one:{job_id}",
+                    f"workers:active:worker-one:{inbox_processing_item_id}",
+                    f"workers:active:worker-one:{inbox_stale_item_id}",
+                ]
             return []
 
         def hgetall(self, key):
@@ -1087,6 +1102,22 @@ def test_worker_activity_includes_worker_heartbeat_and_recent_errors(test_client
                     "started_at": active_started_at.isoformat(),
                     "stage": "Generating preview",
                 }
+            if key == f"workers:active:worker-one:{inbox_processing_item_id}":
+                return {
+                    "task_name": "app.process_inbox_item",
+                    "task_id": str(inbox_processing_item_id),
+                    "scan_id": str(inbox_scan_id),
+                    "started_at": active_started_at.isoformat(),
+                    "stage": "Inspecting inbox file",
+                }
+            if key == f"workers:active:worker-one:{inbox_stale_item_id}":
+                return {
+                    "task_name": "app.process_inbox_item",
+                    "task_id": str(inbox_stale_item_id),
+                    "scan_id": str(inbox_scan_id),
+                    "started_at": active_started_at.isoformat(),
+                    "stage": "Inspecting inbox file",
+                }
             return {}
 
     monkeypatch.setattr(main, "control_redis", FakeRedis())
@@ -1095,6 +1126,8 @@ def test_worker_activity_includes_worker_heartbeat_and_recent_errors(test_client
         db.add(source)
         db.flush()
         scan = Scan(source_id=source.id, status="scanning", jobs_total=3, jobs_finished=1)
+        inbox_scan = InboxScan(status="scanning")
+        completed_inbox_scan = InboxScan(status="completed")
         photo = Photo(
             source_id=source.id,
             file_path="/photos/broken.jpg",
@@ -1109,8 +1142,48 @@ def test_worker_activity_includes_worker_heartbeat_and_recent_errors(test_client
             file_name="orphaned.jpg",
             processing_status="processing",
         )
-        db.add_all([scan, photo, orphaned_photo])
+        db.add_all([scan, inbox_scan, completed_inbox_scan, photo, orphaned_photo])
         db.flush()
+        inbox_scan_id = inbox_scan.id
+        db.add_all(
+            [
+                ScanItem(
+                    id=inbox_processing_item_id,
+                    scan_type="inbox",
+                    scan_id=inbox_scan.id,
+                    item_kind="file",
+                    relative_path="processing.jpg",
+                    file_path="/inbox/processing.jpg",
+                    status="processing",
+                ),
+                ScanItem(
+                    id=inbox_queued_item_id,
+                    scan_type="inbox",
+                    scan_id=inbox_scan.id,
+                    item_kind="file",
+                    relative_path="queued.jpg",
+                    file_path="/inbox/queued.jpg",
+                    status="queued",
+                ),
+                ScanItem(
+                    scan_type="inbox",
+                    scan_id=completed_inbox_scan.id,
+                    item_kind="file",
+                    relative_path="stale.jpg",
+                    file_path="/inbox/stale.jpg",
+                    status="queued",
+                ),
+                ScanItem(
+                    id=inbox_stale_item_id,
+                    scan_type="inbox",
+                    scan_id=inbox_scan.id,
+                    item_kind="file",
+                    relative_path="no-longer-processing.jpg",
+                    file_path="/inbox/no-longer-processing.jpg",
+                    status="queued",
+                ),
+            ]
+        )
         job = PhotoJob(
             scan_id=scan.id,
             photo_id=photo.id,
@@ -1135,8 +1208,14 @@ def test_worker_activity_includes_worker_heartbeat_and_recent_errors(test_client
     assert result["workers"][0]["name"] == "worker-one"
     assert result["workers"][0]["online"] is True
     assert result["processing_jobs"] == 2
+    assert result["queued_scan_items"] == 2
+    assert result["processing_scan_items"] == 1
     assert result["orphaned_processing_jobs"] == 1
-    active_task = result["workers"][0]["active_tasks"][0]
+    active_task = next(
+        task
+        for task in result["workers"][0]["active_tasks"]
+        if task["task_name"] == "app.process_photo"
+    )
     assert active_task["task_name"] == "app.process_photo"
     assert active_task["active_photo_path"] == "/photos/broken.jpg"
     assert active_task["active_stage"] == "Generating preview"
@@ -1146,6 +1225,13 @@ def test_worker_activity_includes_worker_heartbeat_and_recent_errors(test_client
     assert active_task["active_scan_status"] == "scanning"
     assert active_task["active_scan_jobs_finished"] == 1
     assert active_task["active_scan_jobs_total"] == 3
+    active_inbox_task = next(
+        task
+        for task in result["workers"][0]["active_tasks"]
+        if task["task_name"] == "app.process_inbox_item"
+    )
+    assert active_inbox_task["task_id"] == str(inbox_processing_item_id)
+    assert len(result["workers"][0]["active_tasks"]) == 2
     recent_photo_job = next(
         item for item in result["recent_jobs"] if item["photo_id"] == str(photo_id)
     )
@@ -1216,8 +1302,13 @@ def test_worker_task_telemetry_stage_updates_and_clears(monkeypatch) -> None:
 
 
 def test_worker_activity_reports_concurrent_tasks(test_client, monkeypatch) -> None:
-    client, _ = test_client
+    client, test_session = test_client
     started_at = datetime.now(timezone.utc).isoformat()
+    with test_session() as db:
+        inbox_scan = InboxScan(status="scanning")
+        db.add(inbox_scan)
+        db.commit()
+        inbox_scan_id = str(inbox_scan.id)
     active_tasks = {
         "workers:active:worker-one:task-1": {
             "task_id": "task-1",
@@ -1233,7 +1324,7 @@ def test_worker_activity_reports_concurrent_tasks(test_client, monkeypatch) -> N
             "task_name": "app.scan_inbox",
             "started_at": started_at,
             "stage": "Scanning inbox files",
-            "scan_id": str(uuid4()),
+            "scan_id": inbox_scan_id,
             "current_path": "/inbox/in-progress.jpg",
             "inbox_catalog_photos_checked": "125",
             "inbox_catalog_photos_total": "900",

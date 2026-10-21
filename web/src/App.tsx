@@ -42,6 +42,8 @@ type WorkerState = {
   paused: boolean;
   pending_jobs: number;
   processing_jobs: number;
+  queued_scan_items: number;
+  processing_scan_items: number;
   orphaned_processing_jobs: number;
   workers: {
     name: string;
@@ -484,6 +486,8 @@ function App() {
     paused: false,
     pending_jobs: 0,
     processing_jobs: 0,
+    queued_scan_items: 0,
+    processing_scan_items: 0,
     orphaned_processing_jobs: 0,
     workers: [],
     recent_jobs: [],
@@ -1415,8 +1419,10 @@ function App() {
           </div>
           <div className="activity-summary">
             <div><strong>{workers.workers.filter((worker) => worker.online).length}</strong><span>workers online</span></div>
-            <div><strong>{workers.processing_jobs}</strong><span>processing</span></div>
-            <div><strong>{workers.pending_jobs}</strong><span>queued</span></div>
+            <div><strong>{workers.processing_scan_items.toLocaleString()}</strong><span>scan items processing</span></div>
+            <div><strong>{workers.queued_scan_items.toLocaleString()}</strong><span>scan items queued</span></div>
+            <div><strong>{workers.processing_jobs.toLocaleString()}</strong><span>photo jobs processing</span></div>
+            <div><strong>{workers.pending_jobs.toLocaleString()}</strong><span>photo jobs queued</span></div>
             <div><strong>{workers.orphaned_processing_jobs}</strong><span>without active worker</span></div>
             <div><strong>{workers.recent_jobs.filter((job) => job.status === "failed").length}</strong><span>recent failures</span></div>
           </div>

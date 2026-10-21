@@ -1207,6 +1207,126 @@ def worker_state() -> WorkerState:
             )
             for job, file_path in recent_rows
         ]
+        active_library_scans = set(
+            db.scalars(
+                select(Scan.id).where(Scan.status.in_(("queued", "scanning")))
+            )
+        )
+        active_inbox_scans = set(
+            db.scalars(
+                select(InboxScan.id).where(
+                    InboxScan.status.in_(("queued", "scanning"))
+                )
+            )
+        )
+        active_library_item_ids: set[UUID] = set()
+        active_inbox_item_ids: set[UUID] = set()
+        active_photo_job_ids: list[UUID] = []
+        for _, _, active_tasks in worker_rows:
+            for active in active_tasks:
+                task_id = active.get("task_id", "")
+                task_name = active.get("task_name")
+                if task_name == "app.process_photo":
+                    try:
+                        active_photo_job_ids.append(UUID(task_id))
+                    except ValueError:
+                        continue
+                elif task_name == "app.process_library_item":
+                    try:
+                        active_library_item_ids.add(UUID(task_id))
+                    except ValueError:
+                        continue
+                elif task_name == "app.process_inbox_item":
+                    try:
+                        active_inbox_item_ids.add(UUID(task_id))
+                    except ValueError:
+                        continue
+
+        processing_photo_job_ids = {
+            str(job_id)
+            for job_id in db.scalars(
+                select(PhotoJob.id).where(
+                    PhotoJob.id.in_(active_photo_job_ids),
+                    PhotoJob.status == "processing",
+                )
+            )
+        } if active_photo_job_ids else set()
+        processing_library_items: set[str] = set()
+        if active_library_item_ids and active_library_scans:
+            processing_library_items = {
+                str(item_id)
+                for item_id in db.scalars(
+                    select(ScanItem.id).where(
+                        ScanItem.id.in_(active_library_item_ids),
+                        ScanItem.scan_type == "library",
+                        ScanItem.scan_id.in_(active_library_scans),
+                        ScanItem.status == "processing",
+                    )
+                )
+            }
+        processing_inbox_items: set[str] = set()
+        if active_inbox_item_ids and active_inbox_scans:
+            processing_inbox_items = {
+                str(item_id)
+                for item_id in db.scalars(
+                    select(ScanItem.id).where(
+                        ScanItem.id.in_(active_inbox_item_ids),
+                        ScanItem.scan_type == "inbox",
+                        ScanItem.scan_id.in_(active_inbox_scans),
+                        ScanItem.status == "processing",
+                    )
+                )
+            }
+        valid_active_scan_ids = {
+            str(scan_id) for scan_id in active_library_scans | active_inbox_scans
+        }
+        for index, (hostname, heartbeat_at, active_tasks) in enumerate(worker_rows):
+            filtered_tasks = []
+            for active in active_tasks:
+                task_name = active.get("task_name")
+                if task_name == "app.process_photo":
+                    try:
+                        UUID(active.get("task_id", ""))
+                    except ValueError:
+                        is_active = True
+                    else:
+                        is_active = active.get("task_id") in processing_photo_job_ids
+                elif task_name == "app.process_library_item":
+                    is_active = active.get("task_id") in processing_library_items
+                elif task_name == "app.process_inbox_item":
+                    is_active = active.get("task_id") in processing_inbox_items
+                elif task_name in {"app.scan_library", "app.scan_inbox"}:
+                    is_active = active.get("scan_id") in valid_active_scan_ids
+                else:
+                    is_active = True
+                if is_active:
+                    filtered_tasks.append(active)
+            worker_rows[index] = (hostname, heartbeat_at, filtered_tasks)
+
+        active_scan_conditions = []
+        if active_library_scans:
+            active_scan_conditions.append(
+                (ScanItem.scan_type == "library")
+                & ScanItem.scan_id.in_(active_library_scans)
+            )
+        if active_inbox_scans:
+            active_scan_conditions.append(
+                (ScanItem.scan_type == "inbox")
+                & ScanItem.scan_id.in_(active_inbox_scans)
+            )
+        queued_scan_items = 0
+        processing_scan_items = 0
+        if active_scan_conditions:
+            queued_scan_items = db.scalar(
+                select(func.count())
+                .select_from(ScanItem)
+                .where(ScanItem.status == "queued", or_(*active_scan_conditions))
+            ) or 0
+            processing_scan_items = db.scalar(
+                select(func.count())
+                .select_from(ScanItem)
+                .where(ScanItem.status == "processing", or_(*active_scan_conditions))
+            ) or 0
         active_job_ids: list[UUID] = []
         active_scan_ids: list[UUID] = []
         for _, heartbeat_at, active_tasks in worker_rows:
@@ -1332,6 +1452,8 @@ def worker_state() -> WorkerState:
         paused=paused,
         pending_jobs=pending or 0,
         processing_jobs=processing or 0,
+        queued_scan_items=queued_scan_items,
+        processing_scan_items=processing_scan_items,
         orphaned_processing_jobs=max((processing or 0) - active_processing_jobs, 0),
         workers=workers,
         recent_jobs=recent_jobs,
