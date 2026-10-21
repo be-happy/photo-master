@@ -19,6 +19,12 @@ This document tracks completed and planned work. Checked items are complete. See
 
 ## Near term
 
+- [x] Add a browsable Library source inventory with targeted rescans:
+  - Browse the configured Library source by folder with paged entries for supported catalog photos and inventoried unsupported files; show stored file facts, availability/processing state, errors, preview/fingerprint presence, and extracted photo metadata.
+  - For a supported catalog photo, allow an explicit per-file reprocess that reads the original and refreshes its metadata, preview, and fingerprints without modifying the source file.
+  - Allow an explicit per-folder scan to discover additions and updates only within that folder. Reconcile entries as missing only after a complete traversal confirms absence; preserve unseen entries on inaccessible or partial traversal, honor exclusions and configured symlink boundaries, and require confirmation before an empty folder scan marks existing catalog photos missing.
+  - Keep unsupported-file inventory informational (path, extension, size, and modification time); do not open or modify unsupported file contents.
+  - Add backend regression tests for pagination, stored-detail visibility, per-file reprocessing, scoped folder discovery/update, complete versus partial missing-file reconciliation, empty-folder confirmation, and unsupported-file reporting; type-check and production-build the UI. Document the source browser and targeted rescan behavior.
 - [x] Add an Activity/workers view showing worker online state and heartbeat, active photo/job, queue totals, and recent job successes/failures with file paths and error details.
 - [x] Add a Library report view summarizing cataloged metadata without rescanning originals: total photos and bytes, breakdowns by top-level folder (including library-root files), capture year, capture year-month grouped under selectable year tabs, camera, GPS present/missing, and file type; include unknown metadata buckets and byte totals for each breakdown.
 - [x] Refine Library report bucket presentation:

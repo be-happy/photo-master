@@ -20,6 +20,7 @@ type Photo = {
 type Scan = {
   id: string;
   status: string;
+  scope_path: string | null;
   jobs_total: number;
   jobs_finished: number;
   items_total: number;
@@ -96,6 +97,42 @@ type LibraryReport = {
   by_camera: ReportBucket[];
   by_location: ReportBucket[];
   by_file_type: ReportBucket[];
+};
+
+type LibrarySourceFile = {
+  kind: "photo" | "unsupported";
+  relative_path: string;
+  file_name: string;
+  file_size: number;
+  modified_at: string | null;
+  extension: string | null;
+  photo_id: string | null;
+  availability: string | null;
+  processing_status: string | null;
+  processing_error: string | null;
+  captured_at: string | null;
+  camera_make: string | null;
+  camera_model: string | null;
+  lens_model: string | null;
+  width: number | null;
+  height: number | null;
+  latitude: number | null;
+  longitude: number | null;
+  preview_available: boolean;
+  exact_fingerprint_available: boolean;
+  visual_fingerprint_available: boolean;
+};
+
+type LibrarySourceInventory = {
+  root: string;
+  source_status: string;
+  last_scan_at: string | null;
+  folder: string;
+  folders: { name: string; relative_path: string }[];
+  total: number;
+  offset: number;
+  limit: number;
+  files: LibrarySourceFile[];
 };
 
 type PreviewIssue = {
@@ -479,7 +516,7 @@ function App() {
   const [trash, setTrash] = useState<TrashItem[]>([]);
   const [damagedTrashReport, setDamagedTrashReport] = useState<DamagedTrashResult | null>(null);
   const [activeView, setActiveView] = useState<
-    "library" | "inbox" | "trash" | "activity" | "report" | "preview-issues"
+    "library" | "source" | "inbox" | "trash" | "activity" | "report" | "preview-issues"
   >("library");
   const [scans, setScans] = useState<Scan[]>([]);
   const [workers, setWorkers] = useState<WorkerState>({
@@ -493,6 +530,11 @@ function App() {
     recent_jobs: [],
   });
   const [report, setReport] = useState<LibraryReport | null>(null);
+  const [sourceInventory, setSourceInventory] = useState<LibrarySourceInventory | null>(null);
+  const [sourceFolder, setSourceFolder] = useState("");
+  const [sourceOffset, setSourceOffset] = useState(0);
+  const [sourceReload, setSourceReload] = useState(0);
+  const [sourceLoading, setSourceLoading] = useState(false);
   const [previewIssues, setPreviewIssues] = useState<PreviewIssueReport | null>(null);
   const [previewIssueOffset, setPreviewIssueOffset] = useState(0);
   const [unsupportedInventory, setUnsupportedInventory] = useState<UnsupportedFileInventory | null>(null);
@@ -619,6 +661,44 @@ function App() {
       window.clearInterval(timer);
     };
   }, [activeView, previewIssueOffset]);
+
+  useEffect(() => {
+    if (activeView !== "source") return;
+    let cancelled = false;
+    async function loadSourceInventory(showLoading = true) {
+      if (showLoading) setSourceLoading(true);
+      const params = new URLSearchParams({
+        folder: sourceFolder,
+        limit: "100",
+        offset: String(sourceOffset),
+      });
+      try {
+        const result = await api<LibrarySourceInventory>(
+          `/library/source?${params.toString()}`,
+        );
+        if (!cancelled) {
+          setSourceInventory(result);
+          setNotice("");
+        }
+      } catch (error) {
+        if (!cancelled) {
+          setNotice(
+            error instanceof Error
+              ? error.message
+              : "Could not load the Library source inventory.",
+          );
+        }
+      } finally {
+        if (!cancelled) setSourceLoading(false);
+      }
+    }
+    void loadSourceInventory();
+    const timer = window.setInterval(() => void loadSourceInventory(false), 5000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [activeView, sourceFolder, sourceOffset, sourceReload]);
 
   async function showUnsupportedFiles(
     selection: { location: "library" | "inbox"; extension: string | null },
@@ -808,8 +888,49 @@ function App() {
     }
   }
 
-  async function recoverScan() {
-    const scan = scans[0];
+  async function startFolderScan(folder = sourceFolder) {
+    const folderLabel = folder || "Library root";
+    if (
+      !window.confirm(
+        `Scan ${folderLabel}? If the complete accessible scan confirms cataloged files are absent, they will be marked missing. An empty folder requires a separate confirmation.`,
+      )
+    ) {
+      return;
+    }
+    setBusy(true);
+    try {
+      const scan = await api<Scan>("/scans/folder", {
+        method: "POST",
+        body: JSON.stringify({ folder }),
+      });
+      await refresh(false);
+      setSourceReload((value) => value + 1);
+      setNotice(scan.message ?? `Started a scan of ${folderLabel}.`);
+    } catch (error) {
+      await refresh(false);
+      setNotice(error instanceof Error ? error.message : "Could not start the folder scan.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function rescanSourcePhoto(photoId: string) {
+    setBusy(true);
+    try {
+      const scan = await api<Scan>(`/photos/${photoId}/rescan`, { method: "POST" });
+      await refresh(false);
+      setSourceReload((value) => value + 1);
+      setNotice(scan.message ?? "Queued file reprocessing from the original.");
+    } catch (error) {
+      await refresh(false);
+      setNotice(error instanceof Error ? error.message : "Could not reprocess this file.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function recoverScan(scanId = scans[0]?.id) {
+    const scan = scans.find((item) => item.id === scanId);
     if (!scan) return;
     setBusy(true);
     try {
@@ -1191,19 +1312,23 @@ function App() {
     }
   }
 
-  async function confirmEmptyScan() {
-    const scan = scans[0];
-    if (!scan) return;
+  async function confirmEmptyScan(scanId = scans[0]?.id) {
+    if (!scanId) return;
     setBusy(true);
     try {
-      await api<Scan>(`/scans/${scan.id}/confirm-empty`, { method: "POST" });
+      await api<Scan>(`/scans/${scanId}/confirm-empty`, { method: "POST" });
       await refresh();
+      setSourceReload((value) => value + 1);
     } catch (error) {
       setNotice(error instanceof Error ? error.message : "Could not confirm the empty scan.");
     } finally {
       setBusy(false);
     }
   }
+
+  const currentFolderScan = scans.find(
+    (scan) => scan.scope_path === (sourceFolder || null),
+  );
 
   return (
     <main className="shell">
@@ -1218,6 +1343,16 @@ function App() {
             onClick={() => setActiveView("library")}
           >
             Library
+          </button>
+          <button
+            className={`button quiet view-tab ${activeView === "source" ? "active" : ""}`}
+            onClick={() => {
+              setSourceFolder("");
+              setSourceOffset(0);
+              setActiveView("source");
+            }}
+          >
+            Source
           </button>
           <button
             className={`button quiet view-tab ${activeView === "inbox" ? "active" : ""}`}
@@ -1269,6 +1404,14 @@ function App() {
             <button className="button primary" onClick={startScan} disabled={busy}>
               <span aria-hidden="true">＋</span> Scan library
             </button>
+          ) : activeView === "source" ? (
+            <button
+              className="button primary"
+              onClick={() => void startFolderScan()}
+              disabled={busy || !sourceInventory || sourceInventory.source_status === "offline"}
+            >
+              <span aria-hidden="true">＋</span> Scan this folder
+            </button>
           ) : activeView === "inbox" ? (
             <button
               className="button primary"
@@ -1297,7 +1440,9 @@ function App() {
                 ? "INCOMING PHOTO REVIEW"
                 : activeView === "trash"
                   ? "REVIEWED INBOX FILES"
-                : activeView === "activity"
+                  : activeView === "source"
+                    ? "LIBRARY SOURCE"
+                  : activeView === "activity"
                   ? "PROCESSING ACTIVITY"
                   : activeView === "preview-issues"
                     ? "PREVIEW STATUS"
@@ -1310,7 +1455,9 @@ function App() {
                 ? "Review before sorting."
                 : activeView === "trash"
                   ? "Files you set aside."
-                : activeView === "activity"
+                  : activeView === "source"
+                    ? "Inspect what’s on disk."
+                  : activeView === "activity"
                   ? "See what’s happening."
                   : activeView === "preview-issues"
                     ? "Fix missing previews."
@@ -1323,6 +1470,8 @@ function App() {
                 ? "Compare incoming files with originals before deciding what to do."
                 : activeView === "trash"
                     ? "Restore an Inbox file to its original path."
+                  : activeView === "source"
+                    ? "Browse the configured source and inspect saved catalog details."
                 : activeView === "activity"
                   ? "Worker health and photo processing details."
                   : activeView === "preview-issues"
@@ -1539,6 +1688,243 @@ function App() {
               ))}
             </div>
           )}
+        </section>
+      ) : activeView === "source" ? (
+        <section className="catalog-page source-browser">
+          <div className="catalog-header">
+            <div>
+              <h2>Configured Library source</h2>
+              <p>
+                Browse cataloged files and inventoried unsupported files. New folders and
+                files appear after scanning their parent folder; this view does not scan
+                originals automatically.
+              </p>
+            </div>
+            <div className="source-status">
+              <span>Source {sourceInventory?.source_status.replaceAll("_", " ") ?? "checking…"}</span>
+              {sourceInventory?.last_scan_at && (
+                <span>Last scan {new Date(sourceInventory.last_scan_at).toLocaleString()}</span>
+              )}
+            </div>
+          </div>
+
+          {sourceInventory && (
+            <section className="report-card source-location">
+              <span className="muted-panel">Configured source</span>
+              <code>{sourceInventory.root}</code>
+            </section>
+          )}
+
+          <section className="report-card source-folder-card">
+            <div className="source-breadcrumbs">
+              <button
+                className="text-button"
+                type="button"
+                onClick={() => {
+                  setSourceFolder("");
+                  setSourceOffset(0);
+                }}
+              >
+                Library root
+              </button>
+              {sourceFolder.split("/").filter(Boolean).map((segment, index, parts) => {
+                const path = parts.slice(0, index + 1).join("/");
+                return (
+                  <span className="source-breadcrumb" key={path}>
+                    <span aria-hidden="true">/</span>
+                    <button
+                      className="text-button"
+                      type="button"
+                      onClick={() => {
+                        setSourceFolder(path);
+                        setSourceOffset(0);
+                      }}
+                    >
+                      {segment}
+                    </button>
+                  </span>
+                );
+              })}
+            </div>
+            <div className="source-current-folder">
+              <div>
+                <h3>{sourceFolder || "Library root"}</h3>
+                <p>{sourceInventory?.total.toLocaleString() ?? "…"} files in this folder</p>
+              </div>
+              <button
+                className="button quiet"
+                type="button"
+                onClick={() => void startFolderScan()}
+                disabled={busy || !sourceInventory || sourceInventory.source_status === "offline"}
+              >
+                Scan this folder
+              </button>
+            </div>
+
+            {currentFolderScan && (
+              <div className={`source-scan-state ${currentFolderScan.status === "failed" ? "failed" : ""}`}>
+                <div>
+                  <strong>Folder scan {currentFolderScan.status.replaceAll("_", " ")}</strong>
+                  {(currentFolderScan.status === "queued" || currentFolderScan.status === "scanning") && (
+                    <span>
+                      {currentFolderScan.discovered_files.toLocaleString()} files discovered
+                      {currentFolderScan.current_path ? ` · ${currentFolderScan.current_path}` : ""}
+                    </span>
+                  )}
+                  {currentFolderScan.warning && <span>{currentFolderScan.warning}</span>}
+                  {currentFolderScan.error && <span>{currentFolderScan.error}</span>}
+                </div>
+                {currentFolderScan.recovery_available && (
+                  <button
+                    className="button quiet"
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void recoverScan(currentFolderScan.id)}
+                  >
+                    Restart interrupted scan
+                  </button>
+                )}
+                {currentFolderScan.status === "confirm_empty" && (
+                  <button
+                    className="button quiet"
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void confirmEmptyScan(currentFolderScan.id)}
+                  >
+                    Confirm empty folder
+                  </button>
+                )}
+              </div>
+            )}
+
+            {sourceLoading ? (
+              <p className="muted-panel">Loading folder contents…</p>
+            ) : !sourceInventory ? (
+              <p className="muted-panel">Folder inventory is unavailable.</p>
+            ) : (
+              <>
+                {sourceInventory.folders.length > 0 && (
+                  <div className="source-folder-list" aria-label="Subfolders">
+                    {sourceInventory.folders.map((folder) => (
+                      <div className="source-folder-row" key={folder.relative_path}>
+                        <button
+                          className="source-folder-link"
+                          type="button"
+                          onClick={() => {
+                            setSourceFolder(folder.relative_path);
+                            setSourceOffset(0);
+                          }}
+                        >
+                          <span aria-hidden="true">▸</span>
+                          <strong>{folder.name}</strong>
+                        </button>
+                        <button
+                          className="button quiet"
+                          type="button"
+                          disabled={busy || sourceInventory.source_status === "offline"}
+                          onClick={() => void startFolderScan(folder.relative_path)}
+                        >
+                          Scan folder
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {sourceInventory.files.length === 0 ? (
+                  <p className="muted-panel source-empty">
+                    No files are cataloged in this folder yet. Scan this folder to discover
+                    current files and update its inventory.
+                  </p>
+                ) : (
+                  <div className="source-file-list">
+                    {sourceInventory.files.map((file) => (
+                      <article className="source-file-card" key={`${file.kind}:${file.relative_path}`}>
+                        <div className="source-file-heading">
+                          <div>
+                            <span className={`source-file-kind ${file.kind}`}>
+                              {file.kind === "photo" ? "Catalog photo" : "Unsupported file"}
+                            </span>
+                            <code title={file.relative_path}>{file.relative_path}</code>
+                          </div>
+                          {file.kind === "photo" && file.photo_id && (
+                            <button
+                              className="button quiet"
+                              type="button"
+                              disabled={busy || file.availability !== "available"}
+                              onClick={() => {
+                                if (file.photo_id) void rescanSourcePhoto(file.photo_id);
+                              }}
+                            >
+                              Reprocess file
+                            </button>
+                          )}
+                        </div>
+                        <div className="source-file-facts">
+                          <span>{formatBytes(file.file_size)}</span>
+                          <span>{file.extension ?? "No extension"}</span>
+                          <span>
+                            Modified {file.modified_at
+                              ? new Date(file.modified_at).toLocaleString()
+                              : "not recorded"}
+                          </span>
+                          {file.kind === "photo" && (
+                            <>
+                              <span>Original {file.availability ?? "unknown"}</span>
+                              <span>Processing {file.processing_status?.replaceAll("_", " ") ?? "unknown"}</span>
+                              <span>Preview {file.preview_available ? "available" : "missing"}</span>
+                              <span>Exact fingerprint {file.exact_fingerprint_available ? "saved" : "missing"}</span>
+                              <span>Visual fingerprint {file.visual_fingerprint_available ? "saved" : "missing"}</span>
+                            </>
+                          )}
+                        </div>
+                        {file.kind === "photo" && (
+                          <>
+                            <dl className="source-metadata">
+                              <div><dt>Captured</dt><dd>{file.captured_at ? new Date(file.captured_at).toLocaleString() : "Not present"}</dd></div>
+                              <div><dt>Camera</dt><dd>{[file.camera_make, file.camera_model].filter(Boolean).join(" ") || "Not present"}</dd></div>
+                              <div><dt>Lens</dt><dd>{file.lens_model ?? "Not present"}</dd></div>
+                              <div><dt>Dimensions</dt><dd>{file.width && file.height ? `${file.width} × ${file.height}` : "Not present"}</dd></div>
+                              <div><dt>GPS</dt><dd>{file.latitude !== null && file.longitude !== null ? `${file.latitude}, ${file.longitude}` : "Not present"}</dd></div>
+                            </dl>
+                            {file.processing_error && (
+                              <p className="source-file-error">{file.processing_error}</p>
+                            )}
+                          </>
+                        )}
+                      </article>
+                    ))}
+                  </div>
+                )}
+
+                <div className="source-pagination">
+                  <span>
+                    Showing {sourceInventory.total === 0 ? 0 : sourceInventory.offset + 1}–
+                    {Math.min(sourceInventory.offset + sourceInventory.files.length, sourceInventory.total)}
+                    {" of "}{sourceInventory.total.toLocaleString()}
+                  </span>
+                  <div>
+                    <button
+                      className="button quiet"
+                      type="button"
+                      disabled={sourceLoading || sourceOffset === 0}
+                      onClick={() => setSourceOffset(Math.max(0, sourceOffset - sourceInventory.limit))}
+                    >
+                      Previous
+                    </button>
+                    <button
+                      className="button quiet"
+                      type="button"
+                      disabled={sourceLoading || sourceOffset + sourceInventory.files.length >= sourceInventory.total}
+                      onClick={() => setSourceOffset(sourceOffset + sourceInventory.limit)}
+                    >
+                      Next
+                    </button>
+                  </div>
+                </div>
+              </>
+            )}
+          </section>
         </section>
       ) : activeView === "report" ? (
         <section className="catalog-page">
@@ -2095,7 +2481,7 @@ function App() {
                 progress was {scans[0].jobs_finished.toLocaleString()}/
                 {scans[0].jobs_total.toLocaleString()}.
               </p>
-              <button className="button quiet" onClick={recoverScan} disabled={busy}>
+              <button className="button quiet" onClick={() => void recoverScan()} disabled={busy}>
                 Mark interrupted and restart
               </button>
             </div>
@@ -2103,7 +2489,7 @@ function App() {
             <div className="scan-warning" role="status">
               {scans[0].warning && <p>{scans[0].warning}</p>}
               <p>{scans[0].error}</p>
-              <button className="button quiet" onClick={confirmEmptyScan} disabled={busy}>
+              <button className="button quiet" onClick={() => void confirmEmptyScan()} disabled={busy}>
                 Confirm empty folder
               </button>
               {scans[0].warning && (

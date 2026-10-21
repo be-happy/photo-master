@@ -33,6 +33,7 @@ class ScanResult(BaseModel):
     items_finished: int = 0
     items_failed: int = 0
     discovered_files: int = 0
+    scope_path: str | None = None
     error: str | None
     warning: str | None = None
     created_at: datetime
@@ -109,6 +110,51 @@ class LibraryReport(BaseModel):
     by_camera: list[ReportBucket]
     by_location: list[ReportBucket]
     by_file_type: list[ReportBucket]
+
+
+class LibrarySourceFolder(BaseModel):
+    name: str
+    relative_path: str
+
+
+class LibrarySourceFile(BaseModel):
+    kind: Literal["photo", "unsupported"]
+    relative_path: str
+    file_name: str
+    file_size: int
+    modified_at: datetime | None
+    extension: str | None
+    photo_id: UUID | None = None
+    availability: str | None = None
+    processing_status: str | None = None
+    processing_error: str | None = None
+    captured_at: datetime | None = None
+    camera_make: str | None = None
+    camera_model: str | None = None
+    lens_model: str | None = None
+    width: int | None = None
+    height: int | None = None
+    latitude: float | None = None
+    longitude: float | None = None
+    preview_available: bool = False
+    exact_fingerprint_available: bool = False
+    visual_fingerprint_available: bool = False
+
+
+class LibrarySourceInventory(BaseModel):
+    root: str
+    source_status: str
+    last_scan_at: datetime | None
+    folder: str
+    folders: list[LibrarySourceFolder]
+    total: int
+    offset: int
+    limit: int
+    files: list[LibrarySourceFile]
+
+
+class FolderScanRequest(BaseModel):
+    folder: str
 
 
 class PreviewIssue(BaseModel):

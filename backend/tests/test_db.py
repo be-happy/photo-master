@@ -5,6 +5,7 @@ from app.db import (
     ensure_inbox_file_action_trash_path_column,
     ensure_photo_processing_error_column,
     ensure_scan_pipeline_columns,
+    ensure_scan_scope_column,
     ensure_scan_warning_column,
     ensure_visual_fingerprint_columns,
 )
@@ -35,6 +36,7 @@ def test_startup_columns_are_added_to_existing_tables() -> None:
     ensure_inbox_file_action_trash_path_column(engine)
     ensure_scan_warning_column(engine)
     ensure_scan_pipeline_columns(engine)
+    ensure_scan_scope_column(engine)
 
     photo_columns = {column["name"] for column in inspect(engine).get_columns("photos")}
     assert "processing_error" in photo_columns
@@ -46,6 +48,7 @@ def test_startup_columns_are_added_to_existing_tables() -> None:
         "items_failed",
         "discovered_files",
         "traversal_complete",
+        "scope_path",
     } <= scan_columns
     inbox_scan_columns = {
         column["name"] for column in inspect(engine).get_columns("inbox_scans")

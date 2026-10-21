@@ -382,15 +382,29 @@ def _reconcile_unsupported_files(
     scan_id: UUID,
     records: dict[str, UnsupportedFile],
     patterns: list[str],
+    scope_path: str | None = None,
 ) -> None:
     for record in records.values():
-        if is_excluded(record.relative_path, patterns):
+        if (
+            _path_matches_prefix(record.relative_path, scope_path)
+            if scope_path
+            else True
+        ) and is_excluded(record.relative_path, patterns):
             record.last_seen_scan_id = scan_id
     db.flush()
+    stale_ids = [
+        record.id
+        for record in records.values()
+        if (not scope_path or _path_matches_prefix(record.relative_path, scope_path))
+        and not is_excluded(record.relative_path, patterns)
+        and record.last_seen_scan_id != scan_id
+    ]
+    if not stale_ids:
+        return
     db.execute(
         delete(UnsupportedFile).where(
             UnsupportedFile.location == location,
-            UnsupportedFile.last_seen_scan_id != scan_id,
+            UnsupportedFile.id.in_(stale_ids),
         )
     )
 
@@ -601,12 +615,23 @@ def _finalize_library_scan(scan_id: UUID) -> None:
         previous_photo_count = sum(
             1
             for photo in photos
-            if (relative := _relative_catalog_path(photo.file_path, root)) is None
-            or not is_excluded(relative, patterns)
+            if (
+                (relative := _relative_catalog_path(photo.file_path, root)) is None
+                and scan.scope_path is None
+            )
+            or (
+                relative is not None
+                and (not scan.scope_path or _path_matches_prefix(relative, scan.scope_path))
+                and not is_excluded(relative, patterns)
+            )
         )
         for photo in photos:
             relative = _relative_catalog_path(photo.file_path, root)
-            if relative is not None and is_excluded(relative, patterns):
+            if (
+                relative is not None
+                and (not scan.scope_path or _path_matches_prefix(relative, scan.scope_path))
+                and is_excluded(relative, patterns)
+            ):
                 photo.last_seen_scan_id = scan_id
         if scan.discovered_files == 0 and previous_photo_count > 0:
             source.status = "error" if scan.warning else "needs_confirmation"
@@ -618,14 +643,28 @@ def _finalize_library_scan(scan_id: UUID) -> None:
             scan.finished_at = None
             db.commit()
             return
-        db.execute(
-            update(Photo)
-            .where(
-                Photo.source_id == source.id,
-                or_(Photo.last_seen_scan_id.is_(None), Photo.last_seen_scan_id != scan_id),
+        stale_photos = [
+            photo.id
+            for photo in photos
+            if (
+                (
+                    (relative := _relative_catalog_path(photo.file_path, root)) is None
+                    and scan.scope_path is None
+                )
+                or (
+                    relative is not None
+                    and (not scan.scope_path or _path_matches_prefix(relative, scan.scope_path))
+                    and not is_excluded(relative, patterns)
+                )
             )
-            .values(availability="missing")
-        )
+            and photo.last_seen_scan_id != scan_id
+        ]
+        if stale_photos:
+            db.execute(
+                update(Photo)
+                .where(Photo.id.in_(stale_photos))
+                .values(availability="missing")
+            )
         records = _unsupported_file_records(db, "library")
         _reconcile_unsupported_files(
             db,
@@ -633,6 +672,7 @@ def _finalize_library_scan(scan_id: UUID) -> None:
             scan_id=scan_id,
             records=records,
             patterns=patterns,
+            scope_path=scan.scope_path,
         )
         source.last_scan_at = utc_now()
         source.status = "error" if scan.warning else "online"
@@ -708,18 +748,35 @@ def scan_library(self, scan_id: str, source_id: str) -> None:
         if scan is None or source is None:
             raise ValueError(f"Scan {scan_id} or source {source_id} no longer exists")
         patterns = _scan_exclusion_patterns(db, "library", scan_uuid)
+        scope_path = scan.scope_path
         scan.status = "scanning"
         source.root_path = str(root)
         db.commit()
 
-    if not root.is_dir():
+    scan_root = root.joinpath(*Path(scope_path).parts) if scope_path else root
+    try:
+        resolved_scan_root = scan_root.resolve(strict=True)
+    except OSError as error:
+        resolved_scan_root = None
+        scan_root_error = error
+    else:
+        scan_root_error = None
+    if resolved_scan_root is not None and not (
+        _is_within(resolved_scan_root, root)
+        or any(_is_within(resolved_scan_root, external_root) for external_root in external_roots)
+    ):
+        scan_root_error = OSError(
+            f"Library folder resolves outside configured roots: {scan_root}"
+        )
+    if scan_root_error is not None or resolved_scan_root is None or not resolved_scan_root.is_dir():
         with SessionLocal() as db:
             scan = db.get(Scan, scan_uuid)
             source = db.get(Source, source_uuid)
             if scan and source:
-                source.status = "offline"
+                if scope_path is None:
+                    source.status = "offline"
                 scan.status = "failed"
-                scan.error = f"Photo folder is unavailable: {root}"
+                scan.error = f"Photo folder is unavailable: {scan_root}"
                 scan.finished_at = utc_now()
                 db.commit()
         return
@@ -773,7 +830,7 @@ def scan_library(self, scan_id: str, source_id: str) -> None:
                 raise error
 
             for directory, dirnames, filenames in os.walk(
-                root, topdown=True, onerror=on_walk_error, followlinks=True
+                scan_root, topdown=True, onerror=on_walk_error, followlinks=True
             ):
                 directory_path = Path(directory)
                 resolved_directory = directory_path.resolve(strict=True)
@@ -1661,6 +1718,9 @@ def process_photo(self, job_id: str) -> None:
             raise ValueError(f"Photo, job, or scan for job {job_id} no longer exists")
         for key, value in metadata.items():
             setattr(photo, key, value)
+        photo.file_size = final_stat.st_size
+        photo.modified_at = datetime.fromtimestamp(final_stat.st_mtime, timezone.utc)
+        photo.availability = "available"
         fingerprint = db.get(PhotoFingerprint, photo_id)
         if fingerprint is None:
             fingerprint = PhotoFingerprint(

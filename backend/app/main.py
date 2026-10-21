@@ -13,7 +13,7 @@ from uuid import UUID
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse
 from redis import Redis
-from sqlalchemy import case, delete, func, not_, or_, select, update
+from sqlalchemy import and_, case, delete, func, not_, or_, select, update
 
 from app.config import get_settings
 from app.db import SessionLocal, init_db
@@ -43,7 +43,11 @@ from app.schemas import (
     InboxItemResult,
     InboxResult,
     InboxScanResult,
+    FolderScanRequest,
     LibraryReport,
+    LibrarySourceFile,
+    LibrarySourceFolder,
+    LibrarySourceInventory,
     PhotoJobRecoveryResult,
     PhotoResult,
     PreviewIssue,
@@ -296,14 +300,14 @@ def _integer_telemetry(value: str | None) -> int | None:
     return int(value) if value and value.isdecimal() else None
 
 
-def _enqueue_library_scan(db) -> Scan:
+def _enqueue_library_scan(db, scope_path: str | None = None) -> Scan:
     root = str(settings.photo_root.resolve())
     source = db.scalar(select(Source).where(Source.root_path == root))
     if source is None:
         source = Source(root_path=root)
         db.add(source)
         db.flush()
-    scan = Scan(source_id=source.id, status="queued")
+    scan = Scan(source_id=source.id, status="queued", scope_path=scope_path)
     db.add(scan)
     db.flush()
     patterns = _get_exclusion_patterns(db)
@@ -338,6 +342,44 @@ def _enqueue_library_scan(db) -> Scan:
         db.commit()
         raise HTTPException(status_code=503, detail=scan.error) from error
     return scan
+
+
+def _normalized_library_folder(folder: str) -> str:
+    if "\\" in folder or folder.startswith("/"):
+        raise HTTPException(status_code=422, detail="Folder must be a relative Library path")
+    if any(part in {".", ".."} for part in folder.split("/")):
+        raise HTTPException(status_code=422, detail="Folder path cannot contain dot segments")
+    parts = PurePosixPath(folder).parts
+    return PurePosixPath(*parts).as_posix() if parts else ""
+
+
+def _path_is_in_library_scope(relative_path: str, scope_path: str | None) -> bool:
+    if scope_path is None:
+        return True
+    return relative_path == scope_path or relative_path.startswith(f"{scope_path}/")
+
+
+def _validate_library_folder(folder: str) -> tuple[str, Path]:
+    normalized = _normalized_library_folder(folder)
+    root = settings.photo_root.resolve()
+    path = root.joinpath(*PurePosixPath(normalized).parts) if normalized else root
+    try:
+        resolved = path.resolve(strict=True)
+    except OSError as error:
+        raise HTTPException(status_code=409, detail=f"Library folder is unavailable: {error}") from error
+    allowed_roots = (root,) + tuple(
+        Path(configured_root).resolve()
+        for configured_root in (
+            settings.photo_library_symlink_root,
+            settings.photo_library_symlink_root_2,
+        )
+        if configured_root
+    )
+    if not any(resolved == allowed or allowed in resolved.parents for allowed in allowed_roots):
+        raise HTTPException(status_code=422, detail="Folder resolves outside configured Library roots")
+    if not resolved.is_dir():
+        raise HTTPException(status_code=422, detail="Folder is not a directory")
+    return normalized, path
 
 
 def _relative_catalog_path(file_path: str, root: Path) -> str | None:
@@ -649,6 +691,35 @@ def start_scan() -> ScanResult:
             ) from error
 
 
+@app.post("/api/scans/folder", response_model=ScanResult, status_code=202)
+def start_folder_scan(request: FolderScanRequest) -> ScanResult:
+    scope_path, path = _validate_library_folder(request.folder)
+    with SessionLocal() as db:
+        patterns = _get_exclusion_patterns(db)
+        if scope_path and is_excluded(scope_path, patterns, is_directory=True):
+            raise HTTPException(status_code=409, detail="This folder is excluded from scans")
+        active_scan = db.scalar(
+            select(Scan)
+            .where(Scan.status.in_(("queued", "scanning")))
+            .order_by(Scan.created_at.desc())
+            .limit(1)
+        )
+        if active_scan is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Library scan {active_scan.id} is already {active_scan.status}",
+            )
+        try:
+            return _scan_result(_enqueue_library_scan(db, scope_path or None))
+        except HTTPException:
+            raise
+        except Exception as error:
+            raise HTTPException(
+                status_code=503,
+                detail=f"Could not enqueue folder scan for {path}: {error}",
+            ) from error
+
+
 @app.get("/api/scans", response_model=list[ScanResult])
 def list_scans() -> list[ScanResult]:
     try:
@@ -709,9 +780,10 @@ def recover_library_scan(scan_id: UUID) -> ScanResult:
             "Scan was marked interrupted because no queued or active worker task was found."
         )
         scan.finished_at = utc_now()
+        scope_path = scan.scope_path
         db.commit()
         message = f"Marked interrupted scan {scan.id} failed and started a replacement scan."
-        return _scan_result(_enqueue_library_scan(db), message=message)
+        return _scan_result(_enqueue_library_scan(db, scope_path), message=message)
 
 
 @app.post("/api/scans/{scan_id}/confirm-empty", response_model=ScanResult)
@@ -751,9 +823,23 @@ def confirm_empty_scan(scan_id: UUID) -> ScanResult:
             relative_path = _relative_catalog_path(
                 photo.file_path, Path(source.root_path) if source else Path("/")
             )
-            if relative_path is not None and is_excluded(relative_path, patterns):
+            if (
+                relative_path is None
+                or not _path_is_in_library_scope(relative_path, scan.scope_path)
+                or is_excluded(relative_path, patterns)
+            ):
                 continue
             photo.availability = "missing"
+        unsupported_records = db.scalars(
+            select(UnsupportedFile).where(UnsupportedFile.location == "library")
+        ).all()
+        for record in unsupported_records:
+            if (
+                _path_is_in_library_scope(record.relative_path, scan.scope_path)
+                and not is_excluded(record.relative_path, patterns)
+                and record.last_seen_scan_id != scan.id
+            ):
+                db.delete(record)
         if source:
             source.status = "error" if scan.warning else "online"
         scan.status = "partial" if scan.warning else "completed"
@@ -774,6 +860,126 @@ def library_status() -> dict[str, str | None]:
             "status": source.status if source else "not_scanned",
             "last_scan_at": source.last_scan_at.isoformat() if source and source.last_scan_at else None,
         }
+
+
+@app.get("/api/library/source", response_model=LibrarySourceInventory)
+def library_source_inventory(
+    folder: str = Query(default=""),
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+) -> LibrarySourceInventory:
+    normalized_folder = _normalized_library_folder(folder)
+    root = settings.photo_root.resolve()
+    folder_prefix = f"{normalized_folder}/" if normalized_folder else ""
+    file_path_prefix = (
+        f"{root.as_posix().rstrip('/')}/{folder_prefix}"
+        if folder_prefix
+        else f"{root.as_posix().rstrip('/')}/"
+    )
+    with SessionLocal() as db:
+        source = db.scalar(select(Source).where(Source.root_path == str(root)))
+        if source is None:
+            photos = []
+            unsupported = []
+        else:
+            photos = db.execute(
+                select(Photo, PhotoFingerprint)
+                .outerjoin(PhotoFingerprint, PhotoFingerprint.photo_id == Photo.id)
+                .where(
+                    Photo.source_id == source.id,
+                    func.substr(Photo.file_path, 1, len(file_path_prefix))
+                    == file_path_prefix,
+                )
+            ).all()
+            unsupported = db.scalars(
+                select(UnsupportedFile).where(
+                    UnsupportedFile.location == "library",
+                    UnsupportedFile.relative_path.startswith(folder_prefix),
+                )
+            ).all()
+
+    folders: dict[str, str] = {}
+    files: list[LibrarySourceFile] = []
+    for photo, fingerprint in photos:
+        relative_path = _relative_catalog_path(photo.file_path, root)
+        if relative_path is None or not relative_path.startswith(folder_prefix):
+            continue
+        remainder = relative_path[len(folder_prefix) :]
+        if "/" in remainder:
+            name = remainder.split("/", 1)[0]
+            child_path = f"{folder_prefix}{name}".rstrip("/")
+            folders[child_path] = name
+            continue
+        preview_path = library_preview_path(settings.preview_root, photo.id)
+        files.append(
+            LibrarySourceFile(
+                kind="photo",
+                relative_path=relative_path,
+                file_name=photo.file_name,
+                file_size=photo.file_size,
+                modified_at=photo.modified_at,
+                extension=Path(relative_path).suffix.lower() or None,
+                photo_id=photo.id,
+                availability=photo.availability,
+                processing_status=photo.processing_status,
+                processing_error=photo.processing_error,
+                captured_at=photo.captured_at,
+                camera_make=photo.camera_make,
+                camera_model=photo.camera_model,
+                lens_model=photo.lens_model,
+                width=photo.width,
+                height=photo.height,
+                latitude=photo.latitude,
+                longitude=photo.longitude,
+                preview_available=preview_path.is_file(),
+                exact_fingerprint_available=bool(fingerprint and fingerprint.sha256),
+                visual_fingerprint_available=bool(
+                    fingerprint
+                    and fingerprint.visual_hash
+                    and fingerprint.visual_color_hash
+                ),
+            )
+        )
+    for item in unsupported:
+        relative_path = item.relative_path
+        if not relative_path.startswith(folder_prefix):
+            continue
+        remainder = relative_path[len(folder_prefix) :]
+        if "/" in remainder:
+            name = remainder.split("/", 1)[0]
+            child_path = f"{folder_prefix}{name}".rstrip("/")
+            folders[child_path] = name
+            continue
+        files.append(
+            LibrarySourceFile(
+                kind="unsupported",
+                relative_path=relative_path,
+                file_name=Path(relative_path).name,
+                file_size=item.file_size,
+                modified_at=datetime.fromtimestamp(
+                    item.modified_ns / 1_000_000_000, timezone.utc
+                ),
+                extension=item.extension,
+            )
+        )
+
+    files.sort(key=lambda item: (item.relative_path.casefold(), item.kind))
+    return LibrarySourceInventory(
+        root=str(root),
+        source_status=source.status if source else "not_scanned",
+        last_scan_at=source.last_scan_at if source else None,
+        folder=normalized_folder,
+        folders=[
+            LibrarySourceFolder(name=name, relative_path=relative_path)
+            for relative_path, name in sorted(
+                folders.items(), key=lambda item: item[1].casefold()
+            )
+        ],
+        total=len(files),
+        offset=offset,
+        limit=limit,
+        files=files[offset : offset + limit],
+    )
 
 
 @app.post("/api/inbox/scans", response_model=InboxScanResult, status_code=202)
@@ -2127,6 +2333,87 @@ def search_photos(
         else:
             photos = db.scalars(statement.offset(offset).limit(limit)).all()
         return [PhotoResult.model_validate(photo, from_attributes=True) for photo in photos]
+
+
+@app.post("/api/photos/{photo_id}/rescan", response_model=ScanResult, status_code=202)
+def rescan_photo(photo_id: UUID) -> ScanResult:
+    with SessionLocal() as db:
+        photo = db.get(Photo, photo_id)
+        if photo is None:
+            raise HTTPException(status_code=404, detail="Photo not found")
+        source = db.get(Source, photo.source_id)
+        if source is None:
+            raise HTTPException(status_code=409, detail="Photo source is not available")
+        active_job = db.scalar(
+            select(PhotoJob.id)
+            .where(
+                PhotoJob.photo_id == photo.id,
+                PhotoJob.status.in_(("queued", "processing")),
+            )
+            .limit(1)
+        )
+        if active_job is not None:
+            raise HTTPException(status_code=409, detail="Photo already has active processing work")
+        photo_path = Path(photo.file_path)
+        try:
+            resolved_path = photo_path.resolve(strict=True)
+        except OSError as error:
+            raise HTTPException(
+                status_code=409, detail=f"Original file is unavailable: {error}"
+            ) from error
+        library_roots = (settings.photo_root.resolve(),) + tuple(
+            Path(configured_root).resolve()
+            for configured_root in (
+                settings.photo_library_symlink_root,
+                settings.photo_library_symlink_root_2,
+            )
+            if configured_root
+        )
+        if not any(
+            resolved_path == allowed or allowed in resolved_path.parents
+            for allowed in library_roots
+        ) or not resolved_path.is_file():
+            raise HTTPException(
+                status_code=409, detail="Original file is outside the configured Library roots"
+            )
+        scan = Scan(
+            source_id=source.id,
+            status="queued",
+            jobs_total=1,
+            traversal_complete=True,
+        )
+        db.add(scan)
+        db.flush()
+        job = PhotoJob(scan_id=scan.id, photo_id=photo.id, status="queued")
+        db.add(job)
+        photo.availability = "available"
+        photo.processing_status = "queued"
+        photo.processing_error = None
+        db.add(
+            ScanExclusion(
+                scan_type="library",
+                scan_id=scan.id,
+                patterns="\n".join(_get_exclusion_patterns(db)),
+            )
+        )
+        db.commit()
+        db.refresh(scan)
+        try:
+            process_photo.apply_async(args=[str(job.id)], task_id=str(job.id))
+        except Exception as error:
+            job.status = "failed"
+            job.error = str(error)
+            photo.processing_status = "failed"
+            photo.processing_error = f"Could not enqueue file rescan: {error}"
+            scan.status = "failed"
+            scan.error = f"Could not enqueue {photo.file_name}: {error}"
+            scan.jobs_finished = 1
+            scan.finished_at = utc_now()
+            db.commit()
+            raise HTTPException(
+                status_code=503, detail=f"Could not enqueue file rescan: {error}"
+            ) from error
+        return _scan_result(scan)
 
 
 @app.get("/api/photos/{photo_id}/thumbnail")

@@ -27,6 +27,7 @@ def init_db() -> None:
     ensure_inbox_file_action_trash_path_column(engine)
     ensure_scan_warning_column(engine)
     ensure_scan_pipeline_columns(engine)
+    ensure_scan_scope_column(engine)
 
 
 def ensure_photo_processing_error_column(bind: Engine) -> None:
@@ -108,3 +109,10 @@ def ensure_scan_pipeline_columns(bind: Engine) -> None:
                             f"{column_name} {column_type}"
                         )
                     )
+
+
+def ensure_scan_scope_column(bind: Engine) -> None:
+    columns = {column["name"] for column in inspect(bind).get_columns("scans")}
+    if "scope_path" not in columns:
+        with bind.begin() as connection:
+            connection.execute(text("ALTER TABLE scans ADD COLUMN scope_path VARCHAR(4096)"))

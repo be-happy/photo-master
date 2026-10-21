@@ -122,8 +122,11 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
 }
 @media (max-width: 760px) {
   .shell { padding: 0 17px 44px; }
-  .topbar { height: 68px; }
-  .top-actions { gap: 7px; }
+  .topbar { height: 68px; gap: 10px; }
+  .brand { flex-shrink: 0; }
+  .top-actions { min-width: 0; gap: 7px; justify-content: flex-start; overflow-x: auto; scrollbar-width: none; }
+  .top-actions::-webkit-scrollbar { display: none; }
+  .top-actions .view-tab { flex-shrink: 0; }
   .worker-indicator { display: none; }
   .button { padding: 9px 10px; font-size: 10px; }
   .intro { padding: 33px 0 26px; }
@@ -261,6 +264,42 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
 .unsupported-file-path code { overflow-wrap: anywhere; color: #d1d4c9; }
 .unsupported-file-pagination { color: var(--muted); font-size: 10px; }
 .muted-panel { margin: 0; color: var(--muted); font-size: 10px; }
+.source-browser { display: grid; gap: 14px; }
+.source-browser > .catalog-header { align-items: flex-start; }
+.source-status { display: grid; gap: 5px; color: var(--muted); font-size: 10px; text-align: right; }
+.source-location { display: grid; gap: 7px; }
+.source-location code, .source-file-heading code { color: #d1d4c9; overflow-wrap: anywhere; }
+.source-folder-card { display: grid; gap: 13px; }
+.source-breadcrumbs, .source-breadcrumb { display: flex; align-items: center; gap: 8px; }
+.source-breadcrumbs { flex-wrap: wrap; color: var(--muted); font-size: 10px; }
+.source-breadcrumbs .text-button { margin: 0; }
+.source-current-folder, .source-file-heading, .source-folder-row, .source-pagination, .source-pagination > div { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.source-current-folder h3 { margin: 0 0 4px; font: 600 14px Manrope, sans-serif; }
+.source-current-folder p { margin: 0; color: var(--muted); font-size: 10px; }
+.source-scan-state { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 10px; border: 1px solid #6a5b36; border-radius: 6px; background: #322e20; }
+.source-scan-state > div { display: grid; gap: 5px; min-width: 0; }
+.source-scan-state strong { color: #edcf9a; font-size: 10px; text-transform: capitalize; }
+.source-scan-state span { color: #c7b893; font-size: 9px; overflow-wrap: anywhere; }
+.source-scan-state.failed { border-color: #6a463b; background: #382923; }
+.source-scan-state.failed strong, .source-scan-state.failed span { color: #ffd9c8; }
+.source-folder-list, .source-file-list { display: grid; gap: 8px; }
+.source-folder-row { padding: 8px 10px; border-radius: 5px; background: #191a17; }
+.source-folder-link { display: flex; align-items: center; gap: 9px; min-width: 0; padding: 0; border: 0; color: #d1d4c9; background: transparent; text-align: left; }
+.source-folder-link span { color: var(--accent); }
+.source-folder-link strong { overflow: hidden; font-size: 10px; font-weight: 500; text-overflow: ellipsis; }
+.source-file-card { display: grid; gap: 9px; padding: 11px; border: 1px solid var(--line); border-radius: 6px; background: #191a17; }
+.source-file-heading > div { display: grid; gap: 5px; min-width: 0; }
+.source-file-kind { width: fit-content; color: var(--accent); font-size: 8px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; }
+.source-file-kind.unsupported { color: #e2bd77; }
+.source-file-heading code { font-size: 10px; }
+.source-file-facts { display: flex; flex-wrap: wrap; gap: 5px 12px; color: var(--muted); font-size: 9px; }
+.source-metadata { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; margin: 0; padding-top: 8px; border-top: 1px solid #30312c; }
+.source-metadata div { display: grid; gap: 3px; min-width: 0; }
+.source-metadata dt { color: #8c9085; font-size: 8px; }
+.source-metadata dd { margin: 0; color: #d1d4c9; font-size: 9px; overflow-wrap: anywhere; }
+.source-file-error { margin: 0; color: #f0aa91; font-size: 9px; line-height: 1.5; overflow-wrap: anywhere; }
+.source-empty { padding: 12px; }
+.source-pagination { color: var(--muted); font-size: 10px; }
 
 @media (max-width: 640px) {
   .top-actions { gap: 4px; }
@@ -285,5 +324,8 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
   .unsupported-file-path { grid-template-columns: minmax(0, 1fr) auto; }
   .unsupported-file-path time { grid-column: 1 / -1; }
   .unsupported-file-pagination { align-items: flex-start; flex-direction: column; }
+ .source-current-folder, .source-file-heading, .source-scan-state { align-items: flex-start; flex-direction: column; }
+ .source-metadata { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+ .source-pagination { align-items: flex-start; flex-direction: column; }
  .inbox-filter-bar, .inbox-filter-pagination { align-items: flex-start; flex-direction: column; }
 }

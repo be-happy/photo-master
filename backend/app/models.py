@@ -44,6 +44,7 @@ class Scan(Base):
     items_failed: Mapped[int] = mapped_column(Integer, default=0)
     discovered_files: Mapped[int] = mapped_column(Integer, default=0)
     traversal_complete: Mapped[bool] = mapped_column(Boolean, default=False)
+    scope_path: Mapped[str | None] = mapped_column(String(4096))
     error: Mapped[str | None] = mapped_column(Text)
     warning: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)

@@ -4,6 +4,7 @@ from uuid import UUID, uuid4
 import pytest
 from celery.exceptions import Retry
 from fastapi.testclient import TestClient
+from PIL import Image
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -13,6 +14,7 @@ from app.db import Base
 from app.exclusions import is_excluded
 from app.models import (
     Photo,
+    PhotoFingerprint,
     PhotoJob,
     Scan,
     ScanExclusion,
@@ -416,6 +418,301 @@ def test_failed_library_item_skips_missing_and_unsupported_reconciliation(
         assert db.get(Scan, scan_id).status == "failed"
         assert db.get(Photo, photo_id).availability == "available"
         assert db.query(UnsupportedFile).filter_by(relative_path="old.mov").one()
+
+
+def test_library_source_inventory_lists_folders_and_saved_file_details(
+    exclusion_app,
+) -> None:
+    client, test_session, photo_root = exclusion_app
+    photo_path = photo_root / "album" / "photo.jpg"
+    photo_path.parent.mkdir()
+    Image.new("RGB", (32, 24), "#74839a").save(photo_path)
+    nested_photo = photo_root / "album" / "nested" / "other.jpg"
+    nested_photo.parent.mkdir()
+    Image.new("RGB", (24, 32), "#947483").save(nested_photo)
+    unsupported_path = photo_root / "album" / "clip.mov"
+    unsupported_path.write_bytes(b"unsupported")
+    with test_session() as db:
+        source = Source(root_path=str(photo_root), status="online")
+        db.add(source)
+        db.flush()
+        photo = Photo(
+            source_id=source.id,
+            file_path=str(photo_path),
+            file_name=photo_path.name,
+            file_size=photo_path.stat().st_size,
+            availability="available",
+            processing_status="complete",
+            camera_make="Example",
+            camera_model="Model",
+            lens_model="Lens",
+            width=32,
+            height=24,
+            latitude=45.2,
+            longitude=-73.5,
+        )
+        nested = Photo(
+            source_id=source.id,
+            file_path=str(nested_photo),
+            file_name=nested_photo.name,
+            file_size=nested_photo.stat().st_size,
+        )
+        db.add_all([photo, nested])
+        db.flush()
+        photo.thumbnail_path = str(library_preview_path(tasks.settings.preview_root, photo.id))
+        library_preview_path(tasks.settings.preview_root, photo.id).parent.mkdir(
+            parents=True
+        )
+        library_preview_path(tasks.settings.preview_root, photo.id).write_bytes(b"preview")
+        db.add(
+            PhotoFingerprint(
+                photo_id=photo.id,
+                file_size=photo_path.stat().st_size,
+                modified_ns=photo_path.stat().st_mtime_ns,
+                sha256="a" * 64,
+                visual_hash="0" * 16,
+                visual_color_hash="b" * 48,
+            )
+        )
+        db.add(
+            UnsupportedFile(
+                location="library",
+                relative_path="album/clip.mov",
+                extension=".mov",
+                file_size=unsupported_path.stat().st_size,
+                modified_ns=unsupported_path.stat().st_mtime_ns,
+                last_seen_scan_id=uuid4(),
+            )
+        )
+        db.commit()
+
+    root_response = client.get("/api/library/source")
+    assert root_response.status_code == 200
+    assert root_response.json()["source_status"] == "online"
+    assert root_response.json()["folders"] == [
+        {"name": "album", "relative_path": "album"}
+    ]
+
+    response = client.get("/api/library/source?folder=album&limit=1")
+    assert response.status_code == 200
+    result = response.json()
+    assert result["total"] == 2
+    assert result["offset"] == 0
+    assert result["limit"] == 1
+    assert result["folders"] == [{"name": "nested", "relative_path": "album/nested"}]
+    assert result["files"][0]["kind"] == "unsupported"
+    assert result["files"][0]["extension"] == ".mov"
+    next_page = client.get("/api/library/source?folder=album&limit=1&offset=1")
+    photo_result = next_page.json()["files"][0]
+    assert photo_result["kind"] == "photo"
+    assert photo_result["camera_make"] == "Example"
+    assert photo_result["camera_model"] == "Model"
+    assert photo_result["lens_model"] == "Lens"
+    assert photo_result["width"] == 32
+    assert photo_result["height"] == 24
+    assert photo_result["latitude"] == pytest.approx(45.2)
+    assert photo_result["preview_available"] is True
+    assert photo_result["exact_fingerprint_available"] is True
+    assert photo_result["visual_fingerprint_available"] is True
+
+
+def test_folder_scan_only_reconciles_entries_inside_scanned_folder(
+    exclusion_app, monkeypatch
+) -> None:
+    client, test_session, photo_root = exclusion_app
+    target = photo_root / "target"
+    target.mkdir()
+    Image.new("RGB", (24, 24), "#889977").save(target / "new.jpg")
+    outside = photo_root / "outside"
+    outside.mkdir()
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        db.add(source)
+        db.flush()
+        removed_target_photo = Photo(
+            source_id=source.id,
+            file_path=str(target / "removed.jpg"),
+            file_name="removed.jpg",
+            availability="available",
+        )
+        outside_photo = Photo(
+            source_id=source.id,
+            file_path=str(outside / "not-scanned.jpg"),
+            file_name="not-scanned.jpg",
+            availability="available",
+        )
+        db.add_all([removed_target_photo, outside_photo])
+        db.add_all(
+            [
+                UnsupportedFile(
+                    location="library",
+                    relative_path="target/removed.mov",
+                    extension=".mov",
+                    file_size=7,
+                    modified_ns=0,
+                    last_seen_scan_id=uuid4(),
+                ),
+                UnsupportedFile(
+                    location="library",
+                    relative_path="outside/keep.mov",
+                    extension=".mov",
+                    file_size=8,
+                    modified_ns=0,
+                    last_seen_scan_id=uuid4(),
+                ),
+            ]
+        )
+        db.commit()
+        removed_id = removed_target_photo.id
+        outside_id = outside_photo.id
+    enqueued = []
+    monkeypatch.setattr(
+        main.scan_library,
+        "apply_async",
+        lambda args, task_id: enqueued.append(args),
+    )
+
+    response = client.post("/api/scans/folder", json={"folder": "target"})
+    assert response.status_code == 202, response.text
+    assert response.json()["scope_path"] == "target"
+    tasks.scan_library.run(*enqueued[0])
+
+    with test_session() as db:
+        assert db.get(Photo, removed_id).availability == "missing"
+        assert db.get(Photo, outside_id).availability == "available"
+        assert db.query(Photo).filter_by(file_name="new.jpg").one().availability == "available"
+        assert db.query(UnsupportedFile).filter_by(relative_path="target/removed.mov").count() == 0
+        assert db.query(UnsupportedFile).filter_by(relative_path="outside/keep.mov").count() == 1
+        assert db.get(Scan, UUID(response.json()["id"])).status == "queued"
+
+
+def test_incomplete_folder_scan_preserves_unseen_catalog_photos(
+    exclusion_app, monkeypatch
+) -> None:
+    client, test_session, photo_root = exclusion_app
+    target = photo_root / "target"
+    target.mkdir()
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        db.add(source)
+        db.flush()
+        photo = Photo(
+            source_id=source.id,
+            file_path=str(target / "unseen.jpg"),
+            file_name="unseen.jpg",
+            availability="available",
+        )
+        scan = Scan(source_id=source.id, status="queued", scope_path="target")
+        db.add_all([photo, scan])
+        db.flush()
+        db.add(ScanExclusion(scan_type="library", scan_id=scan.id, patterns=".git"))
+        db.commit()
+        photo_id = photo.id
+        scan_id = scan.id
+        source_id = source.id
+
+    def incomplete_walk(*_args, **kwargs):
+        kwargs["onerror"](OSError("cannot read folder"))
+        return iter(())
+
+    monkeypatch.setattr(tasks.os, "walk", incomplete_walk)
+    tasks.scan_library.run(str(scan_id), str(source_id))
+
+    with test_session() as db:
+        assert db.get(Scan, scan_id).status == "failed"
+        assert db.get(Photo, photo_id).availability == "available"
+
+
+def test_empty_folder_scan_requires_confirmation_and_marks_only_scoped_photos(
+    exclusion_app, monkeypatch
+) -> None:
+    client, test_session, photo_root = exclusion_app
+    (photo_root / "empty-target").mkdir()
+    (photo_root / "outside").mkdir()
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        db.add(source)
+        db.flush()
+        target_photo = Photo(
+            source_id=source.id,
+            file_path=str(photo_root / "empty-target" / "removed.jpg"),
+            file_name="removed.jpg",
+            availability="available",
+        )
+        outside_photo = Photo(
+            source_id=source.id,
+            file_path=str(photo_root / "outside" / "kept.jpg"),
+            file_name="kept.jpg",
+            availability="available",
+        )
+        db.add_all([target_photo, outside_photo])
+        db.commit()
+        target_id = target_photo.id
+        outside_id = outside_photo.id
+    enqueued = []
+    monkeypatch.setattr(
+        main.scan_library,
+        "apply_async",
+        lambda args, task_id: enqueued.append(args),
+    )
+    response = client.post("/api/scans/folder", json={"folder": "empty-target"})
+    tasks.scan_library.run(*enqueued[0])
+    scan_id = UUID(response.json()["id"])
+
+    with test_session() as db:
+        assert db.get(Scan, scan_id).status == "confirm_empty"
+        assert db.get(Photo, target_id).availability == "available"
+        assert db.get(Photo, outside_id).availability == "available"
+
+    confirmation = client.post(f"/api/scans/{scan_id}/confirm-empty")
+    assert confirmation.status_code == 200
+    with test_session() as db:
+        assert db.get(Photo, target_id).availability == "missing"
+        assert db.get(Photo, outside_id).availability == "available"
+
+
+def test_per_file_rescan_reprocesses_original_and_updates_saved_details(
+    exclusion_app, monkeypatch
+) -> None:
+    client, test_session, photo_root = exclusion_app
+    original = photo_root / "file.jpg"
+    Image.new("RGB", (48, 36), "#758492").save(original)
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        db.add(source)
+        db.flush()
+        photo = Photo(
+            source_id=source.id,
+            file_path=str(original),
+            file_name=original.name,
+            processing_status="failed",
+            processing_error="old failure",
+        )
+        db.add(photo)
+        db.commit()
+        photo_id = photo.id
+    monkeypatch.setattr(
+        main.process_photo,
+        "apply_async",
+        lambda args, task_id: tasks.process_photo.run(*args),
+    )
+    monkeypatch.setattr(tasks.control_redis, "get", lambda *args, **kwargs: None)
+
+    response = client.post(f"/api/photos/{photo_id}/rescan")
+
+    assert response.status_code == 202, response.text
+    with test_session() as db:
+        assert db.get(Scan, UUID(response.json()["id"])).status == "completed"
+        photo = db.get(Photo, photo_id)
+        assert photo.processing_status == "complete"
+        assert photo.processing_error is None
+        assert photo.width == 48
+        assert photo.height == 36
+        assert photo.file_size == original.stat().st_size
+        assert photo.thumbnail_path is not None
+        fingerprint = db.get(PhotoFingerprint, photo_id)
+        assert fingerprint is not None
+        assert fingerprint.sha256 == tasks._sha256_file(original)
 
 
 def test_paused_workers_leave_photo_jobs_pending(exclusion_app, monkeypatch) -> None:
