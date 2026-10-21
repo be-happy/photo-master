@@ -490,7 +490,17 @@ def test_library_source_inventory_lists_folders_and_saved_file_details(
     assert root_response.status_code == 200
     assert root_response.json()["source_status"] == "online"
     assert root_response.json()["folders"] == [
-        {"name": "album", "relative_path": "album"}
+        {
+            "name": "album",
+            "relative_path": "album",
+            "available": True,
+            "counts": {
+                "processing_incomplete": 1,
+                "preview_unavailable": 1,
+                "exact_fingerprint_missing": 1,
+                "visual_fingerprint_missing": 1,
+            },
+        }
     ]
 
     response = client.get("/api/library/source?folder=album&limit=1")
@@ -499,7 +509,26 @@ def test_library_source_inventory_lists_folders_and_saved_file_details(
     assert result["total"] == 2
     assert result["offset"] == 0
     assert result["limit"] == 1
-    assert result["folders"] == [{"name": "nested", "relative_path": "album/nested"}]
+    assert result["folder_available"] is True
+    assert result["counts"] == {
+        "processing_incomplete": 1,
+        "preview_unavailable": 1,
+        "exact_fingerprint_missing": 1,
+        "visual_fingerprint_missing": 1,
+    }
+    assert result["folders"] == [
+        {
+            "name": "nested",
+            "relative_path": "album/nested",
+            "available": True,
+            "counts": {
+                "processing_incomplete": 1,
+                "preview_unavailable": 1,
+                "exact_fingerprint_missing": 1,
+                "visual_fingerprint_missing": 1,
+            },
+        }
+    ]
     assert result["files"][0]["kind"] == "unsupported"
     assert result["files"][0]["extension"] == ".mov"
     next_page = client.get("/api/library/source?folder=album&limit=1&offset=1")
@@ -514,6 +543,54 @@ def test_library_source_inventory_lists_folders_and_saved_file_details(
     assert photo_result["preview_available"] is True
     assert photo_result["exact_fingerprint_available"] is True
     assert photo_result["visual_fingerprint_available"] is True
+
+
+def test_unavailable_library_folder_collapses_to_top_level_counts(
+    exclusion_app, monkeypatch
+) -> None:
+    client, test_session, photo_root = exclusion_app
+    nested_photo_path = photo_root / "album" / "nested" / "photo.jpg"
+    nested_photo_path.parent.mkdir(parents=True)
+    Image.new("RGB", (20, 24), "#889977").save(nested_photo_path)
+    with test_session() as db:
+        source = Source(root_path=str(photo_root), status="online")
+        db.add(source)
+        db.flush()
+        photo = Photo(
+            source_id=source.id,
+            file_path=str(nested_photo_path),
+            file_name=nested_photo_path.name,
+            processing_status="failed",
+        )
+        db.add(photo)
+        db.commit()
+
+    is_accessible = main._library_folder_is_accessible
+    monkeypatch.setattr(
+        main,
+        "_library_folder_is_accessible",
+        lambda root, folder: False if folder == "album" else is_accessible(root, folder),
+    )
+
+    root_result = client.get("/api/library/source").json()
+    assert root_result["folders"] == [
+        {
+            "name": "album",
+            "relative_path": "album",
+            "available": False,
+            "counts": {
+                "processing_incomplete": 1,
+                "preview_unavailable": 1,
+                "exact_fingerprint_missing": 1,
+                "visual_fingerprint_missing": 1,
+            },
+        }
+    ]
+    unavailable_result = client.get("/api/library/source?folder=album").json()
+    assert unavailable_result["folder_available"] is False
+    assert unavailable_result["folders"] == []
+    assert unavailable_result["files"] == []
+    assert unavailable_result["counts"] == root_result["folders"][0]["counts"]
 
 
 def test_folder_scan_only_reconciles_entries_inside_scanned_folder(

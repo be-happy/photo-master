@@ -112,9 +112,18 @@ class LibraryReport(BaseModel):
     by_file_type: list[ReportBucket]
 
 
+class LibrarySourceCounts(BaseModel):
+    processing_incomplete: int = 0
+    preview_unavailable: int = 0
+    exact_fingerprint_missing: int = 0
+    visual_fingerprint_missing: int = 0
+
+
 class LibrarySourceFolder(BaseModel):
     name: str
     relative_path: str
+    available: bool
+    counts: LibrarySourceCounts
 
 
 class LibrarySourceFile(BaseModel):
@@ -146,6 +155,8 @@ class LibrarySourceInventory(BaseModel):
     source_status: str
     last_scan_at: datetime | None
     folder: str
+    folder_available: bool
+    counts: LibrarySourceCounts
     folders: list[LibrarySourceFolder]
     total: int
     offset: int

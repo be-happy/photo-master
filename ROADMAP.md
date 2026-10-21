@@ -25,6 +25,11 @@ This document tracks completed and planned work. Checked items are complete. See
   - Allow an explicit per-folder scan to discover additions and updates only within that folder. Reconcile entries as missing only after a complete traversal confirms absence; preserve unseen entries on inaccessible or partial traversal, honor exclusions and configured symlink boundaries, and require confirmation before an empty folder scan marks existing catalog photos missing.
   - Keep unsupported-file inventory informational (path, extension, size, and modification time); do not open or modify unsupported file contents.
   - Add backend regression tests for pagination, stored-detail visibility, per-file reprocessing, scoped folder discovery/update, complete versus partial missing-file reconciliation, empty-folder confirmation, and unsupported-file reporting; type-check and production-build the UI. Document the source browser and targeted rescan behavior.
+- [x] Summarize Library source details by folder and handle unavailable top-level folders:
+  - For every folder row, show counts of supported catalog photos with incomplete processing, unavailable previews, missing exact fingerprints, and missing visual fingerprints; each count includes photos in the folder and all descendant folders.
+  - Preserve the normal folder tree and file browsing when the top-level folder is available.
+  - When a top-level folder is unavailable, show only its top-level row with the same recursive counts; hide nested folder rows and file details beneath it.
+  - Add backend regression coverage for recursive counts and unavailable top-level folders; type-check and production-build the UI. Document the summary behavior.
 - [x] Add an Activity/workers view showing worker online state and heartbeat, active photo/job, queue totals, and recent job successes/failures with file paths and error details.
 - [x] Add a Library report view summarizing cataloged metadata without rescanning originals: total photos and bytes, breakdowns by top-level folder (including library-root files), capture year, capture year-month grouped under selectable year tabs, camera, GPS present/missing, and file type; include unknown metadata buckets and byte totals for each breakdown.
 - [x] Refine Library report bucket presentation:

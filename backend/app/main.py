@@ -45,6 +45,7 @@ from app.schemas import (
     InboxScanResult,
     FolderScanRequest,
     LibraryReport,
+    LibrarySourceCounts,
     LibrarySourceFile,
     LibrarySourceFolder,
     LibrarySourceInventory,
@@ -357,6 +358,30 @@ def _path_is_in_library_scope(relative_path: str, scope_path: str | None) -> boo
     if scope_path is None:
         return True
     return relative_path == scope_path or relative_path.startswith(f"{scope_path}/")
+
+
+def _library_folder_is_accessible(root: Path, folder: str) -> bool:
+    path = root.joinpath(*PurePosixPath(folder).parts) if folder else root
+    try:
+        resolved = path.resolve(strict=True)
+        allowed_roots = (root.resolve(),) + tuple(
+            Path(configured_root).resolve()
+            for configured_root in (
+                settings.photo_library_symlink_root,
+                settings.photo_library_symlink_root_2,
+            )
+            if configured_root
+        )
+        if not any(
+            resolved == allowed or allowed in resolved.parents
+            for allowed in allowed_roots
+        ) or not resolved.is_dir():
+            return False
+        with os.scandir(resolved):
+            pass
+    except OSError:
+        return False
+    return True
 
 
 def _validate_library_folder(folder: str) -> tuple[str, Path]:
@@ -870,6 +895,10 @@ def library_source_inventory(
 ) -> LibrarySourceInventory:
     normalized_folder = _normalized_library_folder(folder)
     root = settings.photo_root.resolve()
+    root_available = _library_folder_is_accessible(root, "")
+    folder_available = root_available and _library_folder_is_accessible(
+        root, normalized_folder
+    )
     folder_prefix = f"{normalized_folder}/" if normalized_folder else ""
     file_path_prefix = (
         f"{root.as_posix().rstrip('/')}/{folder_prefix}"
@@ -899,18 +928,62 @@ def library_source_inventory(
             ).all()
 
     folders: dict[str, str] = {}
+    folder_counts: dict[str, dict[str, int]] = {}
+    current_counts = {
+        "processing_incomplete": 0,
+        "preview_unavailable": 0,
+        "exact_fingerprint_missing": 0,
+        "visual_fingerprint_missing": 0,
+    }
     files: list[LibrarySourceFile] = []
     for photo, fingerprint in photos:
         relative_path = _relative_catalog_path(photo.file_path, root)
         if relative_path is None or not relative_path.startswith(folder_prefix):
             continue
         remainder = relative_path[len(folder_prefix) :]
+        preview_available = library_preview_path(
+            settings.preview_root, photo.id
+        ).is_file()
+        photo_counts = {
+            "processing_incomplete": int(photo.processing_status != "complete"),
+            "preview_unavailable": int(not preview_available),
+            "exact_fingerprint_missing": int(
+                not fingerprint or not fingerprint.sha256
+            ),
+            "visual_fingerprint_missing": int(
+                not fingerprint
+                or not fingerprint.visual_hash
+                or not fingerprint.visual_color_hash
+            ),
+        }
+        for key, value in photo_counts.items():
+            current_counts[key] += value
+        folder_parts = relative_path.split("/")[:-1]
+        for index in range(1, len(folder_parts) + 1):
+            folder_path = "/".join(folder_parts[:index])
+            if normalized_folder and not _path_is_in_library_scope(
+                folder_path, normalized_folder
+            ):
+                continue
+            counts = folder_counts.setdefault(
+                folder_path,
+                {
+                    "processing_incomplete": 0,
+                    "preview_unavailable": 0,
+                    "exact_fingerprint_missing": 0,
+                    "visual_fingerprint_missing": 0,
+                },
+            )
+            for key, value in photo_counts.items():
+                counts[key] += value
         if "/" in remainder:
             name = remainder.split("/", 1)[0]
             child_path = f"{folder_prefix}{name}".rstrip("/")
-            folders[child_path] = name
+            if not normalized_folder or folder_available:
+                folders[child_path] = name
             continue
-        preview_path = library_preview_path(settings.preview_root, photo.id)
+        if not folder_available:
+            continue
         files.append(
             LibrarySourceFile(
                 kind="photo",
@@ -931,7 +1004,7 @@ def library_source_inventory(
                 height=photo.height,
                 latitude=photo.latitude,
                 longitude=photo.longitude,
-                preview_available=preview_path.is_file(),
+                preview_available=preview_available,
                 exact_fingerprint_available=bool(fingerprint and fingerprint.sha256),
                 visual_fingerprint_available=bool(
                     fingerprint
@@ -948,7 +1021,10 @@ def library_source_inventory(
         if "/" in remainder:
             name = remainder.split("/", 1)[0]
             child_path = f"{folder_prefix}{name}".rstrip("/")
-            folders[child_path] = name
+            if not normalized_folder or folder_available:
+                folders[child_path] = name
+            continue
+        if not folder_available:
             continue
         files.append(
             LibrarySourceFile(
@@ -969,8 +1045,28 @@ def library_source_inventory(
         source_status=source.status if source else "not_scanned",
         last_scan_at=source.last_scan_at if source else None,
         folder=normalized_folder,
+        folder_available=folder_available,
+        counts=LibrarySourceCounts(**current_counts),
         folders=[
-            LibrarySourceFolder(name=name, relative_path=relative_path)
+            LibrarySourceFolder(
+                name=name,
+                relative_path=relative_path,
+                available=(
+                    root_available
+                    and _library_folder_is_accessible(root, relative_path)
+                ),
+                counts=LibrarySourceCounts(
+                    **folder_counts.get(
+                        relative_path,
+                        {
+                            "processing_incomplete": 0,
+                            "preview_unavailable": 0,
+                            "exact_fingerprint_missing": 0,
+                            "visual_fingerprint_missing": 0,
+                        },
+                    )
+                ),
+            )
             for relative_path, name in sorted(
                 folders.items(), key=lambda item: item[1].casefold()
             )

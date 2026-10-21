@@ -123,12 +123,28 @@ type LibrarySourceFile = {
   visual_fingerprint_available: boolean;
 };
 
+type LibrarySourceCounts = {
+  processing_incomplete: number;
+  preview_unavailable: number;
+  exact_fingerprint_missing: number;
+  visual_fingerprint_missing: number;
+};
+
+type LibrarySourceFolder = {
+  name: string;
+  relative_path: string;
+  available: boolean;
+  counts: LibrarySourceCounts;
+};
+
 type LibrarySourceInventory = {
   root: string;
   source_status: string;
   last_scan_at: string | null;
   folder: string;
-  folders: { name: string; relative_path: string }[];
+  folder_available: boolean;
+  counts: LibrarySourceCounts;
+  folders: LibrarySourceFolder[];
   total: number;
   offset: number;
   limit: number;
@@ -421,6 +437,24 @@ function ReportShare({
   );
 }
 
+function LibrarySourceCountsView({ counts }: { counts: LibrarySourceCounts }) {
+  const countItems = [
+    ["Processing incomplete", counts.processing_incomplete],
+    ["Preview unavailable", counts.preview_unavailable],
+    ["Exact fingerprint missing", counts.exact_fingerprint_missing],
+    ["Visual fingerprint missing", counts.visual_fingerprint_missing],
+  ] as const;
+  return (
+    <div className="source-folder-counts">
+      {countItems.map(([label, count]) => (
+        <span key={label}>
+          {label}: <strong>{count.toLocaleString()}</strong>
+        </span>
+      ))}
+    </div>
+  );
+}
+
 function YearMonthReportTable({
   buckets,
   onSelect,
@@ -693,7 +727,7 @@ function App() {
       }
     }
     void loadSourceInventory();
-    const timer = window.setInterval(() => void loadSourceInventory(false), 5000);
+    const timer = window.setInterval(() => void loadSourceInventory(false), 30000);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
@@ -1749,13 +1783,20 @@ function App() {
             <div className="source-current-folder">
               <div>
                 <h3>{sourceFolder || "Library root"}</h3>
-                <p>{sourceInventory?.total.toLocaleString() ?? "…"} files in this folder</p>
+                <p>
+                  {sourceInventory?.folder_available
+                    ? `${sourceInventory.total.toLocaleString()} files in this folder`
+                    : "Folder unavailable; showing saved catalog counts"}
+                </p>
+                {sourceInventory && (
+                  <LibrarySourceCountsView counts={sourceInventory.counts} />
+                )}
               </div>
               <button
                 className="button quiet"
                 type="button"
                 onClick={() => void startFolderScan()}
-                disabled={busy || !sourceInventory || sourceInventory.source_status === "offline"}
+                disabled={busy || !sourceInventory?.folder_available}
               >
                 Scan this folder
               </button>
@@ -1803,40 +1844,65 @@ function App() {
               <p className="muted-panel">Folder inventory is unavailable.</p>
             ) : (
               <>
-                {sourceInventory.folders.length > 0 && (
+                {!sourceInventory.folder_available && sourceFolder && (
+                  <p className="source-unavailable-note">
+                    Restore access to this folder to browse its nested folders and file details.
+                  </p>
+                )}
+                {!sourceInventory.folder_available && !sourceFolder && (
+                  <p className="source-unavailable-note">
+                    The Library root is unavailable. Known top-level folders are shown with
+                    their saved catalog counts.
+                  </p>
+                )}
+                {(sourceInventory.folder_available || !sourceFolder) &&
+                  sourceInventory.folders.length > 0 && (
                   <div className="source-folder-list" aria-label="Subfolders">
                     {sourceInventory.folders.map((folder) => (
-                      <div className="source-folder-row" key={folder.relative_path}>
-                        <button
-                          className="source-folder-link"
-                          type="button"
-                          onClick={() => {
-                            setSourceFolder(folder.relative_path);
-                            setSourceOffset(0);
-                          }}
-                        >
-                          <span aria-hidden="true">▸</span>
-                          <strong>{folder.name}</strong>
-                        </button>
-                        <button
-                          className="button quiet"
-                          type="button"
-                          disabled={busy || sourceInventory.source_status === "offline"}
-                          onClick={() => void startFolderScan(folder.relative_path)}
-                        >
-                          Scan folder
-                        </button>
+                      <div
+                        className={`source-folder-row ${folder.available ? "" : "unavailable"}`}
+                        key={folder.relative_path}
+                      >
+                        <div className="source-folder-row-main">
+                          {folder.available ? (
+                            <button
+                              className="source-folder-link"
+                              type="button"
+                              onClick={() => {
+                                setSourceFolder(folder.relative_path);
+                                setSourceOffset(0);
+                              }}
+                            >
+                              <span aria-hidden="true">▸</span>
+                              <strong>{folder.name}</strong>
+                            </button>
+                          ) : (
+                            <strong className="source-folder-name">{folder.name}</strong>
+                          )}
+                          {!folder.available && <span className="source-folder-unavailable">Unavailable</span>}
+                          {folder.available && (
+                            <button
+                              className="button quiet"
+                              type="button"
+                              disabled={busy}
+                              onClick={() => void startFolderScan(folder.relative_path)}
+                            >
+                              Scan folder
+                            </button>
+                          )}
+                        </div>
+                        <LibrarySourceCountsView counts={folder.counts} />
                       </div>
                     ))}
                   </div>
                 )}
 
-                {sourceInventory.files.length === 0 ? (
+                {sourceInventory.folder_available && sourceInventory.files.length === 0 ? (
                   <p className="muted-panel source-empty">
                     No files are cataloged in this folder yet. Scan this folder to discover
                     current files and update its inventory.
                   </p>
-                ) : (
+                ) : sourceInventory.folder_available && (
                   <div className="source-file-list">
                     {sourceInventory.files.map((file) => (
                       <article className="source-file-card" key={`${file.kind}:${file.relative_path}`}>
