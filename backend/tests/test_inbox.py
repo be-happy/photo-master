@@ -187,10 +187,17 @@ def test_inbox_scan_classifies_exact_unmatched_and_damaged_files(
             for item in db.scalars(select(InboxItem).where(InboxItem.scan_id == scan_id)).all()
         }
         assert scan.status == "completed"
+        assert {
+            name: items[name].status
+            for name in ("rotated-resized.jpg", "cropped-copy.webp")
+        } == {
+            "rotated-resized.jpg": "possible_match",
+            "cropped-copy.webp": "unmatched",
+        }
         assert (scan.total_items, scan.exact_matches, scan.unmatched, scan.damaged) == (
             7,
             2,
-            2,
+            3,
             1,
         )
         assert items["copy.jpg"].status == "exact_duplicate"
@@ -199,7 +206,7 @@ def test_inbox_scan_classifies_exact_unmatched_and_damaged_files(
         assert items["color-lookalike.jpg"].status == "unmatched"
         assert items["broken.jpg"].status == "damaged"
         assert items["rotated-resized.jpg"].status == "possible_match"
-        assert items["cropped-copy.webp"].status == "possible_match"
+        assert items["cropped-copy.webp"].status == "unmatched"
         assert db.scalar(select(PhotoFingerprint).where(PhotoFingerprint.photo_id == photo.id))
         assert db.scalar(
             select(InboxMatch).where(InboxMatch.inbox_item_id == items["copy.jpg"].id)
@@ -217,15 +224,6 @@ def test_inbox_scan_classifies_exact_unmatched_and_damaged_files(
         assert visual_match.photo_id == photo.id
         assert visual_match.match_type == "visual"
         assert visual_match.distance <= 3
-        cropped_match = db.scalar(
-            select(InboxMatch).where(
-                InboxMatch.inbox_item_id == items["cropped-copy.webp"].id
-            )
-        )
-        assert cropped_match.photo_id == photo.id
-        assert cropped_match.match_type == "visual"
-        assert cropped_match.distance <= 6
-
     tasks.process_inbox_item.run(str(copy_item_id), str(scan_id))
     with test_session() as db:
         assert db.get(InboxScan, scan_id).items_finished == completed_items
@@ -248,8 +246,8 @@ def test_inbox_scan_classifies_exact_unmatched_and_damaged_files(
     assert catalog_progress["inbox_catalog_photos_total"] == 1
     assert progress_updates[-1]["inbox_items_checked"] == 7
     assert progress_updates[-1]["inbox_exact_matches"] == 2
-    assert progress_updates[-1]["inbox_possible_matches"] == 2
-    assert progress_updates[-1]["inbox_unmatched"] == 2
+    assert progress_updates[-1]["inbox_possible_matches"] == 1
+    assert progress_updates[-1]["inbox_unmatched"] == 3
     assert progress_updates[-1]["inbox_damaged"] == 1
 
     response = client.get("/api/inbox")
@@ -259,9 +257,9 @@ def test_inbox_scan_classifies_exact_unmatched_and_damaged_files(
     assert result["rotated-resized.jpg"]["visual_matches"][0]["distance"] <= 3
     assert result["copy.jpg"]["matches"][0]["file_path"] == str(original)
     assert result["copy.CR2"]["matches"][0]["file_path"] == str(original)
-    assert response.json()["scan"]["possible_matches"] == 2
+    assert response.json()["scan"]["possible_matches"] == 1
     assert result["new.jpg"]["visual_matches"] == []
-    assert result["cropped-copy.webp"]["visual_matches"][0]["photo"]["file_path"] == str(original)
+    assert result["cropped-copy.webp"]["visual_matches"] == []
     assert result["copy.jpg"]["thumbnail_available"] is True
     thumbnail = client.get(f"/api/inbox/items/{result['copy.jpg']['id']}/thumbnail")
     assert thumbnail.status_code == 200
@@ -731,8 +729,11 @@ def test_inbox_matches_originals_found_through_library_symlink(inbox_client) -> 
     assert client.get("/api/inbox").status_code == 200
 
 
-def test_visual_candidates_are_ranked_by_hash_distance(inbox_client) -> None:
+def test_visual_candidates_are_ranked_by_hash_distance(
+    inbox_client, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     _, test_session, photo_root, _ = inbox_client
+    monkeypatch.setattr(tasks, "images_are_geometric_matches", lambda *_paths: True)
     base_hash = "1122334455667788"
     nearby_hash = "1122334455667789"
     with test_session() as db:
@@ -765,11 +766,92 @@ def test_visual_candidates_are_ranked_by_hash_distance(inbox_client) -> None:
         db.flush()
 
         candidates = tasks._visual_candidates(
-            db, ":".join([base_hash] * 8), "ff" * 24
+            db,
+            ":".join([base_hash] * 8),
+            "ff" * 24,
+            [],
+            tmp_path / "query.jpg",
         )
 
     assert [photo.file_name for photo, _ in candidates] == ["nearer.jpg", "nearest.jpg"]
     assert [distance for _, distance in candidates] == [0, 1]
+
+
+def test_regional_visual_matches_need_two_distinct_close_regions() -> None:
+    catalog_hash = "0000000000000000"
+    query_hash = "ffffffffffffffff"
+
+    assert (
+        tasks._corroborated_regional_distance(
+            query_hash,
+            [catalog_hash],
+            catalog_hash,
+            [],
+        )
+        is None
+    )
+    assert (
+        tasks._corroborated_regional_distance(
+            query_hash,
+            [catalog_hash, "0000000000000001"],
+            catalog_hash,
+            [],
+        )
+        == 0
+    )
+    assert (
+        tasks._corroborated_regional_distance(
+            query_hash,
+            [catalog_hash, catalog_hash],
+            catalog_hash,
+            [],
+        )
+        is None
+    )
+
+
+def test_single_regional_visual_match_does_not_suggest_a_candidate(
+    inbox_client, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _, test_session, photo_root, _ = inbox_client
+    monkeypatch.setattr(tasks, "images_are_geometric_matches", lambda *_paths: False)
+    query_hash = ":".join(["0000000000000000"] * 8)
+    catalog_hash = ":".join(["ffffffffffffffff"] * 8)
+    color_hash = "ff" * 24
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        db.add(source)
+        db.flush()
+        photo = Photo(
+            source_id=source.id,
+            file_path=str(photo_root / "unrelated.jpg"),
+            file_name="unrelated.jpg",
+            availability="available",
+        )
+        db.add(photo)
+        db.flush()
+        db.add(
+            PhotoFingerprint(
+                photo_id=photo.id,
+                file_size=1,
+                modified_ns=1,
+                sha256="0" * 64,
+                visual_hash=catalog_hash,
+                visual_color_hash=color_hash,
+            )
+        )
+        tasks._index_visual_fingerprint(db, photo.id, catalog_hash)
+        db.flush()
+
+        candidates = tasks._visual_candidates(
+            db,
+            query_hash,
+            color_hash,
+            ["ffffffffffffffff"],
+            tmp_path / "query.jpg",
+        )
+
+    assert candidates == []
 
 
 def test_reviewed_inbox_duplicate_can_be_trashed_and_restored(inbox_client) -> None:

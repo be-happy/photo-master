@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import UUID, uuid4
 
+import rawpy
 from celery import Celery
 from celery.exceptions import Retry
 from celery.signals import task_postrun, task_prerun, worker_ready, worker_shutdown
@@ -42,6 +43,7 @@ from app.processing import (
     visual_region_bands,
     visual_color_similarity,
 )
+from app.visual_matching import images_are_geometric_matches
 
 settings = get_settings()
 celery_app = Celery(
@@ -58,6 +60,9 @@ control_redis = Redis.from_url(settings.control_redis_url, decode_responses=True
 logger = logging.getLogger(__name__)
 _worker_heartbeat_threads: dict[str, threading.Event] = {}
 _MIN_VISUAL_COLOR_SIMILARITY = 0.65
+_MAX_REGIONAL_VISUAL_DISTANCE = 4
+_MIN_REGIONAL_VISUAL_SUPPORT = 2
+_MAX_VISUAL_CANDIDATES_TO_VERIFY = 20
 
 
 def _worker_key(hostname: str, kind: str) -> str:
@@ -200,11 +205,45 @@ def _decode_region_hashes(value: str | None) -> list[str]:
     return hashes
 
 
+def _corroborated_regional_distance(
+    query_hash: str,
+    query_regions: list[str],
+    catalog_hash: str,
+    catalog_regions: list[str],
+) -> int | None:
+    query_region_distances = [
+        visual_hash_distance(catalog_hash, region) for region in set(query_regions)
+    ]
+    catalog_region_distances = [
+        visual_hash_distance(query_hash, region) for region in set(catalog_regions)
+    ]
+    query_region_matches = sum(
+        distance <= _MAX_REGIONAL_VISUAL_DISTANCE
+        for distance in query_region_distances
+    )
+    catalog_region_matches = sum(
+        distance <= _MAX_REGIONAL_VISUAL_DISTANCE
+        for distance in catalog_region_distances
+    )
+    if (
+        max(query_region_matches, catalog_region_matches)
+        < _MIN_REGIONAL_VISUAL_SUPPORT
+    ):
+        return None
+    regional_distances = [
+        distance
+        for distance in (*query_region_distances, *catalog_region_distances)
+        if distance <= _MAX_REGIONAL_VISUAL_DISTANCE
+    ]
+    return min(regional_distances)
+
+
 def _visual_candidates(
     db,
     value: str,
     color_value: str,
-    region_hashes: list[str] | None = None,
+    region_hashes: list[str],
+    query_path: Path,
 ) -> list[tuple[Photo, int]]:
     query_hashes = [value, *(region_hashes or [])]
     values_by_band: dict[int, set[int]] = {}
@@ -256,15 +295,30 @@ def _visual_candidates(
             continue
         if full_frame_distance <= 3:
             continue
-        regional_distances = [
-            visual_hash_distance(query_hash, catalog_hash)
-            for query_index, query_hash in enumerate(query_hashes)
-            for catalog_index, catalog_hash in enumerate(catalog_hashes)
-            if query_index == 0 or catalog_index == 0
-        ]
-        if regional_distances and min(regional_distances) <= 6:
-            candidates.append((photo, min(regional_distances)))
-    return sorted(candidates, key=lambda candidate: (candidate[1], candidate[0].file_path))[:5]
+        regional_distance = _corroborated_regional_distance(
+            value,
+            region_hashes or [],
+            fingerprint,
+            _decode_region_hashes(stored_regions),
+        )
+        if regional_distance is not None:
+            candidates.append((photo, regional_distance))
+    ranked_candidates = sorted(
+        candidates, key=lambda candidate: (candidate[1], candidate[0].file_path)
+    )
+    verified = []
+    for photo, distance in ranked_candidates[:_MAX_VISUAL_CANDIDATES_TO_VERIFY]:
+        try:
+            if images_are_geometric_matches(query_path, Path(photo.file_path)):
+                verified.append((photo, distance))
+        except (OSError, ValueError, rawpy.LibRawError) as error:
+            logger.warning(
+                "Could not verify visual candidate %s against %s: %s",
+                query_path,
+                photo.file_path,
+                error,
+            )
+    return verified[:5]
 
 
 def _scan_exclusion_patterns(db, scan_type: str, scan_id: UUID) -> list[str]:
@@ -1475,6 +1529,7 @@ def process_inbox_item(self, item_id: str, scan_id_text: str) -> None:
                                 _decode_region_hashes(
                                     inbox_item.visual_region_hashes
                                 ),
+                                resolved_path,
                             )
                             if inbox_item.visual_hash and inbox_item.visual_color_hash
                             else []

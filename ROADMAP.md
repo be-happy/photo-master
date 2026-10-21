@@ -47,6 +47,16 @@ This document tracks completed and planned work. Checked items are complete. See
   - Match regional candidates to support same-photo duplicates that have been cropped, resized, rotated, or re-encoded into another supported format; do not require global color-histogram similarity to accept crop candidates.
   - Refresh missing regional fingerprints for existing catalog photos during Inbox fingerprint preparation; leave exact SHA-256 matching unchanged and keep visual matches as manual-review suggestions.
   - Test several crop sizes, crop combined with rotation/resizing/re-encoding, unrelated images, index lookup, and migration/refresh of existing catalog fingerprints. Document expected storage/compute overhead and that very tight crops may remain difficult.
+- [x] Reduce false-positive Inbox crop suggestions:
+  - Tighten the regional/crop candidate path, which previously accepted a single regional perceptual-hash comparison, by requiring at least two distinct regional comparisons within a stricter distance.
+  - Keep exact SHA-256 matching and whole-frame visual matching behavior unchanged; visual suggestions remain manual-review-only.
+  - Retain end-to-end crop/resize/rotation/re-encoding duplicate coverage; add candidate-level lookalike cases proving one matching regional fingerprint is insufficient and duplicate hashes do not count as separate evidence.
+  - Document the precision/recall tradeoff, including that small or unusual crops may no longer be suggested.
+- [x] Verify visual duplicate candidates using geometric feature matching:
+  - Treat perceptual whole-frame and regional hashes as candidate retrieval only; verify visual candidates against image features that must agree under a geometrically consistent transform.
+  - Apply verification to both whole-frame and crop-derived visual candidates while leaving exact SHA-256 matching unchanged and keeping possible matches review-only.
+  - Reject all four user-reported false-positive Inbox examples against their suggested catalog photos; use generated fixtures for committed regression tests and do not add personal photo files to the repository.
+  - Cover true resized, rotated, cropped, and re-encoded copies as well as unrelated pairs sharing similar local patches; document dependency, processing/storage costs, and reduced recall for low-detail or very tight crops.
 - [ ] Add integration coverage for rescans, inaccessible sources, missing-and-returning originals, empty-scan confirmation, queue recovery, and worker pause behavior.
 - [x] Support Canon CR2 RAW photos in Library and Inbox:
   - Add `.cr2` to the centralized supported-format handling so scans catalog CR2 files instead of only listing them as unsupported.
