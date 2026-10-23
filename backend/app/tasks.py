@@ -142,11 +142,13 @@ def _record_active_task(task_id: str, task, **_: object) -> None:
             "app.scan_inbox",
             "app.process_library_item",
             "app.process_inbox_item",
+            "app.process_inbox_match",
         } and task_args:
             active_task["scan_id"] = str(task_args[0])
             if task.name in {
                 "app.process_library_item",
                 "app.process_inbox_item",
+                "app.process_inbox_match",
             } and len(task_args) > 1:
                 active_task["scan_id"] = str(task_args[1])
         control_redis.hset(
@@ -556,7 +558,12 @@ def _queue_scan_item(
         item.photo_id = photo_id
     db.commit()
     try:
-        task = process_library_item if scan_type == "library" else process_inbox_item
+        if scan_type == "library":
+            task = process_library_item
+        elif item_kind == "match":
+            task = process_inbox_match
+        else:
+            task = process_inbox_item
         task.apply_async(
             args=[str(item.id), str(scan_id)],
             task_id=str(item.id),
@@ -576,6 +583,92 @@ def _queue_scan_item(
         db.commit()
         raise
     return item.id
+
+
+def _queue_ready_inbox_matches(scan_id: UUID) -> None:
+    with SessionLocal() as db:
+        scan = db.scalar(
+            select(InboxScan).where(InboxScan.id == scan_id).with_for_update()
+        )
+        if (
+            scan is None
+            or scan.catalog_photos_finished < scan.catalog_photos_total
+        ):
+            return
+        analyzed_items = db.execute(
+            select(ScanItem, InboxItem.id)
+            .join(
+                InboxItem,
+                and_(
+                    InboxItem.scan_id == scan_id,
+                    InboxItem.relative_path == ScanItem.relative_path,
+                    InboxItem.status == "matching",
+                ),
+            )
+            .where(
+                ScanItem.scan_type == "inbox",
+                ScanItem.scan_id == scan_id,
+                ScanItem.item_kind == "file",
+                ScanItem.status == "complete",
+            )
+        ).all()
+        if not analyzed_items:
+            return
+
+        relative_paths = [item.relative_path for item, _ in analyzed_items]
+        existing_paths = set(
+            db.scalars(
+                select(ScanItem.relative_path).where(
+                    ScanItem.scan_type == "inbox",
+                    ScanItem.scan_id == scan_id,
+                    ScanItem.item_kind == "match",
+                    ScanItem.relative_path.in_(relative_paths),
+                )
+            ).all()
+        )
+        match_items = []
+        for analyzed_item, _inbox_item_id in analyzed_items:
+            if analyzed_item.relative_path in existing_paths:
+                continue
+            match_items.append(
+                ScanItem(
+                    scan_type="inbox",
+                    scan_id=scan_id,
+                    item_kind="match",
+                    relative_path=analyzed_item.relative_path,
+                    file_path=analyzed_item.file_path,
+                )
+            )
+        if not match_items:
+            return
+
+        db.add_all(match_items)
+        scan.items_total += len(match_items)
+        db.commit()
+        queued = [
+            (item.id, item.scan_id, item.relative_path)
+            for item in match_items
+        ]
+
+    for item_id, queued_scan_id, relative_path in queued:
+        try:
+            process_inbox_match.apply_async(
+                args=[str(item_id), str(queued_scan_id)],
+                task_id=str(item_id),
+            )
+        except Exception as error:
+            with SessionLocal() as db:
+                inbox_item = db.scalar(
+                    select(InboxItem).where(
+                        InboxItem.scan_id == queued_scan_id,
+                        InboxItem.relative_path == relative_path,
+                    )
+                )
+                if inbox_item is not None:
+                    inbox_item.status = "match_failed"
+                    inbox_item.error = f"Could not enqueue Library match: {error}"
+                    db.commit()
+            _finish_scan_item(item_id, error)
 
 
 def _finish_scan_item(item_id: UUID, error: Exception | None = None) -> None:
@@ -605,6 +698,7 @@ def _finish_scan_item(item_id: UUID, error: Exception | None = None) -> None:
     if item.scan_type == "library":
         _finalize_library_scan(item.scan_id)
     elif item.scan_type == "inbox":
+        _queue_ready_inbox_matches(item.scan_id)
         _finalize_inbox_scan(item.scan_id)
 
 
@@ -1372,7 +1466,7 @@ def scan_inbox(self, scan_id: str) -> None:
                     self.request.id or scan_id,
                     self,
                     current_path="",
-                    inbox_items_checked=completed_scan.items_finished,
+                    inbox_items_checked=completed_scan.total_items,
                     inbox_exact_matches=completed_scan.exact_matches,
                     inbox_possible_matches=completed_scan.possible_matches,
                     inbox_unmatched=completed_scan.unmatched,
@@ -1503,17 +1597,7 @@ def process_inbox_item(self, item_id: str, scan_id_text: str) -> None:
                     )
             return
 
-        with SessionLocal() as db:
-            inbox_scan = db.get(InboxScan, scan_id)
-            if inbox_scan is None:
-                raise ValueError(f"Inbox scan for item {item_id} no longer exists")
-            if inbox_scan.catalog_photos_finished < inbox_scan.catalog_photos_total:
-                pending_item = db.get(ScanItem, item_uuid)
-                if pending_item:
-                    pending_item.status = "queued"
-                    db.commit()
-                raise self.retry(countdown=10)
-        _set_active_task_stage(item_id, self, "Inspecting inbox file")
+        _set_active_task_stage(item_id, self, "Analyzing inbox file")
         _update_active_task(item_id, self, current_path=str(path), scan_id=scan_id_text)
         if is_excluded(relative_path, patterns):
             _finish_scan_item(item_uuid)
@@ -1565,13 +1649,13 @@ def process_inbox_item(self, item_id: str, scan_id_text: str) -> None:
                 inbox_item.visual_hash = None
                 inbox_item.visual_color_hash = None
                 inbox_item.visual_region_hashes = None
+                inbox_item.status = "processing"
                 db.execute(
                     delete(InboxMatch).where(InboxMatch.inbox_item_id == inbox_item.id)
                 )
                 thumbnail_path = inbox_preview_path(
                     settings.preview_root, inbox_item.id
                 )
-                analysis_error = None
                 try:
                     inbox_item.file_size = file_stat.st_size
                     inbox_item.modified_ns = file_stat.st_mtime_ns
@@ -1594,10 +1678,9 @@ def process_inbox_item(self, item_id: str, scan_id_text: str) -> None:
                     for key, value in metadata.items():
                         setattr(inbox_item, key, value)
                     inbox_item.thumbnail_path = str(thumbnail_path)
-                    inbox_item.status = "unmatched"
+                    inbox_item.status = "matching"
                     inbox_item.error = None
                 except Exception as error:
-                    analysis_error = error
                     if thumbnail_path.exists():
                         thumbnail_path.unlink()
                     inbox_item.thumbnail_path = None
@@ -1615,57 +1698,137 @@ def process_inbox_item(self, item_id: str, scan_id_text: str) -> None:
                         "height",
                     ):
                         setattr(inbox_item, key, None)
-                if analysis_error is None:
-                    exact_photo_ids = list(
-                        db.scalars(
-                            select(PhotoFingerprint.photo_id)
-                            .join(Photo, Photo.id == PhotoFingerprint.photo_id)
-                            .where(
-                                PhotoFingerprint.sha256 == inbox_item.sha256,
-                                Photo.availability == "available",
-                            )
-                        ).all()
-                    )
-                    if exact_photo_ids:
-                        inbox_item.status = "exact_duplicate"
-                        db.add_all(
-                            InboxMatch(
-                                inbox_item_id=inbox_item.id,
-                                photo_id=photo_id,
-                                match_type="exact",
-                            )
-                            for photo_id in exact_photo_ids
-                        )
-                    else:
-                        candidates = (
-                            _visual_candidates(
-                                db,
-                                inbox_item.visual_hash,
-                                inbox_item.visual_color_hash,
-                                _decode_region_hashes(
-                                    inbox_item.visual_region_hashes
-                                ),
-                                resolved_path,
-                            )
-                            if inbox_item.visual_hash and inbox_item.visual_color_hash
-                            else []
-                        )
-                        if candidates:
-                            inbox_item.status = "possible_match"
-                            db.add_all(
-                                InboxMatch(
-                                    inbox_item_id=inbox_item.id,
-                                    photo_id=photo.id,
-                                    match_type="visual",
-                                    distance=distance,
-                                )
-                                for photo, distance in candidates
-                            )
                 db.commit()
         _finish_scan_item(item_uuid)
     except Retry:
         raise
     except Exception as error:
+        _finish_scan_item(item_uuid, error)
+        raise
+
+
+@celery_app.task(bind=True, name="app.process_inbox_match", max_retries=None)
+def process_inbox_match(self, item_id: str, scan_id_text: str) -> None:
+    item_uuid = UUID(item_id)
+    with SessionLocal() as db:
+        scan_item = db.get(ScanItem, item_uuid)
+        if scan_item is None:
+            raise ValueError(f"Inbox match task {item_id} no longer exists")
+        if scan_item.status in {"complete", "failed"}:
+            return
+        if _workers_are_paused():
+            if scan_item.status != "queued":
+                scan_item.status = "queued"
+                db.commit()
+            raise self.retry(countdown=5)
+        scan_item.status = "processing"
+        db.commit()
+        scan_id = scan_item.scan_id
+        relative_path = scan_item.relative_path
+        path = Path(scan_item.file_path)
+
+    try:
+        _set_active_task_stage(item_id, self, "Matching against Library")
+        _update_active_task(
+            item_id, self, current_path=str(path), scan_id=scan_id_text
+        )
+        with SessionLocal() as db:
+            scan = db.get(InboxScan, scan_id)
+            if scan is None:
+                raise ValueError(f"Inbox scan for match task {item_id} no longer exists")
+            if scan.catalog_photos_finished < scan.catalog_photos_total:
+                pending_item = db.get(ScanItem, item_uuid)
+                if pending_item:
+                    pending_item.status = "queued"
+                    db.commit()
+                raise self.retry(countdown=10)
+            inbox_item = db.scalar(
+                select(InboxItem).where(
+                    InboxItem.scan_id == scan_id,
+                    InboxItem.relative_path == relative_path,
+                )
+            )
+            if inbox_item is None:
+                raise ValueError(f"Analyzed Inbox item {relative_path} no longer exists")
+            if inbox_item.status != "matching":
+                raise ValueError(
+                    f"Inbox item {relative_path} is not ready for matching"
+                )
+
+            inbox_root = settings.inbox_root.resolve()
+            resolved_path = path.resolve(strict=True)
+            resolved_path.relative_to(inbox_root)
+            file_stat = resolved_path.stat()
+            if not stat_module.S_ISREG(file_stat.st_mode):
+                raise OSError("Not a regular file inside the inbox")
+            if (file_stat.st_size, file_stat.st_mtime_ns) != (
+                inbox_item.file_size,
+                inbox_item.modified_ns,
+            ):
+                raise OSError("Inbox file changed after it was analyzed")
+
+            db.execute(
+                delete(InboxMatch).where(InboxMatch.inbox_item_id == inbox_item.id)
+            )
+            exact_photo_ids = list(
+                db.scalars(
+                    select(PhotoFingerprint.photo_id)
+                    .join(Photo, Photo.id == PhotoFingerprint.photo_id)
+                    .where(
+                        PhotoFingerprint.sha256 == inbox_item.sha256,
+                        Photo.availability == "available",
+                    )
+                ).all()
+            )
+            if exact_photo_ids:
+                inbox_item.status = "exact_duplicate"
+                db.add_all(
+                    InboxMatch(
+                        inbox_item_id=inbox_item.id,
+                        photo_id=matched_photo_id,
+                        match_type="exact",
+                    )
+                    for matched_photo_id in exact_photo_ids
+                )
+            else:
+                candidates = (
+                    _visual_candidates(
+                        db,
+                        inbox_item.visual_hash,
+                        inbox_item.visual_color_hash,
+                        _decode_region_hashes(inbox_item.visual_region_hashes),
+                        resolved_path,
+                    )
+                    if inbox_item.visual_hash and inbox_item.visual_color_hash
+                    else []
+                )
+                inbox_item.status = "possible_match" if candidates else "unmatched"
+                db.add_all(
+                    InboxMatch(
+                        inbox_item_id=inbox_item.id,
+                        photo_id=photo.id,
+                        match_type="visual",
+                        distance=distance,
+                    )
+                    for photo, distance in candidates
+                )
+            inbox_item.error = None
+            db.commit()
+        _finish_scan_item(item_uuid)
+    except Retry:
+        raise
+    except Exception as error:
+        with SessionLocal() as db:
+            inbox_item = db.scalar(
+                select(InboxItem).where(
+                    InboxItem.scan_id == scan_id,
+                    InboxItem.relative_path == relative_path,
+                )
+            )
+            if inbox_item is not None:
+                inbox_item.status = "match_failed"
+                inbox_item.error = f"Could not match against Library: {error}"
+                db.commit()
         _finish_scan_item(item_uuid, error)
         raise
 

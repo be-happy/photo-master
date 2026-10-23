@@ -1099,6 +1099,7 @@ def test_photo_search_filters_match_library_report_buckets(
 def test_worker_activity_includes_worker_heartbeat_and_recent_errors(test_client, monkeypatch) -> None:
     client, test_session = test_client
     inbox_processing_item_id = uuid4()
+    inbox_match_item_id = uuid4()
     inbox_queued_item_id = uuid4()
     inbox_stale_item_id = uuid4()
 
@@ -1113,6 +1114,7 @@ def test_worker_activity_includes_worker_heartbeat_and_recent_errors(test_client
                 return [
                     f"workers:active:worker-one:{job_id}",
                     f"workers:active:worker-one:{inbox_processing_item_id}",
+                    f"workers:active:worker-one:{inbox_match_item_id}",
                     f"workers:active:worker-one:{inbox_stale_item_id}",
                 ]
             return []
@@ -1142,6 +1144,14 @@ def test_worker_activity_includes_worker_heartbeat_and_recent_errors(test_client
                     "scan_id": str(inbox_scan_id),
                     "started_at": active_started_at.isoformat(),
                     "stage": "Inspecting inbox file",
+                }
+            if key == f"workers:active:worker-one:{inbox_match_item_id}":
+                return {
+                    "task_name": "app.process_inbox_match",
+                    "task_id": str(inbox_match_item_id),
+                    "scan_id": str(inbox_scan_id),
+                    "started_at": active_started_at.isoformat(),
+                    "stage": "Matching against Library",
                 }
             return {}
 
@@ -1177,6 +1187,15 @@ def test_worker_activity_includes_worker_heartbeat_and_recent_errors(test_client
                     scan_type="inbox",
                     scan_id=inbox_scan.id,
                     item_kind="file",
+                    relative_path="processing.jpg",
+                    file_path="/inbox/processing.jpg",
+                    status="processing",
+                ),
+                ScanItem(
+                    id=inbox_match_item_id,
+                    scan_type="inbox",
+                    scan_id=inbox_scan.id,
+                    item_kind="match",
                     relative_path="processing.jpg",
                     file_path="/inbox/processing.jpg",
                     status="processing",
@@ -1234,7 +1253,7 @@ def test_worker_activity_includes_worker_heartbeat_and_recent_errors(test_client
     assert result["workers"][0]["online"] is True
     assert result["processing_jobs"] == 2
     assert result["queued_scan_items"] == 2
-    assert result["processing_scan_items"] == 1
+    assert result["processing_scan_items"] == 2
     assert result["orphaned_processing_jobs"] == 1
     active_task = next(
         task
@@ -1256,7 +1275,14 @@ def test_worker_activity_includes_worker_heartbeat_and_recent_errors(test_client
         if task["task_name"] == "app.process_inbox_item"
     )
     assert active_inbox_task["task_id"] == str(inbox_processing_item_id)
-    assert len(result["workers"][0]["active_tasks"]) == 2
+    active_match_task = next(
+        task
+        for task in result["workers"][0]["active_tasks"]
+        if task["task_name"] == "app.process_inbox_match"
+    )
+    assert active_match_task["task_id"] == str(inbox_match_item_id)
+    assert active_match_task["active_stage"] == "Matching against Library"
+    assert len(result["workers"][0]["active_tasks"]) == 3
     recent_photo_job = next(
         item for item in result["recent_jobs"] if item["photo_id"] == str(photo_id)
     )

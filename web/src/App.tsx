@@ -235,7 +235,14 @@ type InboxItem = {
   relative_path: string;
   file_name: string;
   file_size: number;
-  status: "exact_duplicate" | "possible_match" | "unmatched" | "damaged";
+  status:
+    | "exact_duplicate"
+    | "possible_match"
+    | "unmatched"
+    | "damaged"
+    | "processing"
+    | "matching"
+    | "match_failed";
   error: string | null;
   thumbnail_available: boolean;
   captured_at: string | null;
@@ -281,7 +288,26 @@ type InboxState = {
   items: InboxItem[];
 };
 
-type InboxFilterStatus = InboxItem["status"];
+type InboxFilterStatus =
+  | "exact_duplicate"
+  | "possible_match"
+  | "unmatched"
+  | "damaged";
+
+function inboxItemStatusLabel(status: InboxItem["status"]): string {
+  switch (status) {
+    case "possible_match":
+      return "possible visual match";
+    case "processing":
+      return "analyzing image";
+    case "matching":
+      return "waiting for Library match";
+    case "match_failed":
+      return "match failed";
+    default:
+      return status.replaceAll("_", " ");
+  }
+}
 
 const INBOX_PAGE_SIZE = 200;
 
@@ -2795,7 +2821,7 @@ function App() {
               <h3>Scanning incoming photos</h3>
               <p>
                 Catalog fingerprints {inbox.scan.catalog_photos_finished}/
-                {inbox.scan.catalog_photos_total} · Inbox file items {inbox.scan.items_finished}/
+                {inbox.scan.catalog_photos_total} · Inbox work stages {inbox.scan.items_finished}/
                 {inbox.scan.items_total}. Exact comparisons check file contents; the original
                 library stays read-only.
               </p>
@@ -2850,9 +2876,7 @@ function App() {
                       <span className="damaged-placeholder">Image unreadable</span>
                     )}
                     <span className={`inbox-badge ${item.status}`}>
-                      {item.status === "possible_match"
-                        ? "possible visual match"
-                        : item.status.replaceAll("_", " ")}
+                      {inboxItemStatusLabel(item.status)}
                     </span>
                   </button>
                   <div className="photo-info">
@@ -2862,7 +2886,15 @@ function App() {
                         ? `${item.matches.length} byte-identical original${item.matches.length === 1 ? "" : "s"}`
                         : item.visual_matches.length > 0
                           ? `${item.visual_matches.length} possible visual match${item.visual_matches.length === 1 ? "" : "es"}`
-                        : item.error ?? `${Math.ceil(item.file_size / 1024)} KB`}
+                        : item.error ?? (item.status === "processing"
+                          ? "Analyzing image…"
+                          : item.status === "matching"
+                            ? inbox.scan &&
+                              inbox.scan.catalog_photos_finished <
+                                inbox.scan.catalog_photos_total
+                              ? "Waiting for Library fingerprint preparation…"
+                              : "Matching against Library…"
+                            : `${Math.ceil(item.file_size / 1024)} KB`)}
                     </span>
                     <button
                       className="text-button compare-button"
@@ -2874,9 +2906,15 @@ function App() {
                         ? "Compare with exact original →"
                         : item.visual_matches.length > 0
                           ? "Compare possible matches →"
-                          : item.error
-                            ? "Image unreadable"
-                            : "No exact or visual match"}
+                          : item.status === "processing"
+                            ? "Analyzing image…"
+                            : item.status === "matching"
+                              ? "Waiting for match results…"
+                              : item.status === "match_failed"
+                                ? "Matching failed"
+                                : item.error
+                                  ? "Image unreadable"
+                                  : "No exact or visual match"}
                     </button>
                   </div>
                 </article>

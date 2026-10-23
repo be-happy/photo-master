@@ -123,7 +123,9 @@ This document tracks completed and planned work. Checked items are complete. See
   - Have traversal tasks respect the existing exclusions, symlink, read-only, and accessibility rules, then enqueue durable per-file item work instead of classifying and processing every file inline.
   - Have item workers identify unsupported files and reconcile their inventory, or create/update supported-photo catalog records and enqueue photo-processing work when new, changed, or missing a preview.
   - Have photo workers extract metadata, generate previews, and create or refresh the fingerprints required by Inbox matching.
-  - Apply the same fan-out model to Inbox files while ensuring catalog fingerprints are ready before exact/visual matching item work proceeds.
+  - Analyze Inbox files independently, persisting metadata, previews, and fingerprints before matching.
+  - After catalog fingerprint preparation completes, queue one durable Library-match task per successfully analyzed Inbox photo; damaged and unsupported files skip matching.
+  - Keep image-outcome progress separate from analysis and matching stage totals, and expose pending matching state in the Inbox UI.
   - Track discovered and completed item work durably and finalize each scan only after traversal and required item work complete; reconcile missing photos or unseen unsupported records only after a complete, accessible scan, preserving unavailable external subtrees and empty-scan confirmation.
   - Keep tasks idempotent under redelivery, surface item/photo failures without hiding partial results, and report stage-specific progress and queue state.
   - Add tests for ordering/barriers, retries and duplicate delivery, partial/unavailable scans, exclusions, unsupported-file reconciliation, Inbox matching, and worker pause behavior.
@@ -149,6 +151,13 @@ This document tracks completed and planned work. Checked items are complete. See
   - Reuse the existing per-photo rescan endpoint and its source/path validation; keep the preview open and report queued, completed, failed, or still-running status.
   - Refresh photo metadata on completion and reload the thumbnail with a fresh URL; disable the action while the request or job is active.
   - Verify the available and missing-original cases and build the web UI.
+- [ ] Split Inbox file analysis from Library matching:
+  - Have the per-file analysis task read each supported Inbox photo once and save its metadata, preview, exact hash, and visual fingerprints without performing Library matching.
+  - Allow Inbox analysis to run independently of catalog fingerprint preparation; queue a durable match task for each successfully analyzed Inbox photo only after catalog fingerprint preparation completes. Items analyzed earlier wait durably for this barrier.
+  - Have each match task search the existing indexed Library for exact and visual candidates and persist match results; do not enqueue one task per Inbox/Library photo pair.
+  - Unsupported and damaged Inbox files complete without a match task.
+  - Track both stages in scan progress and finalization; keep retries, duplicate delivery, pause/resume, and partial failures idempotent and visible.
+  - Add tests for stage ordering, matching results, failure/retry behavior, scan counters/finalization, and paused workers.
 - [ ] Refine scan progress, search and preview details, error reporting, and responsive layout based on use.
 
 ## Before regular use

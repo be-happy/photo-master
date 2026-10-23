@@ -209,7 +209,11 @@ def _inbox_scan_task(db, scan: InboxScan) -> dict[str, str]:
         task = control_redis.hgetall(key)
         if (
             task.get("task_name")
-            in {"app.scan_inbox", "app.process_inbox_item"}
+            in {
+                "app.scan_inbox",
+                "app.process_inbox_item",
+                "app.process_inbox_match",
+            }
             and task.get("scan_id") == scan_id_text
         ):
             return {"task_state": "active", **task}
@@ -1544,7 +1548,10 @@ def worker_state() -> WorkerState:
                         active_library_item_ids.add(UUID(task_id))
                     except ValueError:
                         continue
-                elif task_name == "app.process_inbox_item":
+                elif task_name in {
+                    "app.process_inbox_item",
+                    "app.process_inbox_match",
+                }:
                     try:
                         active_inbox_item_ids.add(UUID(task_id))
                     except ValueError:
@@ -1601,7 +1608,10 @@ def worker_state() -> WorkerState:
                         is_active = active.get("task_id") in processing_photo_job_ids
                 elif task_name == "app.process_library_item":
                     is_active = active.get("task_id") in processing_library_items
-                elif task_name == "app.process_inbox_item":
+                elif task_name in {
+                    "app.process_inbox_item",
+                    "app.process_inbox_match",
+                }:
                     is_active = active.get("task_id") in processing_inbox_items
                 elif task_name in {"app.scan_library", "app.scan_inbox"}:
                     is_active = active.get("scan_id") in valid_active_scan_ids

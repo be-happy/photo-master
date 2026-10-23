@@ -7,7 +7,7 @@ import pytest
 from celery.exceptions import Retry
 from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw, ImageOps
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -61,6 +61,11 @@ def inbox_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         tasks.process_inbox_item,
         "apply_async",
         lambda args, task_id=None: tasks.process_inbox_item.run(*args),
+    )
+    monkeypatch.setattr(
+        tasks.process_inbox_match,
+        "apply_async",
+        lambda args, task_id=None: tasks.process_inbox_match.run(*args),
     )
     monkeypatch.setattr(
         tasks.process_library_item,
@@ -214,6 +219,15 @@ def test_inbox_scan_classifies_exact_unmatched_and_damaged_files(
         assert items["broken.jpg"].status == "damaged"
         assert items["rotated-resized.jpg"].status == "possible_match"
         assert items["cropped-copy.webp"].status == "unmatched"
+        assert scan.items_total == 13
+        assert scan.items_finished == 13
+        assert scan.items_failed == 0
+        assert db.scalar(
+            select(func.count()).select_from(ScanItem).where(
+                ScanItem.scan_id == scan_id,
+                ScanItem.item_kind == "match",
+            )
+        ) == 6
         assert db.scalar(select(PhotoFingerprint).where(PhotoFingerprint.photo_id == photo.id))
         assert db.scalar(
             select(InboxMatch).where(InboxMatch.inbox_item_id == items["copy.jpg"].id)
@@ -375,51 +389,104 @@ def test_inbox_preparation_backfills_missing_photo_from_reachable_original(
         assert db.get(Photo, photo_id).availability == "missing"
 
 
-def test_inbox_file_item_waits_for_catalog_fingerprints(inbox_client, monkeypatch) -> None:
-    _, test_session, _, _ = inbox_client
+def test_inbox_analysis_waits_to_queue_matching_for_catalog_fingerprints(
+    inbox_client, monkeypatch
+) -> None:
+    _, test_session, photo_root, inbox_root = inbox_client
     monkeypatch.setattr(tasks, "_set_active_task_stage", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(tasks, "_update_active_task", lambda *_args, **_kwargs: None)
-
-    def retry_wait(**_kwargs):
-        raise Retry("waiting for fingerprints")
-
-    monkeypatch.setattr(
-        tasks.process_inbox_item,
-        "retry",
-        retry_wait,
-    )
+    original = photo_root / "photo.jpg"
+    _visual_fixture().save(original, quality=95)
+    inbox_path = inbox_root / "photo.jpg"
+    inbox_path.write_bytes(original.read_bytes())
     with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        db.add(source)
+        db.flush()
+        photo = Photo(
+            source_id=source.id,
+            file_path=str(original),
+            file_name=original.name,
+            availability="available",
+        )
         scan = InboxScan(
             status="scanning",
             catalog_photos_total=1,
             catalog_photos_finished=0,
             items_total=1,
+            traversal_complete=True,
         )
-        db.add(scan)
+        db.add_all([photo, scan])
         db.flush()
-        item = ScanItem(
+        file_item = ScanItem(
             scan_type="inbox",
             scan_id=scan.id,
             item_kind="file",
             relative_path="photo.jpg",
-            file_path="/inbox/photo.jpg",
-            status="queued",
+            file_path=str(inbox_path),
         )
-        db.add(item)
+        fingerprint_item = ScanItem(
+            scan_type="inbox",
+            scan_id=scan.id,
+            item_kind="catalog_fingerprint",
+            relative_path=f"catalog/{photo.id}",
+            file_path=str(original),
+            photo_id=photo.id,
+        )
+        db.add_all([file_item, fingerprint_item])
         db.commit()
         scan_id = scan.id
-        item_id = item.id
+        file_item_id = file_item.id
+        fingerprint_item_id = fingerprint_item.id
 
-    with pytest.raises(Retry):
-        tasks.process_inbox_item.run(str(item_id), str(scan_id))
+    tasks.process_inbox_item.run(str(file_item_id), str(scan_id))
 
     with test_session() as db:
         scan = db.get(InboxScan, scan_id)
-        item = db.get(ScanItem, item_id)
-        assert item.status == "queued"
-        assert scan.items_finished == 0
+        file_item = db.get(ScanItem, file_item_id)
+        inbox_item = db.scalar(
+            select(InboxItem).where(InboxItem.scan_id == scan_id)
+        )
+        match_item = db.scalar(
+            select(ScanItem).where(
+                ScanItem.scan_id == scan_id,
+                ScanItem.item_kind == "match",
+            )
+        )
+        assert file_item.status == "complete"
+        assert inbox_item.status == "matching"
+        assert match_item is None
+        assert scan.items_total == 1
+        assert scan.items_finished == 1
         assert scan.items_failed == 0
         assert scan.status == "scanning"
+
+    tasks.process_inbox_item.run(str(fingerprint_item_id), str(scan_id))
+
+    with test_session() as db:
+        scan = db.get(InboxScan, scan_id)
+        inbox_item = db.scalar(
+            select(InboxItem).where(InboxItem.scan_id == scan_id)
+        )
+        match_item = db.scalar(
+            select(ScanItem).where(
+                ScanItem.scan_id == scan_id,
+                ScanItem.item_kind == "match",
+            )
+        )
+        match = db.scalar(
+            select(InboxMatch).where(InboxMatch.inbox_item_id == inbox_item.id)
+        )
+        assert scan.catalog_photos_finished == 1
+        assert match_item.status == "complete"
+        assert scan.items_total == 2
+        assert scan.items_finished == 2
+        assert scan.items_failed == 0
+        assert scan.status == "completed"
+        assert inbox_item.status == "exact_duplicate"
+        assert match.photo_id == db.scalar(
+            select(Photo.id).where(Photo.file_path == str(original))
+        )
 
 
 def test_paused_workers_leave_inbox_items_queued(inbox_client, monkeypatch) -> None:
@@ -461,6 +528,147 @@ def test_paused_workers_leave_inbox_items_queued(inbox_client, monkeypatch) -> N
         assert scan.items_finished == 0
         assert scan.items_failed == 0
         assert scan.status == "scanning"
+
+
+def test_paused_workers_leave_inbox_match_tasks_queued(
+    inbox_client, monkeypatch
+) -> None:
+    _, test_session, _, _ = inbox_client
+
+    class PausedRedis:
+        def get(self, key):
+            return "1" if key == "workers:paused" else None
+
+    def retry_paused(**_kwargs):
+        raise Retry("workers are paused")
+
+    monkeypatch.setattr(tasks, "control_redis", PausedRedis())
+    monkeypatch.setattr(tasks.process_inbox_match, "retry", retry_paused)
+    with test_session() as db:
+        scan = InboxScan(
+            status="scanning",
+            items_total=1,
+            catalog_photos_total=1,
+            catalog_photos_finished=1,
+        )
+        db.add(scan)
+        db.flush()
+        item = ScanItem(
+            scan_type="inbox",
+            scan_id=scan.id,
+            item_kind="match",
+            relative_path="photo.jpg",
+            file_path="/inbox/photo.jpg",
+            status="processing",
+        )
+        db.add(item)
+        db.commit()
+        scan_id = scan.id
+        item_id = item.id
+
+    with pytest.raises(Retry):
+        tasks.process_inbox_match.run(str(item_id), str(scan_id))
+
+    with test_session() as db:
+        scan = db.get(InboxScan, scan_id)
+        item = db.get(ScanItem, item_id)
+        assert item.status == "queued"
+        assert scan.items_finished == 0
+        assert scan.items_failed == 0
+        assert scan.status == "scanning"
+
+
+def test_inbox_file_change_after_analysis_fails_matching(inbox_client, monkeypatch) -> None:
+    _, test_session, _, inbox_root = inbox_client
+    inbox_path = inbox_root / "photo.jpg"
+    _visual_fixture().save(inbox_path, quality=95)
+    with test_session() as db:
+        scan = InboxScan(status="scanning", items_total=1)
+        db.add(scan)
+        db.flush()
+        item = ScanItem(
+            scan_type="inbox",
+            scan_id=scan.id,
+            item_kind="file",
+            relative_path="photo.jpg",
+            file_path=str(inbox_path),
+        )
+        db.add(item)
+        db.commit()
+        scan_id = scan.id
+        file_item_id = item.id
+
+    queued = []
+    monkeypatch.setattr(
+        tasks.process_inbox_match,
+        "apply_async",
+        lambda args, task_id: queued.append(args),
+    )
+    tasks.process_inbox_item.run(str(file_item_id), str(scan_id))
+    inbox_path.write_bytes(inbox_path.read_bytes() + b"changed")
+
+    assert len(queued) == 1
+    with pytest.raises(OSError, match="Inbox file changed after it was analyzed"):
+        tasks.process_inbox_match.run(*queued[0])
+
+    with test_session() as db:
+        scan = db.get(InboxScan, scan_id)
+        inbox_item = db.scalar(
+            select(InboxItem).where(InboxItem.scan_id == scan_id)
+        )
+        match_item = db.scalar(
+            select(ScanItem).where(
+                ScanItem.scan_id == scan_id,
+                ScanItem.item_kind == "match",
+            )
+        )
+        assert inbox_item.status == "match_failed"
+        assert "changed after it was analyzed" in inbox_item.error
+        assert match_item.status == "failed"
+        assert scan.items_failed == 1
+
+
+def test_inbox_match_enqueue_failure_is_visible_on_item(inbox_client, monkeypatch) -> None:
+    _, test_session, _, inbox_root = inbox_client
+    inbox_path = inbox_root / "photo.jpg"
+    _visual_fixture().save(inbox_path, quality=95)
+    with test_session() as db:
+        scan = InboxScan(status="scanning", items_total=1)
+        db.add(scan)
+        db.flush()
+        item = ScanItem(
+            scan_type="inbox",
+            scan_id=scan.id,
+            item_kind="file",
+            relative_path="photo.jpg",
+            file_path=str(inbox_path),
+        )
+        db.add(item)
+        db.commit()
+        scan_id = scan.id
+        file_item_id = item.id
+
+    def fail_enqueue(*_args, **_kwargs):
+        raise RuntimeError("broker unavailable")
+
+    monkeypatch.setattr(tasks.process_inbox_match, "apply_async", fail_enqueue)
+    tasks.process_inbox_item.run(str(file_item_id), str(scan_id))
+
+    with test_session() as db:
+        scan = db.get(InboxScan, scan_id)
+        inbox_item = db.scalar(
+            select(InboxItem).where(InboxItem.scan_id == scan_id)
+        )
+        match_item = db.scalar(
+            select(ScanItem).where(
+                ScanItem.scan_id == scan_id,
+                ScanItem.item_kind == "match",
+            )
+        )
+        assert inbox_item.status == "match_failed"
+        assert "Could not enqueue Library match: broker unavailable" in inbox_item.error
+        assert match_item.status == "failed"
+        assert scan.items_failed == 1
 
 
 def test_inbox_scan_tracks_and_reconciles_unsupported_files(inbox_client) -> None:
