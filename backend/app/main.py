@@ -929,6 +929,7 @@ def library_source_inventory(
     )
     with SessionLocal() as db:
         source = db.scalar(select(Source).where(Source.root_path == str(root)))
+        exclusion_patterns = _get_exclusion_patterns(db)
         if source is None:
             photos = []
             unsupported = []
@@ -1061,6 +1062,49 @@ def library_source_inventory(
             )
         )
 
+    saved_folder_paths = set(folders)
+    discovered_folder_paths: set[str] = set()
+    if folder_available:
+        current_path = root.joinpath(*PurePosixPath(normalized_folder).parts)
+        resolved_current = current_path.resolve(strict=True)
+        allowed_roots = (root,) + tuple(
+            Path(configured_root).resolve()
+            for configured_root in (
+                settings.photo_library_symlink_root,
+                settings.photo_library_symlink_root_2,
+            )
+            if configured_root
+        )
+        try:
+            with os.scandir(resolved_current) as entries:
+                for entry in entries:
+                    child_path = f"{folder_prefix}{entry.name}".rstrip("/")
+                    if is_excluded(
+                        child_path, exclusion_patterns, is_directory=True
+                    ):
+                        continue
+                    try:
+                        if not entry.is_dir(follow_symlinks=True):
+                            continue
+                        resolved_child = Path(entry.path).resolve(strict=True)
+                    except (OSError, RuntimeError):
+                        continue
+                    if not any(
+                        resolved_child == allowed or allowed in resolved_child.parents
+                        for allowed in allowed_roots
+                    ):
+                        continue
+                    if entry.is_symlink() and (
+                        resolved_child == resolved_current
+                        or resolved_child in resolved_current.parents
+                    ):
+                        continue
+                    folders.setdefault(child_path, entry.name)
+                    if child_path not in saved_folder_paths:
+                        discovered_folder_paths.add(child_path)
+        except OSError:
+            pass
+
     files.sort(key=lambda item: (item.relative_path.casefold(), item.kind))
     return LibrarySourceInventory(
         root=str(root),
@@ -1077,6 +1121,7 @@ def library_source_inventory(
                     root_available
                     and _library_folder_is_accessible(root, relative_path)
                 ),
+                is_new=relative_path in discovered_folder_paths,
                 counts=LibrarySourceCounts(
                     **folder_counts.get(
                         relative_path,

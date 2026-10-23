@@ -496,6 +496,7 @@ def test_library_source_inventory_lists_folders_and_saved_file_details(
             "name": "album",
             "relative_path": "album",
             "available": True,
+            "is_new": False,
             "counts": {
                 "processing_incomplete": 1,
                 "preview_unavailable": 1,
@@ -523,6 +524,7 @@ def test_library_source_inventory_lists_folders_and_saved_file_details(
             "name": "nested",
             "relative_path": "album/nested",
             "available": True,
+            "is_new": False,
             "counts": {
                 "processing_incomplete": 1,
                 "preview_unavailable": 1,
@@ -545,6 +547,70 @@ def test_library_source_inventory_lists_folders_and_saved_file_details(
     assert photo_result["preview_available"] is True
     assert photo_result["exact_fingerprint_available"] is True
     assert photo_result["visual_fingerprint_available"] is True
+
+
+def test_source_inventory_discovers_empty_folders_and_starts_scoped_scan(
+    exclusion_app, monkeypatch
+) -> None:
+    client, _, photo_root = exclusion_app
+    empty_folder = photo_root / "empty-folder"
+    empty_folder.mkdir()
+    parent_folder = photo_root / "new-parent"
+    (parent_folder / "nested-empty").mkdir(parents=True)
+    excluded_folder = photo_root / "excluded-folder"
+    excluded_folder.mkdir()
+    external_root = photo_root.parent / "external"
+    external_root.mkdir()
+    (photo_root / "unconfigured-link").symlink_to(
+        external_root, target_is_directory=True
+    )
+    assert client.put(
+        "/api/settings/exclusions", json={"patterns": ["excluded-folder"]}
+    ).status_code == 200
+
+    root_result = client.get("/api/library/source").json()
+    folders = {folder["relative_path"]: folder for folder in root_result["folders"]}
+    assert set(folders) == {"empty-folder", "new-parent"}
+    assert folders["empty-folder"]["is_new"] is True
+    assert folders["empty-folder"]["available"] is True
+    assert folders["empty-folder"]["counts"] == {
+        "processing_incomplete": 0,
+        "preview_unavailable": 0,
+        "exact_fingerprint_missing": 0,
+        "visual_fingerprint_missing": 0,
+    }
+    assert folders["new-parent"]["is_new"] is True
+
+    nested_result = client.get(
+        "/api/library/source?folder=new-parent"
+    ).json()
+    assert nested_result["folders"] == [
+        {
+            "name": "nested-empty",
+            "relative_path": "new-parent/nested-empty",
+            "available": True,
+            "is_new": True,
+            "counts": {
+                "processing_incomplete": 0,
+                "preview_unavailable": 0,
+                "exact_fingerprint_missing": 0,
+                "visual_fingerprint_missing": 0,
+            },
+        }
+    ]
+
+    queued = []
+    monkeypatch.setattr(
+        main.scan_library,
+        "apply_async",
+        lambda args, **_kwargs: queued.append(args),
+    )
+    scan_response = client.post(
+        "/api/scans/folder", json={"folder": "empty-folder"}
+    )
+    assert scan_response.status_code == 202
+    assert scan_response.json()["scope_path"] == "empty-folder"
+    assert len(queued) == 1
 
 
 def test_unavailable_library_folder_collapses_to_top_level_counts(
@@ -580,6 +646,7 @@ def test_unavailable_library_folder_collapses_to_top_level_counts(
             "name": "album",
             "relative_path": "album",
             "available": False,
+            "is_new": False,
             "counts": {
                 "processing_incomplete": 1,
                 "preview_unavailable": 1,

@@ -25,6 +25,12 @@ This document tracks completed and planned work. Checked items are complete. See
   - Allow an explicit per-folder scan to discover additions and updates only within that folder. Reconcile entries as missing only after a complete traversal confirms absence; preserve unseen entries on inaccessible or partial traversal, honor exclusions and configured symlink boundaries, and require confirmation before an empty folder scan marks existing catalog photos missing.
   - Keep unsupported-file inventory informational (path, extension, size, and modification time); do not open or modify unsupported file contents.
   - Add backend regression tests for pagination, stored-detail visibility, per-file reprocessing, scoped folder discovery/update, complete versus partial missing-file reconciliation, empty-folder confirmation, and unsupported-file reporting; type-check and production-build the UI. Document the source browser and targeted rescan behavior.
+- [x] Show new Library folders in Source and reduce unnecessary scrolling:
+  - Discover only immediate child directories of the currently selected, accessible source folder using filesystem metadata; do not recurse or open file contents.
+  - Merge discovered directories with the saved catalog and unsupported-file inventory. Clearly mark directories with no saved inventory as new or unscanned, including empty directories, and allow starting a scan scoped to that directory.
+  - Preserve source availability, configured-root and symlink boundaries, exclusions, read-only originals, partial-scan behavior, and existing empty-folder confirmation. Do not mark existing catalog entries missing during directory discovery.
+  - Present folder navigation and selected-folder contents side by side on wide screens, including a visible scoped-scan action and status; stack them responsively on smaller screens and compact the folder/file rows to reduce vertical scrolling.
+  - Add backend tests for newly discovered, empty, excluded, and unavailable directories and scoped scan behavior; type-check and production-build the UI. Document the discovery and layout behavior.
 - [x] Summarize Library source details by folder and handle unavailable top-level folders:
   - For every folder row, show counts of supported catalog photos with incomplete processing, unavailable previews, missing exact fingerprints, and missing visual fingerprints; each count includes photos in the folder and all descendant folders.
   - Preserve the normal folder tree and file browsing when the top-level folder is available.

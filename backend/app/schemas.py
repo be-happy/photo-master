@@ -123,6 +123,7 @@ class LibrarySourceFolder(BaseModel):
     name: str
     relative_path: str
     available: bool
+    is_new: bool = False
     counts: LibrarySourceCounts
 
 
