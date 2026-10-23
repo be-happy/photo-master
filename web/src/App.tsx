@@ -2830,10 +2830,9 @@ function App() {
               <div className="empty-icon" aria-hidden="true">↻</div>
               <h3>Scanning incoming photos</h3>
               <p>
-                Catalog fingerprints {inbox.scan.catalog_photos_finished}/
-                {inbox.scan.catalog_photos_total} · Inbox work stages {inbox.scan.items_finished}/
-                {inbox.scan.items_total}. Exact comparisons check file contents; the original
-                library stays read-only.
+                Inbox work stages {inbox.scan.items_finished}/{inbox.scan.items_total}. Matching
+                uses the Library fingerprints already stored in the catalog; Inbox scans do not
+                refresh Library originals.
               </p>
               {inbox.scan.recovery_available && (
                 <p>
@@ -2899,11 +2898,7 @@ function App() {
                         : item.error ?? (item.status === "processing"
                           ? "Analyzing image…"
                           : item.status === "matching"
-                            ? inbox.scan &&
-                              inbox.scan.catalog_photos_finished <
-                                inbox.scan.catalog_photos_total
-                              ? "Waiting for Library fingerprint preparation…"
-                              : "Matching against Library…"
+                            ? "Matching against Library…"
                             : `${Math.ceil(item.file_size / 1024)} KB`)}
                     </span>
                     <button

@@ -50,13 +50,13 @@ This document tracks completed and planned work. Checked items are complete. See
 - [x] Add indexed visual near-match candidates for inbox images. Persist eight orientation-aware perceptual hashes, rank the closest candidates despite resizing, rotation, or flipping, and show them for manual comparison without conflating them with exact matches or modifying originals.
 - [x] Reduce false positives in Inbox possible visual matches without losing rotation/resize matches:
   - Keep perceptual-hash lookup and ranking, but require a complementary color-distribution fingerprint to agree before reporting a possible match.
-  - Persist the additional fingerprint and refresh it for existing catalog photos during Inbox fingerprint preparation; keep exact SHA-256 matches unchanged.
+  - Persist the additional fingerprint and refresh it for existing catalog photos during explicit Library scans or reprocessing; keep exact SHA-256 matches unchanged.
   - Ensure the secondary check is invariant to image rotation and resizing, and add tests that retain a rotated/resized true match while rejecting a structurally similar but color-dissimilar image.
   - Document the tradeoff that monochrome, recolored, or strongly color-shifted copies may be less likely to appear; preserve the manual-review-only behavior.
 - [x] Improve Inbox duplicate matching for cropped copies:
   - Keep whole-image visual fingerprints and add indexed overlapping, multi-scale regional perceptual fingerprints for catalog and Inbox images.
   - Match regional candidates to support same-photo duplicates that have been cropped, resized, rotated, or re-encoded into another supported format; do not require global color-histogram similarity to accept crop candidates.
-  - Refresh missing regional fingerprints for existing catalog photos during Inbox fingerprint preparation; leave exact SHA-256 matching unchanged and keep visual matches as manual-review suggestions.
+  - Refresh missing regional fingerprints for existing catalog photos during explicit Library scans or reprocessing; leave exact SHA-256 matching unchanged and keep visual matches as manual-review suggestions.
   - Test several crop sizes, crop combined with rotation/resizing/re-encoding, unrelated images, index lookup, and migration/refresh of existing catalog fingerprints. Document expected storage/compute overhead and that very tight crops may remain difficult.
 - [x] Reduce false-positive Inbox crop suggestions:
   - Tighten the regional/crop candidate path, which previously accepted a single regional perceptual-hash comparison, by requiring at least two distinct regional comparisons within a stricter distance.
@@ -69,10 +69,10 @@ This document tracks completed and planned work. Checked items are complete. See
   - Reject all four user-reported false-positive Inbox examples against their suggested catalog photos; use generated fixtures for committed regression tests and do not add personal photo files to the repository.
   - Cover true resized, rotated, cropped, and re-encoded copies as well as unrelated pairs sharing similar local patches; document dependency, processing/storage costs, and reduced recall for low-detail or very tight crops.
 - [x] Keep original-derived visual fingerprints searchable when Library originals are unavailable:
-  - Generate and persist visual fingerprints from Library originals whenever they are readable, including backfilling legacy catalog entries during fingerprint preparation.
-  - Include missing catalog photos in visual candidate retrieval only when they already have an original-derived fingerprint; use the managed cached preview for geometric verification when the original cannot be read.
+  - Generate and persist visual fingerprints from Library originals during explicit Library scans and photo reprocessing, including backfilling legacy catalog entries.
+  - Include missing catalog photos in visual candidate retrieval only when they already have an original-derived fingerprint; use the managed cached preview for geometric verification without opening Library originals during Inbox matching.
   - Never generate visual or exact fingerprints from previews; exact SHA-256 matching remains based only on original bytes, and visual matches remain manual-review suggestions.
-  - Test that a persisted original fingerprint still finds a photo after it becomes missing, that geometric verification uses its cached preview, and that a missing photo without an original-derived fingerprint is not suggested until the original is accessible for backfill.
+  - Test that a persisted original fingerprint still finds a photo after it becomes missing, that geometric verification uses its cached preview, and that a missing photo without an original-derived fingerprint is not suggested until an explicit Library scan or reprocess backfills it.
 - [ ] Add integration coverage for rescans, inaccessible sources, missing-and-returning originals, empty-scan confirmation, queue recovery, and worker pause behavior.
 - [x] Support Canon CR2 RAW photos in Library and Inbox:
   - Add `.cr2` to the centralized supported-format handling so scans catalog CR2 files instead of only listing them as unsupported.
@@ -116,15 +116,17 @@ This document tracks completed and planned work. Checked items are complete. See
   - Update the view using the existing polling cadence, avoid estimated completion times, and cover concurrent telemetry, formatting, and cleanup with tests.
 - [x] Show detailed progress for active library and Inbox scans:
   - Report each scan's substage and current file path, plus live counters for discovered/queued library photos and Inbox images checked by match outcome.
-  - Show catalog-fingerprint preparation progress against the known catalog count; do not add an extra filesystem pass merely to estimate Inbox totals.
+  - Keep Library fingerprint work within explicit Library scans and report it through normal photo-job progress; Inbox scans use existing fingerprints and do not prepare or refresh the Library index.
   - Distinguish scan traversal/reconciliation from photo-processing job completion, batch transient counters while keeping the current path fresh, and show no ETA.
   - Surface scan queue/worker state and last recorded progress; provide explicit recovery for stale scans with no queued or active task.
 - [x] Split Library and Inbox scans into traversal, per-file item, and photo-processing stages:
   - Have traversal tasks respect the existing exclusions, symlink, read-only, and accessibility rules, then enqueue durable per-file item work instead of classifying and processing every file inline.
-  - Have item workers identify unsupported files and reconcile their inventory, or create/update supported-photo catalog records and enqueue photo-processing work when new, changed, or missing a preview.
+  - Have item workers identify unsupported files and reconcile their inventory, or create/update supported-photo catalog records and enqueue photo-processing work when new, changed, missing a preview, or requiring fingerprint refresh.
   - Have photo workers extract metadata, generate previews, and create or refresh the fingerprints required by Inbox matching.
   - Analyze Inbox files independently, persisting metadata, previews, and fingerprints before matching.
-  - After catalog fingerprint preparation completes, queue one durable Library-match task per successfully analyzed Inbox photo; damaged and unsupported files skip matching.
+  - Match each successfully analyzed Inbox photo against existing catalog fingerprints and the index without scheduling Library fingerprint work; damaged and unsupported files skip matching.
+  - Verify visual candidates using managed Library previews without reading Library originals.
+  - Refresh incomplete or stale fingerprints during explicit Library scans and per-photo reprocessing, not during Inbox scans.
   - Keep image-outcome progress separate from analysis and matching stage totals, and expose pending matching state in the Inbox UI.
   - Track discovered and completed item work durably and finalize each scan only after traversal and required item work complete; reconcile missing photos or unseen unsupported records only after a complete, accessible scan, preserving unavailable external subtrees and empty-scan confirmation.
   - Keep tasks idempotent under redelivery, surface item/photo failures without hiding partial results, and report stage-specific progress and queue state.
@@ -153,16 +155,17 @@ This document tracks completed and planned work. Checked items are complete. See
   - Verify the available and missing-original cases and build the web UI.
 - [x] Show the number of Inbox photos awaiting matching:
   - Add a dedicated live count box to the Inbox scan summary for successfully analyzed photos that do not yet have a final match outcome; keep it visible during an active scan even when the count is zero.
-  - Include photos waiting for catalog fingerprint preparation as well as queued or active Library-match tasks; do not count photos still undergoing analysis or already classified.
+  - Include photos with queued or active Library-match tasks; do not count photos still undergoing analysis or already classified.
   - Label the count clearly as awaiting a match, refresh it with the existing Inbox polling, and keep it distinct from final Exact, Possible, Unmatched, and Damaged outcomes.
   - Cover the count across the waiting, queued/active, and completed states and validate the production web build.
-- [ ] Split Inbox file analysis from Library matching:
+- [x] Split Inbox file analysis from Library matching:
   - Have the per-file analysis task read each supported Inbox photo once and save its metadata, preview, exact hash, and visual fingerprints without performing Library matching.
-  - Allow Inbox analysis to run independently of catalog fingerprint preparation; queue a durable match task for each successfully analyzed Inbox photo only after catalog fingerprint preparation completes. Items analyzed earlier wait durably for this barrier.
+  - Do not schedule Library fingerprint work or read Library originals during an Inbox scan. Match each successfully analyzed Inbox photo against the fingerprints and index already stored in the catalog, verifying visual candidates against app-managed Library previews.
+  - Keep Library fingerprint creation and refresh within explicit Library scans (including folder scans) and explicit per-photo reprocessing; missing or stale Library fingerprints may cause Inbox candidates to be missed until one of those actions updates them.
   - Have each match task search the existing indexed Library for exact and visual candidates and persist match results; do not enqueue one task per Inbox/Library photo pair.
   - Unsupported and damaged Inbox files complete without a match task.
-  - Track both stages in scan progress and finalization; keep retries, duplicate delivery, pause/resume, and partial failures idempotent and visible.
-  - Add tests for stage ordering, matching results, failure/retry behavior, scan counters/finalization, and paused workers.
+  - Track analysis and matching stages in scan progress and finalization without a catalog-fingerprint barrier; keep retries, duplicate delivery, pause/resume, and partial failures idempotent and visible.
+  - Add tests for stage ordering, matching against stored fingerprints, no Library-original reads or fingerprint updates during Inbox scans, explicit Library fingerprint refresh, failure/retry behavior, scan counters/finalization, and paused workers.
 - [ ] Refine scan progress, search and preview details, error reporting, and responsive layout based on use.
 
 ## Before regular use

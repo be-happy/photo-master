@@ -331,16 +331,13 @@ def _visual_candidates(
     )
     verified = []
     for photo, distance in ranked_candidates[:_MAX_VISUAL_CANDIDATES_TO_VERIFY]:
-        verification_path = Path(photo.file_path)
+        verification_path = library_preview_path(settings.preview_root, photo.id)
         try:
-            try:
-                is_match = images_are_geometric_matches(query_path, verification_path)
-            except (OSError, ValueError, rawpy.LibRawError):
-                verification_path = library_preview_path(settings.preview_root, photo.id)
-                if not verification_path.is_file():
-                    raise
-                is_match = images_are_geometric_matches(query_path, verification_path)
-            if is_match:
+            if not verification_path.is_file():
+                raise FileNotFoundError(
+                    f"Library preview unavailable for candidate {photo.id}"
+                )
+            if images_are_geometric_matches(query_path, verification_path):
                 verified.append((photo, distance))
         except (OSError, ValueError, rawpy.LibRawError) as error:
             logger.warning(
@@ -590,10 +587,7 @@ def _queue_ready_inbox_matches(scan_id: UUID) -> None:
         scan = db.scalar(
             select(InboxScan).where(InboxScan.id == scan_id).with_for_update()
         )
-        if (
-            scan is None
-            or scan.catalog_photos_finished < scan.catalog_photos_total
-        ):
+        if scan is None:
             return
         analyzed_items = db.execute(
             select(ScanItem, InboxItem.id)
@@ -810,11 +804,7 @@ def _finalize_library_scan(scan_id: UUID) -> None:
 def _finalize_inbox_scan(scan_id: UUID) -> None:
     with SessionLocal() as db:
         scan = db.scalar(select(InboxScan).where(InboxScan.id == scan_id).with_for_update())
-        if (
-            scan is None
-            or not scan.traversal_complete
-            or scan.catalog_photos_finished < scan.catalog_photos_total
-        ):
+        if scan is None or not scan.traversal_complete:
             return
         if scan.items_finished < scan.items_total:
             return
@@ -1215,10 +1205,26 @@ def process_library_item(self, item_id: str, scan_id: str) -> None:
                     )
                     db.add(photo)
                     db.flush()
+                fingerprint = db.get(PhotoFingerprint, photo.id)
+                has_visual_index = db.scalar(
+                    select(PhotoVisualBucket.photo_id)
+                    .where(PhotoVisualBucket.photo_id == photo.id)
+                    .limit(1)
+                ) is not None
+                fingerprint_stale = (
+                    fingerprint is None
+                    or fingerprint.file_size != file_stat.st_size
+                    or fingerprint.modified_ns != file_stat.st_mtime_ns
+                    or fingerprint.visual_hash is None
+                    or fingerprint.visual_color_hash is None
+                    or fingerprint.visual_region_hashes is None
+                    or not has_visual_index
+                )
                 changed = (
                     is_new
                     or photo.file_size != file_stat.st_size
                     or photo.modified_at != modified_at
+                    or fingerprint_stale
                     or not photo.thumbnail_path
                     or not library_preview_path(
                         settings.preview_root, photo.id
@@ -1290,10 +1296,7 @@ def process_library_item(self, item_id: str, scan_id: str) -> None:
 def scan_inbox(self, scan_id: str) -> None:
     scan_uuid = UUID(scan_id)
     inbox_root = settings.inbox_root.resolve()
-    photo_root = settings.photo_root.resolve()
-    _set_active_task_stage(
-        self.request.id or scan_id, self, "Preparing library match index"
-    )
+    _set_active_task_stage(self.request.id or scan_id, self, "Scanning inbox files")
 
     with SessionLocal() as db:
         scan = db.get(InboxScan, scan_uuid)
@@ -1309,72 +1312,6 @@ def scan_inbox(self, scan_id: str) -> None:
             scan.finished_at = utc_now()
             db.commit()
             return
-
-        try:
-            photos = db.scalars(
-                select(Photo)
-                .outerjoin(PhotoFingerprint, PhotoFingerprint.photo_id == Photo.id)
-                .where(
-                    or_(
-                        Photo.availability == "available",
-                        and_(
-                            Photo.availability == "missing",
-                            or_(
-                                PhotoFingerprint.visual_hash.is_(None),
-                                PhotoFingerprint.visual_color_hash.is_(None),
-                                PhotoFingerprint.visual_region_hashes.is_(None),
-                            ),
-                        ),
-                    )
-                )
-            ).all()
-            eligible_photos = [
-                photo
-                for photo in photos
-                if (relative := _relative_catalog_path(photo.file_path, photo_root))
-                is not None
-                and not is_excluded(relative, patterns)
-                and (
-                    photo.availability != "missing"
-                    or Path(photo.file_path).is_file()
-                )
-            ]
-            for index, photo in enumerate(eligible_photos, start=1):
-                _update_active_task(
-                    self.request.id or scan_id,
-                    self,
-                    current_path=photo.file_path,
-                    inbox_catalog_photos_checked=index - 1,
-                    inbox_catalog_photos_total=len(eligible_photos),
-                )
-                relative_path = _relative_catalog_path(photo.file_path, photo_root)
-                if relative_path is None:
-                    continue
-                _queue_scan_item(
-                    db,
-                    scan_type="inbox",
-                    scan_id=scan_uuid,
-                    item_kind="catalog_fingerprint",
-                    relative_path=f"catalog/{photo.id}",
-                    file_path=photo.file_path,
-                    photo_id=photo.id,
-                )
-            _update_active_task(
-                self.request.id or scan_id,
-                self,
-                current_path="",
-                inbox_catalog_photos_checked=0,
-                inbox_catalog_photos_total=len(eligible_photos),
-            )
-        except Exception as error:
-            with SessionLocal() as failed_db:
-                failed_scan = failed_db.get(InboxScan, scan_uuid)
-                if failed_scan:
-                    failed_scan.status = "failed"
-                    failed_scan.error = str(error)
-                    failed_scan.finished_at = utc_now()
-                    failed_db.commit()
-            raise
 
     def on_walk_error(error: OSError) -> None:
         raise error
@@ -1503,98 +1440,16 @@ def process_inbox_item(self, item_id: str, scan_id_text: str) -> None:
         path = Path(scan_item.file_path)
         relative_path = scan_item.relative_path
         item_kind = scan_item.item_kind
-        photo_id = scan_item.photo_id
         patterns = _scan_exclusion_patterns(db, "inbox", scan_id)
 
     try:
         if item_kind == "catalog_fingerprint":
-            _set_active_task_stage(item_id, self, "Refreshing catalog fingerprint")
-            _update_active_task(item_id, self, current_path=str(path), scan_id=scan_id_text)
-            if photo_id is None:
-                raise ValueError("Catalog fingerprint task has no photo ID")
-            try:
-                photo_root = settings.photo_root.resolve()
-                external_roots = _external_library_roots()
-                resolved_path = path.resolve(strict=True)
-                if not _is_within(resolved_path, photo_root) and not any(
-                    _is_within(resolved_path, external_root)
-                    for external_root in external_roots
-                ):
-                    raise OSError(f"Catalog photo is outside configured roots: {path}")
-                file_stat = resolved_path.stat()
-                if not stat_module.S_ISREG(file_stat.st_mode):
-                    raise OSError("Catalog photo is not a regular file")
-            except (OSError, ValueError) as error:
-                logger.info("Skipping unavailable catalog photo %s: %s", path, error)
-                _finish_scan_item(item_uuid)
-                return
-            with SessionLocal() as db:
-                fingerprint = db.get(PhotoFingerprint, photo_id)
-                refresh_hash = (
-                    fingerprint is None
-                    or fingerprint.file_size != file_stat.st_size
-                    or fingerprint.modified_ns != file_stat.st_mtime_ns
-                )
-                refresh_visual = (
-                    refresh_hash
-                    or fingerprint.visual_hash is None
-                    or fingerprint.visual_color_hash is None
-                    or fingerprint.visual_region_hashes is None
-                )
-                if refresh_hash:
-                    sha256 = _sha256_file(resolved_path)
-                else:
-                    sha256 = fingerprint.sha256
-                if refresh_visual:
-                    (
-                        visual_hash,
-                        visual_color_hash,
-                        region_hashes,
-                    ) = visual_analysis_fingerprints(resolved_path)
-                else:
-                    visual_hash = fingerprint.visual_hash
-                    visual_color_hash = fingerprint.visual_color_hash
-                    region_hashes = _decode_region_hashes(
-                        fingerprint.visual_region_hashes
-                    )
-                final_stat = resolved_path.stat()
-                if (final_stat.st_size, final_stat.st_mtime_ns) != (
-                    file_stat.st_size,
-                    file_stat.st_mtime_ns,
-                ):
-                    raise OSError("Catalog photo changed while fingerprinting")
-                if fingerprint is None:
-                    fingerprint = PhotoFingerprint(
-                        photo_id=photo_id,
-                        file_size=file_stat.st_size,
-                        modified_ns=file_stat.st_mtime_ns,
-                        sha256=sha256,
-                        visual_hash=visual_hash,
-                        visual_color_hash=visual_color_hash,
-                        visual_region_hashes=json.dumps(region_hashes),
-                    )
-                    db.add(fingerprint)
-                else:
-                    fingerprint.file_size = file_stat.st_size
-                    fingerprint.modified_ns = file_stat.st_mtime_ns
-                    fingerprint.sha256 = sha256
-                    fingerprint.visual_hash = visual_hash
-                    fingerprint.visual_color_hash = visual_color_hash
-                    fingerprint.visual_region_hashes = json.dumps(region_hashes)
-                if visual_hash:
-                    _index_visual_fingerprint(db, photo_id, visual_hash, region_hashes)
-                db.commit()
+            logger.info(
+                "Skipping legacy Inbox catalog fingerprint task %s; "
+                "Inbox scans use stored Library fingerprints",
+                item_id,
+            )
             _finish_scan_item(item_uuid)
-            with SessionLocal() as db:
-                scan = db.get(InboxScan, scan_id)
-                if scan:
-                    _update_active_task(
-                        item_id,
-                        self,
-                        current_path="",
-                        inbox_catalog_photos_checked=scan.catalog_photos_finished,
-                        inbox_catalog_photos_total=scan.catalog_photos_total,
-                    )
             return
 
         _set_active_task_stage(item_id, self, "Analyzing inbox file")
@@ -1736,12 +1591,6 @@ def process_inbox_match(self, item_id: str, scan_id_text: str) -> None:
             scan = db.get(InboxScan, scan_id)
             if scan is None:
                 raise ValueError(f"Inbox scan for match task {item_id} no longer exists")
-            if scan.catalog_photos_finished < scan.catalog_photos_total:
-                pending_item = db.get(ScanItem, item_uuid)
-                if pending_item:
-                    pending_item.status = "queued"
-                    db.commit()
-                raise self.retry(countdown=10)
             inbox_item = db.scalar(
                 select(InboxItem).where(
                     InboxItem.scan_id == scan_id,

@@ -1,5 +1,5 @@
 import json
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -16,7 +16,6 @@ from app.processing import (
     analyze_photo as analyze_regular_photo,
     create_thumbnail,
     extract_metadata,
-    visual_color_fingerprint,
     visual_analysis_fingerprints,
 )
 from app.db import Base
@@ -27,7 +26,9 @@ from app.models import (
     InboxScan,
     Photo,
     PhotoFingerprint,
+    PhotoJob,
     PhotoVisualBucket,
+    Scan,
     ScanExclusion,
     ScanItem,
     Source,
@@ -176,8 +177,32 @@ def test_inbox_scan_classifies_exact_unmatched_and_damaged_files(
             file_size=original.stat().st_size,
             availability="available",
         )
+        db.flush()
+        visual_hash, color_hash, region_hashes = visual_analysis_fingerprints(original)
+        create_thumbnail(
+            original, library_preview_path(tasks.settings.preview_root, photo.id)
+        )
+        fingerprint = PhotoFingerprint(
+            photo_id=photo.id,
+            file_size=original.stat().st_size,
+            modified_ns=original.stat().st_mtime_ns,
+            sha256=tasks._sha256_file(original),
+            visual_hash=visual_hash,
+            visual_color_hash=color_hash,
+            visual_region_hashes=json.dumps(region_hashes),
+        )
+        db.add(fingerprint)
+        tasks._index_visual_fingerprint(db, photo.id, visual_hash, region_hashes)
         scan = InboxScan(status="queued")
         db.add_all([photo, scan])
+        db.flush()
+        fingerprint_id = photo.id
+        stored_fingerprint = (
+            fingerprint.sha256,
+            fingerprint.visual_hash,
+            fingerprint.visual_color_hash,
+            fingerprint.visual_region_hashes,
+        )
         db.commit()
         scan_id = scan.id
 
@@ -222,13 +247,28 @@ def test_inbox_scan_classifies_exact_unmatched_and_damaged_files(
         assert scan.items_total == 13
         assert scan.items_finished == 13
         assert scan.items_failed == 0
+        assert scan.catalog_photos_total == 0
+        assert scan.catalog_photos_finished == 0
         assert db.scalar(
             select(func.count()).select_from(ScanItem).where(
                 ScanItem.scan_id == scan_id,
                 ScanItem.item_kind == "match",
             )
         ) == 6
-        assert db.scalar(select(PhotoFingerprint).where(PhotoFingerprint.photo_id == photo.id))
+        assert db.scalar(
+            select(func.count()).select_from(ScanItem).where(
+                ScanItem.scan_id == scan_id,
+                ScanItem.item_kind == "catalog_fingerprint",
+            )
+        ) == 0
+        fingerprint = db.get(PhotoFingerprint, fingerprint_id)
+        assert fingerprint is not None
+        assert (
+            fingerprint.sha256,
+            fingerprint.visual_hash,
+            fingerprint.visual_color_hash,
+            fingerprint.visual_region_hashes,
+        ) == stored_fingerprint
         assert db.scalar(
             select(InboxMatch).where(InboxMatch.inbox_item_id == items["copy.jpg"].id)
         ).photo_id == photo.id
@@ -258,13 +298,7 @@ def test_inbox_scan_classifies_exact_unmatched_and_damaged_files(
         update.get("current_path", "").startswith(str(inbox_root))
         for update in progress_updates
     )
-    catalog_progress = next(
-        update
-        for update in progress_updates
-        if "inbox_catalog_photos_total" in update
-        and update["inbox_catalog_photos_checked"] == 1
-    )
-    assert catalog_progress["inbox_catalog_photos_total"] == 1
+    assert not any("inbox_catalog_photos_total" in update for update in progress_updates)
     assert progress_updates[-1]["inbox_items_checked"] == 7
     assert progress_updates[-1]["inbox_exact_matches"] == 2
     assert progress_updates[-1]["inbox_possible_matches"] == 1
@@ -294,7 +328,9 @@ def test_inbox_scan_classifies_exact_unmatched_and_damaged_files(
     assert inbox_copy.read_bytes() == inbox_copy_bytes
 
 
-def test_inbox_fingerprint_preparation_refreshes_legacy_visual_hashes(inbox_client) -> None:
+def test_legacy_inbox_fingerprint_task_does_not_read_or_refresh_library_photo(
+    inbox_client, monkeypatch
+) -> None:
     _, test_session, photo_root, _ = inbox_client
     original = photo_root / "legacy.jpg"
     _visual_fixture().save(original)
@@ -334,19 +370,25 @@ def test_inbox_fingerprint_preparation_refreshes_legacy_visual_hashes(inbox_clie
         item_id = item.id
         scan_id = scan.id
 
+    def unexpected_fingerprint(*_args, **_kwargs):
+        raise AssertionError("Inbox scan must not read Library originals")
+
+    monkeypatch.setattr(tasks, "_sha256_file", unexpected_fingerprint)
+    monkeypatch.setattr(tasks, "visual_analysis_fingerprints", unexpected_fingerprint)
     tasks.process_inbox_item.run(str(item_id), str(scan_id))
 
     with test_session() as db:
         fingerprint = db.get(PhotoFingerprint, photo_id)
-        assert fingerprint.visual_hash != old_hash
-        assert fingerprint.visual_color_hash == visual_color_fingerprint(original)
-        assert fingerprint.visual_region_hashes is not None
-        assert db.query(PhotoVisualBucket).filter_by(photo_id=photo_id).count() > 32
+        assert fingerprint.visual_hash == old_hash
+        assert fingerprint.visual_color_hash is None
+        assert fingerprint.visual_region_hashes is None
         assert fingerprint.sha256 == "a" * 64
+        assert db.query(PhotoVisualBucket).filter_by(photo_id=photo_id).count() == 0
+        assert db.get(ScanItem, item_id).status == "complete"
 
 
-def test_inbox_preparation_backfills_missing_photo_from_reachable_original(
-    inbox_client,
+def test_inbox_scan_does_not_backfill_missing_library_fingerprint(
+    inbox_client, monkeypatch
 ) -> None:
     _, test_session, photo_root, inbox_root = inbox_client
     original = photo_root / "restored-original.jpg"
@@ -372,24 +414,99 @@ def test_inbox_preparation_backfills_missing_photo_from_reachable_original(
         photo_id = photo.id
         scan_id = scan.id
 
+    original_sha256_file = tasks._sha256_file
+
+    def reject_library_reads(path: Path) -> str:
+        if path == original:
+            raise AssertionError("Inbox scan must not read Library originals")
+        return original_sha256_file(path)
+
+    monkeypatch.setattr(tasks, "_sha256_file", reject_library_reads)
     tasks.scan_inbox.run(str(scan_id))
 
     with test_session() as db:
         fingerprint = db.get(PhotoFingerprint, photo_id)
         item = db.scalar(select(InboxItem).where(InboxItem.scan_id == scan_id))
-        match = db.scalar(
+        assert fingerprint is None
+        assert item.status == "unmatched"
+        assert db.scalar(
             select(InboxMatch).where(InboxMatch.inbox_item_id == item.id)
-        )
-        assert fingerprint is not None
-        assert fingerprint.sha256 == tasks._sha256_file(original)
-        assert fingerprint.visual_hash == visual_analysis_fingerprints(original)[0]
-        assert item.status == "possible_match"
-        assert match.photo_id == photo_id
-        assert match.match_type == "visual"
+        ) is None
         assert db.get(Photo, photo_id).availability == "missing"
 
 
-def test_inbox_analysis_waits_to_queue_matching_for_catalog_fingerprints(
+def test_explicit_library_scan_refreshes_incomplete_fingerprint(inbox_client) -> None:
+    _, test_session, photo_root, _ = inbox_client
+    original = photo_root / "legacy-library-photo.jpg"
+    _visual_fixture().save(original, quality=95)
+    file_stat = original.stat()
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        db.add(source)
+        db.flush()
+        photo = Photo(
+            source_id=source.id,
+            file_path=str(original),
+            file_name=original.name,
+            file_size=file_stat.st_size,
+            modified_at=datetime.fromtimestamp(file_stat.st_mtime),
+            availability="available",
+            processing_status="complete",
+        )
+        db.add(photo)
+        db.flush()
+        preview_path = library_preview_path(tasks.settings.preview_root, photo.id)
+        create_thumbnail(original, preview_path)
+        old_visual_hash = ":".join(["0" * 16] * 8)
+        db.add(
+            PhotoFingerprint(
+                photo_id=photo.id,
+                file_size=file_stat.st_size,
+                modified_ns=file_stat.st_mtime_ns,
+                sha256="0" * 64,
+                visual_hash=old_visual_hash,
+            )
+        )
+        scan = Scan(source_id=source.id, status="scanning", items_total=1)
+        db.add(scan)
+        db.flush()
+        item = ScanItem(
+            scan_type="library",
+            scan_id=scan.id,
+            item_kind="file",
+            relative_path=original.name,
+            file_path=str(original),
+            photo_id=photo.id,
+        )
+        db.add(item)
+        db.commit()
+        photo_id = photo.id
+        scan_id = scan.id
+        item_id = item.id
+
+    tasks.process_library_item.run(str(item_id), str(scan_id))
+
+    with test_session() as db:
+        job = db.scalar(
+            select(PhotoJob).where(
+                PhotoJob.scan_id == scan_id, PhotoJob.photo_id == photo_id
+            )
+        )
+        assert job is not None
+        assert job.status == "queued"
+
+    tasks.process_photo.run(str(job.id))
+
+    with test_session() as db:
+        fingerprint = db.get(PhotoFingerprint, photo_id)
+        assert fingerprint.sha256 == tasks._sha256_file(original)
+        assert fingerprint.visual_hash != old_visual_hash
+        assert fingerprint.visual_color_hash is not None
+        assert fingerprint.visual_region_hashes is not None
+        assert db.query(PhotoVisualBucket).filter_by(photo_id=photo_id).count() > 0
+
+
+def test_inbox_analysis_queues_matching_immediately_from_stored_fingerprints(
     inbox_client, monkeypatch
 ) -> None:
     _, test_session, photo_root, inbox_root = inbox_client
@@ -411,13 +528,19 @@ def test_inbox_analysis_waits_to_queue_matching_for_catalog_fingerprints(
         )
         scan = InboxScan(
             status="scanning",
-            catalog_photos_total=1,
-            catalog_photos_finished=0,
             items_total=1,
             traversal_complete=True,
         )
         db.add_all([photo, scan])
         db.flush()
+        db.add(
+            PhotoFingerprint(
+                photo_id=photo.id,
+                file_size=original.stat().st_size,
+                modified_ns=original.stat().st_mtime_ns,
+                sha256=tasks._sha256_file(original),
+            )
+        )
         file_item = ScanItem(
             scan_type="inbox",
             scan_id=scan.id,
@@ -425,19 +548,17 @@ def test_inbox_analysis_waits_to_queue_matching_for_catalog_fingerprints(
             relative_path="photo.jpg",
             file_path=str(inbox_path),
         )
-        fingerprint_item = ScanItem(
-            scan_type="inbox",
-            scan_id=scan.id,
-            item_kind="catalog_fingerprint",
-            relative_path=f"catalog/{photo.id}",
-            file_path=str(original),
-            photo_id=photo.id,
-        )
-        db.add_all([file_item, fingerprint_item])
+        db.add(file_item)
         db.commit()
         scan_id = scan.id
         file_item_id = file_item.id
-        fingerprint_item_id = fingerprint_item.id
+
+    queued_match_tasks = []
+    monkeypatch.setattr(
+        tasks.process_inbox_match,
+        "apply_async",
+        lambda args, task_id: queued_match_tasks.append((args, task_id)),
+    )
 
     tasks.process_inbox_item.run(str(file_item_id), str(scan_id))
 
@@ -455,13 +576,16 @@ def test_inbox_analysis_waits_to_queue_matching_for_catalog_fingerprints(
         )
         assert file_item.status == "complete"
         assert inbox_item.status == "matching"
-        assert match_item is None
-        assert scan.items_total == 1
+        assert match_item.status == "queued"
+        assert scan.catalog_photos_total == 0
+        assert scan.catalog_photos_finished == 0
+        assert scan.items_total == 2
         assert scan.items_finished == 1
         assert scan.items_failed == 0
         assert scan.status == "scanning"
+        assert len(queued_match_tasks) == 1
 
-    tasks.process_inbox_item.run(str(fingerprint_item_id), str(scan_id))
+    tasks.process_inbox_match.run(*queued_match_tasks[0][0])
 
     with test_session() as db:
         scan = db.get(InboxScan, scan_id)
@@ -477,7 +601,6 @@ def test_inbox_analysis_waits_to_queue_matching_for_catalog_fingerprints(
         match = db.scalar(
             select(InboxMatch).where(InboxMatch.inbox_item_id == inbox_item.id)
         )
-        assert scan.catalog_photos_finished == 1
         assert match_item.status == "complete"
         assert scan.items_total == 2
         assert scan.items_finished == 2
@@ -545,12 +668,7 @@ def test_paused_workers_leave_inbox_match_tasks_queued(
     monkeypatch.setattr(tasks, "control_redis", PausedRedis())
     monkeypatch.setattr(tasks.process_inbox_match, "retry", retry_paused)
     with test_session() as db:
-        scan = InboxScan(
-            status="scanning",
-            items_total=1,
-            catalog_photos_total=1,
-            catalog_photos_finished=1,
-        )
+        scan = InboxScan(status="scanning", items_total=1)
         db.add(scan)
         db.flush()
         item = ScanItem(
@@ -1102,6 +1220,15 @@ def test_inbox_matches_originals_found_through_library_symlink(inbox_client) -> 
         )
         scan = InboxScan(status="queued")
         db.add_all([photo, scan])
+        db.flush()
+        db.add(
+            PhotoFingerprint(
+                photo_id=photo.id,
+                file_size=original_path.stat().st_size,
+                modified_ns=original_path.stat().st_mtime_ns,
+                sha256=tasks._sha256_file(original_path),
+            )
+        )
         db.commit()
         photo_id = photo.id
         scan_id = scan.id
@@ -1140,6 +1267,9 @@ def test_visual_candidates_are_ranked_by_hash_distance(
         db.add_all(photos)
         db.flush()
         for photo, fingerprint in zip(photos, (nearby_hash, base_hash), strict=True):
+            preview_path = library_preview_path(tasks.settings.preview_root, photo.id)
+            preview_path.parent.mkdir(parents=True, exist_ok=True)
+            preview_path.write_bytes(b"preview")
             db.add(
                 PhotoFingerprint(
                     photo_id=photo.id,
@@ -1165,7 +1295,7 @@ def test_visual_candidates_are_ranked_by_hash_distance(
     assert [distance for _, distance in candidates] == [0, 1]
 
 
-def test_missing_catalog_photo_uses_persisted_original_fingerprint_and_preview(
+def test_visual_candidate_verification_uses_library_preview_not_original(
     inbox_client, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     _, test_session, photo_root, _ = inbox_client
@@ -1181,7 +1311,7 @@ def test_missing_catalog_photo_uses_persisted_original_fingerprint_and_preview(
             source_id=source.id,
             file_path=str(original),
             file_name=original.name,
-            availability="missing",
+            availability="available",
         )
         db.add(photo)
         db.flush()
@@ -1200,14 +1330,11 @@ def test_missing_catalog_photo_uses_persisted_original_fingerprint_and_preview(
         tasks._index_visual_fingerprint(db, photo.id, visual_hash, region_hashes)
         db.commit()
         photo_id = photo.id
-    original.unlink()
 
     verification_paths = []
 
     def verify(_query: Path, catalog_path: Path) -> bool:
         verification_paths.append(catalog_path)
-        if catalog_path == original:
-            raise FileNotFoundError(original)
         return catalog_path == preview_path
 
     monkeypatch.setattr(tasks, "images_are_geometric_matches", verify)
@@ -1221,7 +1348,7 @@ def test_missing_catalog_photo_uses_persisted_original_fingerprint_and_preview(
         )
 
     assert [photo.id for photo, _ in candidates] == [photo_id]
-    assert verification_paths == [original, preview_path]
+    assert verification_paths == [preview_path]
 
 
 def test_missing_catalog_photo_without_original_fingerprint_is_not_suggested(
@@ -1305,6 +1432,9 @@ def test_single_regional_visual_match_does_not_suggest_a_candidate(
         )
         db.add(photo)
         db.flush()
+        preview_path = library_preview_path(tasks.settings.preview_root, photo.id)
+        preview_path.parent.mkdir(parents=True, exist_ok=True)
+        preview_path.write_bytes(b"preview")
         db.add(
             PhotoFingerprint(
                 photo_id=photo.id,
@@ -1352,6 +1482,15 @@ def test_reviewed_inbox_duplicate_can_be_trashed_and_restored(inbox_client) -> N
         )
         scan = InboxScan(status="queued")
         db.add_all([photo, scan])
+        db.flush()
+        db.add(
+            PhotoFingerprint(
+                photo_id=photo.id,
+                file_size=original.stat().st_size,
+                modified_ns=original.stat().st_mtime_ns,
+                sha256=tasks._sha256_file(original),
+            )
+        )
         db.commit()
         scan_id = scan.id
 
