@@ -1699,6 +1699,16 @@ function App() {
             <div><strong>{workers.queued_scan_items.toLocaleString()}</strong><span>scan items queued</span></div>
             <div><strong>{workers.processing_jobs.toLocaleString()}</strong><span>photo jobs processing</span></div>
             <div><strong>{workers.pending_jobs.toLocaleString()}</strong><span>photo jobs queued</span></div>
+            {inbox.scan && (
+              (inbox.scan.status === "queued" ||
+                inbox.scan.status === "scanning" ||
+                inbox.scan.matching_items > 0) && (
+                <div aria-live="polite">
+                  <strong>{inbox.scan.matching_items.toLocaleString()}</strong>
+                  <span>Awaiting match · analyzed photos waiting for a Library match result</span>
+                </div>
+              )
+            )}
             <div><strong>{workers.orphaned_processing_jobs}</strong><span>without active worker</span></div>
             <div><strong>{workers.recent_jobs.filter((job) => job.status === "failed").length}</strong><span>recent failures</span></div>
           </div>
@@ -2782,15 +2792,6 @@ function App() {
               )}
             </div>
           </div>
-          {(inbox.scan?.status === "queued" || inbox.scan?.status === "scanning") && (
-            <div className="inbox-matching-count-box" aria-live="polite">
-              <strong>{inbox.scan.matching_items.toLocaleString()}</strong>
-              <span>
-                <b>Awaiting match</b>
-                <small>Analyzed photos waiting for a Library match result</small>
-              </span>
-            </div>
-          )}
           {(inboxFilterStatus || (inbox.scan?.damaged ?? 0) > 0) && (
             <div className="inbox-filter-bar">
               {inboxFilterStatus ? (

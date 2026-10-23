@@ -69,9 +69,9 @@ services:
     build:
       context: ./backend
       target: runtime
-    command: ["celery", "-A", "app.tasks.celery_app", "worker", "--loglevel=INFO", "--hostname=worker@%h", "--concurrency=2"]
+    command: ["celery", "-A", "app.tasks.celery_app", "worker", "--loglevel=INFO", "--hostname=processing@%h", "--concurrency=1", "--queues=celery"]
     deploy:
-      replicas: 2
+      replicas: 4
     environment:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-photo_master}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-photo_master}
       REDIS_URL: redis://redis:6379/0

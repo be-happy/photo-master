@@ -4,6 +4,7 @@ import logging
 import os
 import stat as stat_module
 import threading
+from functools import wraps
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -11,12 +12,20 @@ from uuid import UUID, uuid4
 import rawpy
 from celery import Celery
 from celery.exceptions import Retry
-from celery.signals import task_postrun, task_prerun, worker_ready, worker_shutdown
+from celery.signals import (
+    task_postrun,
+    task_prerun,
+    task_received,
+    worker_ready,
+    worker_shutdown,
+)
+from kombu import Queue
 from redis import Redis
-from sqlalchemy import and_, case, delete, func, or_, select, update
+from sqlalchemy import and_, case, delete, func, or_, select, text, update
+from sqlalchemy.engine import Connection
 
 from app.config import get_settings
-from app.db import SessionLocal
+from app.db import SessionLocal, engine
 from app.exclusions import is_excluded
 from app.models import (
     InboxItem,
@@ -46,6 +55,13 @@ from app.processing import (
 from app.visual_matching import images_are_geometric_matches
 
 WORKER_QUEUE = "celery"
+TRAVERSAL_QUEUE = "traversal"
+MATCHING_QUEUE = "matching"
+WORKER_QUEUES = (TRAVERSAL_QUEUE, WORKER_QUEUE, MATCHING_QUEUE)
+TRAVERSAL_PRIORITY = 1
+PROCESSING_PRIORITY = 5
+INBOX_MATCH_PRIORITY = PROCESSING_PRIORITY
+_TRAVERSAL_LOCK_ID = 7_439_128_016
 settings = get_settings()
 celery_app = Celery(
     "photo_master",
@@ -57,10 +73,32 @@ celery_app.conf.update(
     task_reject_on_worker_lost=True,
     worker_prefetch_multiplier=1,
     task_default_queue=WORKER_QUEUE,
+    task_default_priority=PROCESSING_PRIORITY,
+    task_queues=tuple(Queue(queue) for queue in WORKER_QUEUES),
+    task_routes={
+        "app.scan_library": {
+            "queue": TRAVERSAL_QUEUE,
+            "priority": TRAVERSAL_PRIORITY,
+        },
+        "app.scan_inbox": {
+            "queue": TRAVERSAL_QUEUE,
+            "priority": TRAVERSAL_PRIORITY,
+        },
+        "app.process_inbox_match": {
+            "queue": MATCHING_QUEUE,
+            "priority": INBOX_MATCH_PRIORITY,
+        },
+    },
+    broker_transport_options={
+        "priority_steps": [0, TRAVERSAL_PRIORITY, PROCESSING_PRIORITY, 9],
+        "queue_order_strategy": "priority",
+    },
 )
 control_redis = Redis.from_url(settings.control_redis_url, decode_responses=True)
 logger = logging.getLogger(__name__)
 _worker_heartbeat_threads: dict[str, threading.Event] = {}
+_local_traversal_lock = threading.Lock()
+_traversal_lock_connections: dict[str, Connection | None] = {}
 _MIN_VISUAL_COLOR_SIMILARITY = 0.65
 _MAX_REGIONAL_VISUAL_DISTANCE = 4
 _MIN_REGIONAL_VISUAL_SUPPORT = 2
@@ -75,19 +113,268 @@ def _active_task_key(hostname: str, task_id: str) -> str:
     return f"{_worker_key(hostname, 'active')}:{task_id}"
 
 
+def worker_queues_for_hostname(hostname: str) -> tuple[str, ...]:
+    assignment = control_redis.get(_worker_assignment_key(hostname))
+    if assignment:
+        queues = tuple(json.loads(assignment))
+        if queues:
+            return queues
+    return (WORKER_QUEUE,)
+
+
+def _worker_assignment_key(hostname: str) -> str:
+    return f"workers:queues:{hostname}"
+
+
+def _reserved_task_key(hostname: str, task_id: str) -> str:
+    return f"workers:reserved:{hostname}:{task_id}"
+
+
+def _live_worker_hostnames() -> list[str]:
+    live_hosts = []
+    now = utc_now()
+    for key in control_redis.scan_iter("workers:heartbeat:*"):
+        hostname = key.rsplit(":", 1)[-1]
+        heartbeat = control_redis.hget(key, "heartbeat_at")
+        if not heartbeat:
+            continue
+        try:
+            heartbeat_at = datetime.fromisoformat(heartbeat)
+        except ValueError:
+            continue
+        if (now - heartbeat_at).total_seconds() <= 30:
+            live_hosts.append(hostname)
+    return sorted(live_hosts)
+
+
+def _allocate_worker_queues(
+    worker_names: list[str],
+    *,
+    traversal_pending: bool,
+    traversal_active: bool,
+    matching_pending: bool,
+    processing_pending: bool,
+) -> dict[str, str]:
+    available = sorted(worker_names)
+    assignments: dict[str, str] = {}
+    if traversal_pending and not traversal_active and available:
+        assignments[available.pop(0)] = TRAVERSAL_QUEUE
+
+    if not available:
+        return assignments
+    if matching_pending and processing_pending:
+        assignments[available.pop(0)] = MATCHING_QUEUE
+        assignments.update({worker: WORKER_QUEUE for worker in available})
+    elif matching_pending:
+        assignments.update({worker: MATCHING_QUEUE for worker in available})
+    else:
+        assignments.update({worker: WORKER_QUEUE for worker in available})
+    return assignments
+
+
+def _pending_work_counts() -> tuple[bool, bool, bool]:
+    with SessionLocal() as db:
+        traversal_pending = bool(
+            db.scalar(
+                select(func.count())
+                .select_from(Scan)
+                .where(Scan.status == "queued")
+            )
+            or db.scalar(
+                select(func.count())
+                .select_from(InboxScan)
+                .where(InboxScan.status == "queued")
+            )
+        )
+        matching_pending = bool(
+            db.scalar(
+                select(func.count())
+                .select_from(ScanItem)
+                .where(
+                    ScanItem.item_kind == "match",
+                    ScanItem.status == "queued",
+                )
+            )
+        )
+        processing_pending = bool(
+            db.scalar(
+                select(func.count())
+                .select_from(ScanItem)
+                .where(
+                    ScanItem.item_kind != "match",
+                    ScanItem.status == "queued",
+                )
+            )
+            or db.scalar(
+                select(func.count())
+                .select_from(PhotoJob)
+                .where(PhotoJob.status == "queued")
+            )
+        )
+    return traversal_pending, matching_pending, processing_pending
+
+
+def _set_worker_queues(hostname: str, desired: tuple[str, ...]) -> None:
+    assignment_key = _worker_assignment_key(hostname)
+    current_value = control_redis.get(assignment_key)
+    current = (
+        tuple(json.loads(current_value))
+        if current_value is not None
+        else (WORKER_QUEUE,)
+    )
+    if current == desired:
+        return
+    for queue in current:
+        if queue not in desired:
+            celery_app.control.cancel_consumer(queue, destination=[hostname])
+    for queue in desired:
+        if queue not in current:
+            celery_app.control.add_consumer(queue, destination=[hostname])
+    control_redis.set(assignment_key, json.dumps(desired))
+
+
+def rebalance_worker_queues() -> None:
+    lock_key = "workers:scheduler:lock"
+    lock_token = str(uuid4())
+    try:
+        if _workers_are_paused() or not control_redis.set(
+            lock_key, lock_token, nx=True, ex=30
+        ):
+            return
+    except Exception:
+        logger.exception("Could not acquire worker scheduler lock")
+        return
+    try:
+        hostnames = _live_worker_hostnames()
+        traversal_pending, matching_pending, processing_pending = (
+            _pending_work_counts()
+        )
+        active_hosts: set[str] = set()
+        traversal_active = False
+        for hostname in hostnames:
+            assigned_queues = worker_queues_for_hostname(hostname)
+            if traversal_pending and TRAVERSAL_QUEUE in assigned_queues:
+                active_hosts.add(hostname)
+                traversal_active = True
+            reserved_keys = control_redis.scan_iter(
+                f"workers:reserved:{hostname}:*"
+            )
+            for reserved_key in reserved_keys:
+                reserved_task = control_redis.hgetall(reserved_key)
+                if reserved_task:
+                    active_hosts.add(hostname)
+                    traversal_active |= reserved_task.get("task_name") in {
+                        "app.scan_library",
+                        "app.scan_inbox",
+                    }
+            active_keys = control_redis.scan_iter(
+                f"{_worker_key(hostname, 'active')}:*"
+            )
+            for active_key in active_keys:
+                active_task = control_redis.hgetall(active_key)
+                if not active_task:
+                    continue
+                active_hosts.add(hostname)
+                traversal_active |= active_task.get("task_name") in {
+                    "app.scan_library",
+                    "app.scan_inbox",
+                }
+
+        assignments = _allocate_worker_queues(
+            [hostname for hostname in hostnames if hostname not in active_hosts],
+            traversal_pending=traversal_pending,
+            traversal_active=traversal_active,
+            matching_pending=matching_pending,
+            processing_pending=processing_pending,
+        )
+        for hostname, queue in assignments.items():
+            _set_worker_queues(hostname, (queue,))
+    except Exception:
+        logger.exception("Could not rebalance worker queues")
+    finally:
+        try:
+            control_redis.eval(
+                "if redis.call('get', KEYS[1]) == ARGV[1] then "
+                "return redis.call('del', KEYS[1]) else return 0 end",
+                1,
+                lock_key,
+                lock_token,
+            )
+        except Exception:
+            logger.exception("Could not release worker scheduler lock")
+
+
 def _workers_are_paused() -> bool:
     return control_redis.get("workers:paused") == "1"
+
+
+def _acquire_traversal_lock(task_id: str) -> bool:
+    if engine.dialect.name != "postgresql":
+        acquired = _local_traversal_lock.acquire(blocking=False)
+        if acquired:
+            _traversal_lock_connections[task_id] = None
+        return acquired
+
+    connection = engine.connect()
+    try:
+        acquired = connection.execute(
+            text("SELECT pg_try_advisory_lock(:lock_id)"),
+            {"lock_id": _TRAVERSAL_LOCK_ID},
+        ).scalar_one()
+    except Exception:
+        connection.close()
+        raise
+    if not acquired:
+        connection.close()
+        return False
+    _traversal_lock_connections[task_id] = connection
+    return True
+
+
+def _release_traversal_lock(task_id: str) -> None:
+    if task_id not in _traversal_lock_connections:
+        return
+    connection = _traversal_lock_connections.pop(task_id)
+    if connection is None:
+        _local_traversal_lock.release()
+        return
+    try:
+        connection.execute(
+            text("SELECT pg_advisory_unlock(:lock_id)"),
+            {"lock_id": _TRAVERSAL_LOCK_ID},
+        )
+    except Exception:
+        logger.exception("Could not release traversal lock for task %s", task_id)
+    finally:
+        connection.close()
+
+
+def _serialize_traversal(function):
+    @wraps(function)
+    def wrapped(self, scan_id: str, *args, **kwargs):
+        task_id = self.request.id or scan_id
+        if not _acquire_traversal_lock(task_id):
+            raise self.retry(countdown=5)
+        try:
+            return function(self, scan_id, *args, **kwargs)
+        finally:
+            _release_traversal_lock(task_id)
+
+    return wrapped
 
 
 def _start_worker_heartbeat(sender, **_: object) -> None:
     hostname = sender.hostname
     if hostname in _worker_heartbeat_threads:
         return
+    queues = (WORKER_QUEUE,)
     try:
         if _workers_are_paused():
-            sender.app.control.cancel_consumer(
-                WORKER_QUEUE, destination=[hostname]
-            )
+            for queue in queues:
+                sender.app.control.cancel_consumer(queue, destination=[hostname])
+            control_redis.set(_worker_assignment_key(hostname), "[]")
+        else:
+            control_redis.set(_worker_assignment_key(hostname), json.dumps(queues))
     except Exception:
         logger.exception("Could not pause queue consumption for worker %s", hostname)
     stop_event = threading.Event()
@@ -99,9 +386,11 @@ def _start_worker_heartbeat(sender, **_: object) -> None:
             try:
                 control_redis.hset(heartbeat_key, "heartbeat_at", utc_now().isoformat())
                 control_redis.expire(heartbeat_key, 7 * 24 * 60 * 60)
+                if not _workers_are_paused():
+                    rebalance_worker_queues()
             except Exception:
                 logger.exception("Could not publish heartbeat for worker %s", hostname)
-            stop_event.wait(10)
+            stop_event.wait(2)
 
     threading.Thread(target=heartbeat, name=f"heartbeat-{hostname}", daemon=True).start()
 
@@ -114,6 +403,7 @@ def _stop_worker_heartbeat(sender, **_: object) -> None:
     try:
         control_redis.delete(_worker_key(hostname, "heartbeat"))
         control_redis.delete(_worker_key(hostname, "active"))
+        control_redis.delete(_worker_assignment_key(hostname))
         for key in control_redis.scan_iter(
             f"{_worker_key(hostname, 'active')}:*"
         ):
@@ -156,6 +446,7 @@ def _record_active_task(task_id: str, task, **_: object) -> None:
             mapping=active_task,
         )
         control_redis.expire(key, 4 * 60 * 60)
+        control_redis.delete(_reserved_task_key(hostname, task_id))
         if task.name == "app.scan_library" and task_args:
             control_redis.delete(f"scans:queued:library:{task_args[0]}")
     except Exception:
@@ -181,15 +472,34 @@ def _update_active_task(task_id: str, task, **updates: str | int) -> None:
 
 @task_postrun.connect
 def _clear_active_task(task_id: str, task, **_: object) -> None:
+    _release_traversal_lock(task_id)
     hostname = task.request.hostname
     if not hostname:
         return
     try:
+        control_redis.delete(_reserved_task_key(hostname, task_id))
         key = _active_task_key(hostname, task_id)
         if control_redis.hget(key, "task_id") == task_id:
             control_redis.delete(key)
     except Exception:
         logger.exception("Could not clear active task %s", task_id)
+    rebalance_worker_queues()
+
+
+@task_received.connect
+def _record_reserved_task(sender, request, **_: object) -> None:
+    hostname = request.hostname
+    if not hostname:
+        return
+    try:
+        key = _reserved_task_key(hostname, request.id)
+        control_redis.hset(
+            key,
+            mapping={"task_id": request.id, "task_name": request.name},
+        )
+        control_redis.expire(key, 4 * 60 * 60)
+    except Exception:
+        logger.exception("Could not record reserved task %s", request.id)
 
 
 worker_ready.connect(_start_worker_heartbeat)
@@ -561,9 +871,13 @@ def _queue_scan_item(
             task = process_inbox_match
         else:
             task = process_inbox_item
+        task_options = {}
+        if scan_type == "inbox" and item_kind == "match":
+            task_options["priority"] = INBOX_MATCH_PRIORITY
         task.apply_async(
             args=[str(item.id), str(scan_id)],
             task_id=str(item.id),
+            **task_options,
         )
     except Exception as error:
         item.status = "failed"
@@ -649,6 +963,7 @@ def _queue_ready_inbox_matches(scan_id: UUID) -> None:
             process_inbox_match.apply_async(
                 args=[str(item_id), str(queued_scan_id)],
                 task_id=str(item_id),
+                priority=INBOX_MATCH_PRIORITY,
             )
         except Exception as error:
             with SessionLocal() as db:
@@ -840,7 +1155,8 @@ def _finalize_inbox_scan(scan_id: UUID) -> None:
         db.commit()
 
 
-@celery_app.task(bind=True, name="app.scan_library", max_retries=0)
+@celery_app.task(bind=True, name="app.scan_library", max_retries=None)
+@_serialize_traversal
 def scan_library(self, scan_id: str, source_id: str) -> None:
     scan_uuid = UUID(scan_id)
     source_uuid = UUID(source_id)
@@ -1292,7 +1608,8 @@ def process_library_item(self, item_id: str, scan_id: str) -> None:
         raise
 
 
-@celery_app.task(bind=True, name="app.scan_inbox", max_retries=0)
+@celery_app.task(bind=True, name="app.scan_inbox", max_retries=None)
+@_serialize_traversal
 def scan_inbox(self, scan_id: str) -> None:
     scan_uuid = UUID(scan_id)
     inbox_root = settings.inbox_root.resolve()

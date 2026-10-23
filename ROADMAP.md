@@ -166,6 +166,13 @@ This document tracks completed and planned work. Checked items are complete. See
   - Unsupported and damaged Inbox files complete without a match task.
   - Track analysis and matching stages in scan progress and finalization without a catalog-fingerprint barrier; keep retries, duplicate delivery, pause/resume, and partial failures idempotent and visible.
   - Add tests for stage ordering, matching against stored fingerprints, no Library-original reads or fingerprint updates during Inbox scans, explicit Library fingerprint refresh, failure/retry behavior, scan counters/finalization, and paused workers.
+- [ ] Schedule traversal, matching, and processing work across available workers:
+  - Give Library and Inbox traversal tasks priority 1 and admit at most one traversal globally; additional traversal requests remain queued until the active traversal finishes.
+  - When a worker slot becomes available, start a queued traversal before lower-priority work if the global traversal slot is free. A traversal occupies one worker slot while running.
+  - Treat Library per-file scan items, Inbox image analysis, and photo-processing/fingerprint jobs as processing work; schedule them separately from Inbox match tasks.
+  - When matching and processing are both pending, allocate one available worker slot to matching and the remaining slots to processing. If only one slot is available, prefer matching. Once processing work is empty, allow all available workers to drain matching; if matching is empty, allow all available workers to process.
+  - Do not interrupt active tasks; apply scheduling decisions as worker slots become free. Preserve pause/resume, queue visibility, task retry behavior, and durable scan progress.
+  - Configure broker queues/priorities so the intended ordering is preserved, and test global scan serialization, task allocation with both queues busy, single-worker behavior, and full match-pool use after processing drains.
 - [ ] Refine scan progress, search and preview details, error reporting, and responsive layout based on use.
 
 ## Before regular use

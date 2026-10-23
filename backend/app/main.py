@@ -67,11 +67,12 @@ from app.schemas import (
     WorkerTaskInfo,
 )
 from app.tasks import (
-    WORKER_QUEUE,
+    WORKER_QUEUES,
     celery_app,
     process_photo,
     scan_inbox,
     scan_library,
+    worker_queues_for_hostname,
 )
 
 settings = get_settings()
@@ -2346,7 +2347,8 @@ def unsupported_file_inventory(
 def pause_workers() -> WorkerState:
     try:
         control_redis.set("workers:paused", "1")
-        celery_app.control.cancel_consumer(WORKER_QUEUE)
+        for queue in WORKER_QUEUES:
+            celery_app.control.cancel_consumer(queue)
     except Exception as error:
         raise HTTPException(status_code=503, detail=f"Could not pause workers: {error}") from error
     return worker_state()
@@ -2355,7 +2357,10 @@ def pause_workers() -> WorkerState:
 @app.post("/api/workers/resume", response_model=WorkerState)
 def resume_workers() -> WorkerState:
     try:
-        celery_app.control.add_consumer(WORKER_QUEUE)
+        for key in control_redis.scan_iter("workers:heartbeat:*"):
+            hostname = key.rsplit(":", 1)[-1]
+            for queue in worker_queues_for_hostname(hostname):
+                celery_app.control.add_consumer(queue, destination=[hostname])
         control_redis.delete("workers:paused")
     except Exception as error:
         raise HTTPException(status_code=503, detail=f"Could not resume workers: {error}") from error

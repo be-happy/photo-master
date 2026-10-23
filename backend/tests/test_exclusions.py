@@ -62,7 +62,8 @@ def exclusion_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             self.values.pop(key, None)
 
         def scan_iter(self, _pattern):
-            return []
+            prefix = _pattern.removesuffix("*")
+            return [key for key in self.values if key.startswith(prefix)]
 
         def hgetall(self, _key):
             return {}
@@ -915,11 +916,11 @@ def test_pause_and_resume_control_all_worker_consumers(
         def __init__(self):
             self.calls = []
 
-        def cancel_consumer(self, queue):
-            self.calls.append(("cancel", queue))
+        def cancel_consumer(self, queue, destination=None):
+            self.calls.append(("cancel", queue, destination))
 
-        def add_consumer(self, queue):
-            self.calls.append(("add", queue))
+        def add_consumer(self, queue, destination=None):
+            self.calls.append(("add", queue, destination))
 
     class Celery:
         def __init__(self):
@@ -927,18 +928,24 @@ def test_pause_and_resume_control_all_worker_consumers(
 
     celery = Celery()
     monkeypatch.setattr(main, "celery_app", celery)
+    redis = main.control_redis
+    redis.values["workers:heartbeat:processing@host"] = "recent"
+    redis.values["workers:heartbeat:processing@host-2"] = "recent"
 
     pause_response = client.post("/api/workers/pause")
     assert pause_response.status_code == 200, pause_response.text
     assert main.control_redis.get("workers:paused") == "1"
-    assert celery.control.calls == [("cancel", tasks.WORKER_QUEUE)]
+    assert celery.control.calls == [
+        ("cancel", queue, None) for queue in tasks.WORKER_QUEUES
+    ]
 
     resume_response = client.post("/api/workers/resume")
     assert resume_response.status_code == 200, resume_response.text
     assert main.control_redis.get("workers:paused") is None
     assert celery.control.calls == [
-        ("cancel", tasks.WORKER_QUEUE),
-        ("add", tasks.WORKER_QUEUE),
+        *(("cancel", queue, None) for queue in tasks.WORKER_QUEUES),
+        ("add", tasks.WORKER_QUEUE, ["processing@host"]),
+        ("add", tasks.WORKER_QUEUE, ["processing@host-2"]),
     ]
 
 

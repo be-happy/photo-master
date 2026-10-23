@@ -66,7 +66,7 @@ def inbox_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(
         tasks.process_inbox_match,
         "apply_async",
-        lambda args, task_id=None: tasks.process_inbox_match.run(*args),
+        lambda args, task_id=None, **_kwargs: tasks.process_inbox_match.run(*args),
     )
     monkeypatch.setattr(
         tasks.process_library_item,
@@ -554,10 +554,14 @@ def test_inbox_analysis_queues_matching_immediately_from_stored_fingerprints(
         file_item_id = file_item.id
 
     queued_match_tasks = []
+
+    def queue_match(args, task_id, **options):
+        queued_match_tasks.append((args, task_id, options))
+
     monkeypatch.setattr(
         tasks.process_inbox_match,
         "apply_async",
-        lambda args, task_id: queued_match_tasks.append((args, task_id)),
+        queue_match,
     )
 
     tasks.process_inbox_item.run(str(file_item_id), str(scan_id))
@@ -584,6 +588,18 @@ def test_inbox_analysis_queues_matching_immediately_from_stored_fingerprints(
         assert scan.items_failed == 0
         assert scan.status == "scanning"
         assert len(queued_match_tasks) == 1
+        assert queued_match_tasks[0][2]["priority"] == tasks.INBOX_MATCH_PRIORITY
+        assert tasks.celery_app.conf.task_default_priority == 5
+        assert tasks.celery_app.conf.broker_transport_options["priority_steps"] == [
+            0,
+            1,
+            5,
+            9,
+        ]
+        assert (
+            tasks.celery_app.conf.broker_transport_options["queue_order_strategy"]
+            == "priority"
+        )
 
     tasks.process_inbox_match.run(*queued_match_tasks[0][0])
 
@@ -720,7 +736,7 @@ def test_inbox_file_change_after_analysis_fails_matching(inbox_client, monkeypat
     monkeypatch.setattr(
         tasks.process_inbox_match,
         "apply_async",
-        lambda args, task_id: queued.append(args),
+        lambda args, task_id, **_options: queued.append(args),
     )
     tasks.process_inbox_item.run(str(file_item_id), str(scan_id))
     inbox_path.write_bytes(inbox_path.read_bytes() + b"changed")
@@ -1115,6 +1131,16 @@ def test_inbox_api_reports_photos_awaiting_match(inbox_client) -> None:
     assert response.json()["scan"]["matching_items"] == 3
 
     with test_session() as db:
+        db.query(InboxScan).filter_by(id=scan_id).update(
+            {InboxScan.status: "completed"}
+        )
+        db.commit()
+
+    completed_with_pending_matches = client.get(f"/api/inbox?scan_id={scan_id}")
+    assert completed_with_pending_matches.status_code == 200
+    assert completed_with_pending_matches.json()["scan"]["matching_items"] == 3
+
+    with test_session() as db:
         for index, status in enumerate(
             ("exact_duplicate", "possible_match", "unmatched")
         ):
@@ -1127,6 +1153,189 @@ def test_inbox_api_reports_photos_awaiting_match(inbox_client) -> None:
     completed_response = client.get(f"/api/inbox?scan_id={scan_id}")
     assert completed_response.status_code == 200
     assert completed_response.json()["scan"]["matching_items"] == 0
+
+
+def test_worker_queues_reserve_matching_and_prioritize_traversal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class QueueRedis:
+        values = {
+            "workers:queues:processing@worker": json.dumps(
+                [tasks.MATCHING_QUEUE]
+            )
+        }
+
+        def get(self, key):
+            return self.values.get(key)
+
+    monkeypatch.setattr(tasks, "control_redis", QueueRedis())
+    routes = tasks.celery_app.conf.task_routes
+    assert routes["app.scan_library"] == {
+        "queue": tasks.TRAVERSAL_QUEUE,
+        "priority": 1,
+    }
+    assert routes["app.scan_inbox"] == {
+        "queue": tasks.TRAVERSAL_QUEUE,
+        "priority": 1,
+    }
+    assert routes["app.process_inbox_match"] == {
+        "queue": tasks.MATCHING_QUEUE,
+        "priority": tasks.INBOX_MATCH_PRIORITY,
+    }
+    assert tasks.worker_queues_for_hostname("processing@worker") == (
+        tasks.MATCHING_QUEUE,
+    )
+    assert tasks.celery_app.conf.broker_transport_options == {
+        "priority_steps": [0, 1, 5, 9],
+        "queue_order_strategy": "priority",
+    }
+
+
+def test_worker_allocator_splits_matching_and_processing_slots() -> None:
+    assignments = tasks._allocate_worker_queues(
+        ["worker-1", "worker-2", "worker-3", "worker-4"],
+        traversal_pending=False,
+        traversal_active=False,
+        matching_pending=True,
+        processing_pending=True,
+    )
+
+    assert assignments == {
+        "worker-1": tasks.MATCHING_QUEUE,
+        "worker-2": tasks.WORKER_QUEUE,
+        "worker-3": tasks.WORKER_QUEUE,
+        "worker-4": tasks.WORKER_QUEUE,
+    }
+
+
+def test_worker_allocator_prefers_matching_for_one_slot() -> None:
+    assignments = tasks._allocate_worker_queues(
+        ["worker-1"],
+        traversal_pending=False,
+        traversal_active=False,
+        matching_pending=True,
+        processing_pending=True,
+    )
+
+    assert assignments == {"worker-1": tasks.MATCHING_QUEUE}
+
+
+def test_worker_queue_assignment_moves_idle_worker_between_queues(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class QueueRedis:
+        values = {"workers:queues:worker-1": json.dumps([tasks.WORKER_QUEUE])}
+
+        def get(self, key):
+            return self.values.get(key)
+
+        def set(self, key, value):
+            self.values[key] = value
+
+    class WorkerControl:
+        def __init__(self):
+            self.calls = []
+
+        def cancel_consumer(self, queue, destination=None):
+            self.calls.append(("cancel", queue, destination))
+
+        def add_consumer(self, queue, destination=None):
+            self.calls.append(("add", queue, destination))
+
+    class Celery:
+        def __init__(self):
+            self.control = WorkerControl()
+
+    redis = QueueRedis()
+    celery = Celery()
+    monkeypatch.setattr(tasks, "control_redis", redis)
+    monkeypatch.setattr(tasks, "celery_app", celery)
+
+    tasks._set_worker_queues("worker-1", (tasks.MATCHING_QUEUE,))
+
+    assert celery.control.calls == [
+        ("cancel", tasks.WORKER_QUEUE, ["worker-1"]),
+        ("add", tasks.MATCHING_QUEUE, ["worker-1"]),
+    ]
+    assert json.loads(redis.values["workers:queues:worker-1"]) == [
+        tasks.MATCHING_QUEUE
+    ]
+
+
+def test_worker_allocator_drains_matching_pool_when_processing_is_empty() -> None:
+    assignments = tasks._allocate_worker_queues(
+        ["worker-1", "worker-2"],
+        traversal_pending=False,
+        traversal_active=False,
+        matching_pending=True,
+        processing_pending=False,
+    )
+
+    assert assignments == {
+        "worker-1": tasks.MATCHING_QUEUE,
+        "worker-2": tasks.MATCHING_QUEUE,
+    }
+
+
+def test_worker_allocator_uses_all_slots_for_processing_when_matching_is_empty() -> None:
+    assignments = tasks._allocate_worker_queues(
+        ["worker-1", "worker-2"],
+        traversal_pending=False,
+        traversal_active=False,
+        matching_pending=False,
+        processing_pending=True,
+    )
+
+    assert assignments == {
+        "worker-1": tasks.WORKER_QUEUE,
+        "worker-2": tasks.WORKER_QUEUE,
+    }
+
+
+def test_worker_allocator_prioritizes_one_queued_traversal() -> None:
+    assignments = tasks._allocate_worker_queues(
+        ["worker-1", "worker-2", "worker-3"],
+        traversal_pending=True,
+        traversal_active=False,
+        matching_pending=True,
+        processing_pending=True,
+    )
+
+    assert assignments == {
+        "worker-1": tasks.TRAVERSAL_QUEUE,
+        "worker-2": tasks.MATCHING_QUEUE,
+        "worker-3": tasks.WORKER_QUEUE,
+    }
+
+    active_traversal = tasks._allocate_worker_queues(
+        ["worker-1", "worker-2", "worker-3"],
+        traversal_pending=True,
+        traversal_active=True,
+        matching_pending=False,
+        processing_pending=True,
+    )
+    assert active_traversal == {
+        "worker-1": tasks.WORKER_QUEUE,
+        "worker-2": tasks.WORKER_QUEUE,
+        "worker-3": tasks.WORKER_QUEUE,
+    }
+
+
+def test_global_traversal_lock_serializes_library_and_inbox(monkeypatch) -> None:
+    monkeypatch.setattr(
+        tasks,
+        "engine",
+        type("SQLiteEngine", (), {"dialect": type("Dialect", (), {"name": "sqlite"})()})(),
+    )
+    library_task_id = str(uuid4())
+    inbox_task_id = str(uuid4())
+
+    assert tasks._acquire_traversal_lock(library_task_id)
+    assert not tasks._acquire_traversal_lock(inbox_task_id)
+
+    tasks._release_traversal_lock(library_task_id)
+    assert tasks._acquire_traversal_lock(inbox_task_id)
+    tasks._release_traversal_lock(inbox_task_id)
 
 
 def test_inbox_scan_applies_saved_file_and_directory_exclusions(inbox_client) -> None:
