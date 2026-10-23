@@ -274,6 +274,7 @@ type InboxState = {
     possible_matches: number;
     unmatched: number;
     damaged: number;
+    matching_items: number;
     catalog_photos_total: number;
     catalog_photos_finished: number;
     items_total: number;
@@ -2726,6 +2727,12 @@ function App() {
               </span>
               {inbox.scan && (
                 <span className="inbox-scan-counts">
+                  {inbox.scan.matching_items > 0 && (
+                    <span className="inbox-matching-count">
+                      {inbox.scan.matching_items.toLocaleString()} awaiting match
+                    </span>
+                  )}
+                  {inbox.scan.matching_items > 0 && " · "}
                   {inbox.scan.exact_matches > 0 ? (
                     <button
                       className="scan-count-button"

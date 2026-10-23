@@ -237,6 +237,7 @@ class InboxScanResult(BaseModel):
     possible_matches: int = 0
     unmatched: int
     damaged: int
+    matching_items: int = 0
     catalog_photos_total: int = 0
     catalog_photos_finished: int = 0
     items_total: int = 0

@@ -923,6 +923,94 @@ def test_inbox_items_can_page_each_match_status_during_scan(inbox_client) -> Non
     ]
 
 
+def test_inbox_api_reports_photos_awaiting_match(inbox_client) -> None:
+    client, test_session, _, inbox_root = inbox_client
+    for file_name in (
+        "waiting-0.jpg",
+        "waiting-1.jpg",
+        "waiting-2.jpg",
+        "processing.jpg",
+        "exact.jpg",
+    ):
+        (inbox_root / file_name).write_bytes(b"test image")
+    with test_session() as db:
+        scan = InboxScan(status="scanning")
+        db.add(scan)
+        db.flush()
+        waiting_items = [
+            InboxItem(
+                scan_id=scan.id,
+                relative_path=f"waiting-{index}.jpg",
+                file_name=f"waiting-{index}.jpg",
+                status="matching",
+            )
+            for index in range(3)
+        ]
+        processing_item = InboxItem(
+            scan_id=scan.id,
+            relative_path="processing.jpg",
+            file_name="processing.jpg",
+            status="processing",
+        )
+        exact_item = InboxItem(
+            scan_id=scan.id,
+            relative_path="exact.jpg",
+            file_name="exact.jpg",
+            status="exact_duplicate",
+        )
+        db.add_all([*waiting_items, processing_item, exact_item])
+        db.flush()
+        db.add_all(
+            [
+                ScanItem(
+                    scan_type="inbox",
+                    scan_id=scan.id,
+                    item_kind="match",
+                    relative_path="waiting-1.jpg",
+                    file_path="/inbox/waiting-1.jpg",
+                    status="queued",
+                ),
+                ScanItem(
+                    scan_type="inbox",
+                    scan_id=scan.id,
+                    item_kind="match",
+                    relative_path="waiting-2.jpg",
+                    file_path="/inbox/waiting-2.jpg",
+                    status="processing",
+                ),
+                ScanItem(
+                    scan_type="inbox",
+                    scan_id=scan.id,
+                    item_kind="file",
+                    relative_path="processing.jpg",
+                    file_path="/inbox/processing.jpg",
+                    status="processing",
+                ),
+            ]
+        )
+        db.commit()
+        scan_id = scan.id
+
+    response = client.get(f"/api/inbox?scan_id={scan_id}")
+
+    assert response.status_code == 200
+    assert response.json()["scan"]["matching_items"] == 3
+
+    with test_session() as db:
+        for index, status in enumerate(
+            ("exact_duplicate", "possible_match", "unmatched")
+        ):
+            item = db.query(InboxItem).filter_by(
+                scan_id=scan_id, relative_path=f"waiting-{index}.jpg"
+            ).one()
+            item.status = status
+        db.commit()
+
+    completed_response = client.get(f"/api/inbox?scan_id={scan_id}")
+    assert completed_response.status_code == 200
+    assert completed_response.json()["scan"]["matching_items"] == 0
+
+
 def test_inbox_scan_applies_saved_file_and_directory_exclusions(inbox_client) -> None:
     client, test_session, _, inbox_root = inbox_client
     hidden_dir = inbox_root / "exports" / "nested"

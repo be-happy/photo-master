@@ -241,8 +241,15 @@ def _inbox_scan_task(db, scan: InboxScan) -> dict[str, str]:
 
 
 def _inbox_scan_result(db, scan: InboxScan) -> InboxScanResult:
+    matching_items = db.scalar(
+        select(func.count())
+        .select_from(InboxItem)
+        .where(InboxItem.scan_id == scan.id, InboxItem.status == "matching")
+    ) or 0
     if scan.status not in {"queued", "scanning"}:
-        return InboxScanResult.model_validate(scan, from_attributes=True)
+        return InboxScanResult.model_validate(scan, from_attributes=True).model_copy(
+            update={"matching_items": matching_items}
+        )
     task = _inbox_scan_task(db, scan)
     age_start = scan.created_at
     if age_start.tzinfo is None:
@@ -259,6 +266,7 @@ def _inbox_scan_result(db, scan: InboxScan) -> InboxScanResult:
             "active_stage": task.get("stage"),
             "current_path": task.get("current_path") or None,
             "recovery_available": recovery_available,
+            "matching_items": matching_items,
         }
     )
 

@@ -161,6 +161,7 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
 .view-tab.active { border-color: #71814c; color: var(--accent); background: #292d21; }
 .inbox-workspace { min-height: 300px; }
 .inbox-scan-counts { display: inline-flex; flex-wrap: wrap; justify-content: flex-end; gap: 0 3px; }
+.inbox-matching-count { padding: 2px 6px; border: 1px solid #71814c; border-radius: 999px; color: var(--accent); background: #292d21; }
 .scan-count-button { padding: 0; border: 0; color: var(--accent); background: transparent; font: inherit; text-decoration: underline; text-underline-offset: 2px; }
 .scan-count-button:disabled { color: var(--muted); text-decoration: none; }
 .scan-count-button:hover:not(:disabled) { color: #e0f3aa; }
