@@ -68,6 +68,7 @@ def exclusion_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             return {}
 
     monkeypatch.setattr(main, "control_redis", FakeRedis())
+    monkeypatch.setattr(tasks, "control_redis", main.control_redis)
     photo_root = tmp_path / "photos"
     photo_root.mkdir()
     monkeypatch.setattr(main.settings, "photo_root", photo_root)
@@ -812,12 +813,12 @@ def test_paused_workers_leave_photo_jobs_pending(exclusion_app, monkeypatch) -> 
             source_id=source.id,
             file_path=str(photo_root / "photo.jpg"),
             file_name="photo.jpg",
-            processing_status="queued",
+            processing_status="processing",
         )
         scan = Scan(source_id=source.id, status="queued", jobs_total=1)
         db.add_all([photo, scan])
         db.flush()
-        job = PhotoJob(scan_id=scan.id, photo_id=photo.id)
+        job = PhotoJob(scan_id=scan.id, photo_id=photo.id, status="processing")
         db.add(job)
         db.commit()
         job_id = job.id
@@ -831,6 +832,114 @@ def test_paused_workers_leave_photo_jobs_pending(exclusion_app, monkeypatch) -> 
         assert db.get(PhotoJob, job_id).status == "queued"
         assert db.get(Photo, photo_id).processing_status == "queued"
         assert db.get(Scan, scan_id).jobs_finished == 0
+
+
+def test_paused_workers_leave_library_items_queued(exclusion_app, monkeypatch) -> None:
+    _, test_session, photo_root = exclusion_app
+
+    class PausedRedis:
+        def get(self, key):
+            return "1" if key == "workers:paused" else None
+
+    def retry_paused(**_kwargs):
+        raise Retry("workers are paused")
+
+    monkeypatch.setattr(tasks, "control_redis", PausedRedis())
+    monkeypatch.setattr(tasks.process_library_item, "retry", retry_paused)
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        db.add(source)
+        db.flush()
+        scan = Scan(source_id=source.id, status="scanning", items_total=1)
+        db.add(scan)
+        db.flush()
+        item = ScanItem(
+            scan_type="library",
+            scan_id=scan.id,
+            item_kind="file",
+            relative_path="photo.jpg",
+            file_path=str(photo_root / "photo.jpg"),
+            status="processing",
+        )
+        db.add(item)
+        db.commit()
+        scan_id = scan.id
+        item_id = item.id
+
+    with pytest.raises(Retry):
+        tasks.process_library_item.run(str(item_id), str(scan_id))
+
+    with test_session() as db:
+        scan = db.get(Scan, scan_id)
+        item = db.get(ScanItem, item_id)
+        assert item.status == "queued"
+        assert scan.items_finished == 0
+        assert scan.items_failed == 0
+        assert scan.status == "scanning"
+    assert tasks.process_library_item.max_retries is None
+
+
+def test_worker_shutdown_clears_heartbeat_and_active_tasks(monkeypatch) -> None:
+    hostname = "worker@stopped"
+
+    class WorkerStatusRedis:
+        def __init__(self):
+            self.values = {
+                "workers:heartbeat:worker@stopped": {"heartbeat_at": "recent"},
+                "workers:active:worker@stopped": {"task_id": "legacy-task"},
+                "workers:active:worker@stopped:task-1": {"task_id": "task-1"},
+            }
+
+        def delete(self, key):
+            self.values.pop(key, None)
+
+        def scan_iter(self, pattern):
+            prefix = pattern.removesuffix("*")
+            return [key for key in self.values if key.startswith(prefix)]
+
+    redis = WorkerStatusRedis()
+    monkeypatch.setattr(tasks, "control_redis", redis)
+    sender = type("Worker", (), {"hostname": hostname})()
+
+    tasks._stop_worker_heartbeat(sender)
+
+    assert redis.values == {}
+
+
+def test_pause_and_resume_control_all_worker_consumers(
+    exclusion_app, monkeypatch
+) -> None:
+    client, _, _ = exclusion_app
+
+    class WorkerControl:
+        def __init__(self):
+            self.calls = []
+
+        def cancel_consumer(self, queue):
+            self.calls.append(("cancel", queue))
+
+        def add_consumer(self, queue):
+            self.calls.append(("add", queue))
+
+    class Celery:
+        def __init__(self):
+            self.control = WorkerControl()
+
+    celery = Celery()
+    monkeypatch.setattr(main, "celery_app", celery)
+
+    pause_response = client.post("/api/workers/pause")
+    assert pause_response.status_code == 200, pause_response.text
+    assert main.control_redis.get("workers:paused") == "1"
+    assert celery.control.calls == [("cancel", tasks.WORKER_QUEUE)]
+
+    resume_response = client.post("/api/workers/resume")
+    assert resume_response.status_code == 200, resume_response.text
+    assert main.control_redis.get("workers:paused") is None
+    assert celery.control.calls == [
+        ("cancel", tasks.WORKER_QUEUE),
+        ("add", tasks.WORKER_QUEUE),
+    ]
 
 
 def test_globs_match_relative_paths_and_root_globstar() -> None:

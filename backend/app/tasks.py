@@ -45,6 +45,7 @@ from app.processing import (
 )
 from app.visual_matching import images_are_geometric_matches
 
+WORKER_QUEUE = "celery"
 settings = get_settings()
 celery_app = Celery(
     "photo_master",
@@ -55,6 +56,7 @@ celery_app.conf.update(
     task_acks_late=True,
     task_reject_on_worker_lost=True,
     worker_prefetch_multiplier=1,
+    task_default_queue=WORKER_QUEUE,
 )
 control_redis = Redis.from_url(settings.control_redis_url, decode_responses=True)
 logger = logging.getLogger(__name__)
@@ -73,10 +75,21 @@ def _active_task_key(hostname: str, task_id: str) -> str:
     return f"{_worker_key(hostname, 'active')}:{task_id}"
 
 
+def _workers_are_paused() -> bool:
+    return control_redis.get("workers:paused") == "1"
+
+
 def _start_worker_heartbeat(sender, **_: object) -> None:
     hostname = sender.hostname
     if hostname in _worker_heartbeat_threads:
         return
+    try:
+        if _workers_are_paused():
+            sender.app.control.cancel_consumer(
+                WORKER_QUEUE, destination=[hostname]
+            )
+    except Exception:
+        logger.exception("Could not pause queue consumption for worker %s", hostname)
     stop_event = threading.Event()
     _worker_heartbeat_threads[hostname] = stop_event
 
@@ -98,6 +111,15 @@ def _stop_worker_heartbeat(sender, **_: object) -> None:
     stop_event = _worker_heartbeat_threads.pop(hostname, None)
     if stop_event is not None:
         stop_event.set()
+    try:
+        control_redis.delete(_worker_key(hostname, "heartbeat"))
+        control_redis.delete(_worker_key(hostname, "active"))
+        for key in control_redis.scan_iter(
+            f"{_worker_key(hostname, 'active')}:*"
+        ):
+            control_redis.delete(key)
+    except Exception:
+        logger.exception("Could not clear status for worker %s", hostname)
 
 
 @task_prerun.connect
@@ -1018,7 +1040,7 @@ def scan_library(self, scan_id: str, source_id: str) -> None:
         raise
 
 
-@celery_app.task(bind=True, name="app.process_library_item", max_retries=3)
+@celery_app.task(bind=True, name="app.process_library_item", max_retries=None)
 def process_library_item(self, item_id: str, scan_id: str) -> None:
     item_uuid = UUID(item_id)
     with SessionLocal() as db:
@@ -1027,6 +1049,11 @@ def process_library_item(self, item_id: str, scan_id: str) -> None:
             raise ValueError(f"Library item {item_id} no longer exists")
         if item.status in {"complete", "failed"}:
             return
+        if _workers_are_paused():
+            if item.status != "queued":
+                item.status = "queued"
+                db.commit()
+            raise self.retry(countdown=5)
         item.status = "processing"
         db.commit()
         scan = db.get(Scan, item.scan_id)
@@ -1371,6 +1398,11 @@ def process_inbox_item(self, item_id: str, scan_id_text: str) -> None:
             raise ValueError(f"Inbox file task {item_id} no longer exists")
         if scan_item.status in {"complete", "failed"}:
             return
+        if _workers_are_paused():
+            if scan_item.status != "queued":
+                scan_item.status = "queued"
+                db.commit()
+            raise self.retry(countdown=5)
         scan_item.status = "processing"
         db.commit()
         scan_id = scan_item.scan_id
@@ -1649,12 +1681,21 @@ def process_photo(self, job_id: str) -> None:
             raise ValueError(f"Photo job {job_id} no longer exists")
         if job.status in {"complete", "failed"}:
             return
-        if control_redis.get("workers:paused") == "1":
-            raise self.retry(countdown=5)
         photo = db.get(Photo, job.photo_id)
         scan = db.get(Scan, job.scan_id)
         if photo is None or scan is None:
             raise ValueError(f"Photo or scan for job {job_id} no longer exists")
+        if _workers_are_paused():
+            has_processing_state = (
+                job.status == "processing" or photo.processing_status == "processing"
+            )
+            if has_processing_state:
+                if job.status == "processing":
+                    job.status = "queued"
+                if photo.processing_status == "processing":
+                    photo.processing_status = "queued"
+                db.commit()
+            raise self.retry(countdown=5)
         job.status = "processing"
         photo.processing_status = "processing"
         db.commit()

@@ -138,6 +138,12 @@ This document tracks completed and planned work. Checked items are complete. See
   - Reuse results only when the photo is marked complete, its preview exists, and its stored fingerprint size and modification time match the accessible original; enqueue all other readable photos as new tracked recovery work.
   - Preserve failed scan history, mark superseded orphaned job rows with an explanatory result, and expose counts for reused, queued, skipped-unavailable, and enqueue failures.
   - Keep the action idempotent under repeated requests and Celery redelivery, respect worker pause behavior, and cover status reconciliation, fingerprints/previews, unavailable originals, active jobs, and enqueue failures with tests.
+- [x] Make worker pause apply consistently to file work and make workers individually single-task:
+  - Stop all workers from consuming the default queue while paused, including workers that start later; retain task-level pause checks for work already reserved at the pause boundary.
+  - Check the shared pause flag before Library and Inbox file-item tasks mark work as processing; retry paused work without changing queued status or scan completion counts.
+  - Preserve the existing photo-job pause behavior and ensure long-lived pause does not exhaust finite retries.
+  - Configure four worker instances by default, each with concurrency one, so each reported worker handles at most one task at a time.
+  - Update README guidance and test paused file-item status/retry behavior and the default worker configuration.
 - [ ] Refine scan progress, search and preview details, error reporting, and responsive layout based on use.
 
 ## Before regular use

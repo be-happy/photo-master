@@ -80,10 +80,16 @@ def inbox_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             "IdleRedis",
             (),
             {
+                "get": lambda self, _key: None,
                 "scan_iter": lambda self, _pattern: [],
                 "hgetall": lambda self, _key: {},
             },
         )(),
+    )
+    monkeypatch.setattr(
+        tasks,
+        "control_redis",
+        type("IdleControlRedis", (), {"get": lambda self, _key: None})(),
     )
     photo_root = tmp_path / "photos"
     inbox_root = tmp_path / "inbox"
@@ -398,6 +404,47 @@ def test_inbox_file_item_waits_for_catalog_fingerprints(inbox_client, monkeypatc
             relative_path="photo.jpg",
             file_path="/inbox/photo.jpg",
             status="queued",
+        )
+        db.add(item)
+        db.commit()
+        scan_id = scan.id
+        item_id = item.id
+
+    with pytest.raises(Retry):
+        tasks.process_inbox_item.run(str(item_id), str(scan_id))
+
+    with test_session() as db:
+        scan = db.get(InboxScan, scan_id)
+        item = db.get(ScanItem, item_id)
+        assert item.status == "queued"
+        assert scan.items_finished == 0
+        assert scan.items_failed == 0
+        assert scan.status == "scanning"
+
+
+def test_paused_workers_leave_inbox_items_queued(inbox_client, monkeypatch) -> None:
+    _, test_session, _, _ = inbox_client
+
+    class PausedRedis:
+        def get(self, key):
+            return "1" if key == "workers:paused" else None
+
+    def retry_paused(**_kwargs):
+        raise Retry("workers are paused")
+
+    monkeypatch.setattr(tasks, "control_redis", PausedRedis())
+    monkeypatch.setattr(tasks.process_inbox_item, "retry", retry_paused)
+    with test_session() as db:
+        scan = InboxScan(status="scanning", items_total=1)
+        db.add(scan)
+        db.flush()
+        item = ScanItem(
+            scan_type="inbox",
+            scan_id=scan.id,
+            item_kind="file",
+            relative_path="photo.jpg",
+            file_path="/inbox/photo.jpg",
+            status="processing",
         )
         db.add(item)
         db.commit()
