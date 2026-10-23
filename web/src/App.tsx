@@ -144,6 +144,7 @@ type LibrarySourceInventory = {
   last_scan_at: string | null;
   folder: string;
   folder_available: boolean;
+  folder_is_new: boolean;
   counts: LibrarySourceCounts;
   folders: LibrarySourceFolder[];
   total: number;
@@ -465,7 +466,13 @@ function ReportShare({
   );
 }
 
-function LibrarySourceCountsView({ counts }: { counts: LibrarySourceCounts }) {
+function LibrarySourceCountsView({
+  counts,
+  unknown = false,
+}: {
+  counts: LibrarySourceCounts;
+  unknown?: boolean;
+}) {
   const countItems = [
     ["Processing incomplete", counts.processing_incomplete],
     ["Preview unavailable", counts.preview_unavailable],
@@ -476,7 +483,7 @@ function LibrarySourceCountsView({ counts }: { counts: LibrarySourceCounts }) {
     <div className="source-folder-counts">
       {countItems.map(([label, count]) => (
         <span key={label}>
-          {label}: <strong>{count.toLocaleString()}</strong>
+          {label}: <strong>{unknown ? "?" : count.toLocaleString()}</strong>
         </span>
       ))}
     </div>
@@ -1933,7 +1940,10 @@ function App() {
                             </button>
                           )}
                         </div>
-                        <LibrarySourceCountsView counts={folder.counts} />
+                        <LibrarySourceCountsView
+                          counts={folder.counts}
+                          unknown={folder.is_new}
+                        />
                       </div>
                     ))}
                   </div>
@@ -1949,7 +1959,10 @@ function App() {
                     : "Folder unavailable; showing saved catalog counts"}
                 </p>
                 {sourceInventory && (
-                  <LibrarySourceCountsView counts={sourceInventory.counts} />
+                  <LibrarySourceCountsView
+                    counts={sourceInventory.counts}
+                    unknown={sourceInventory.folder_is_new}
+                  />
                 )}
               </div>
               <button

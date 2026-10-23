@@ -584,6 +584,7 @@ def test_source_inventory_discovers_empty_folders_and_starts_scoped_scan(
     nested_result = client.get(
         "/api/library/source?folder=new-parent"
     ).json()
+    assert nested_result["folder_is_new"] is True
     assert nested_result["folders"] == [
         {
             "name": "nested-empty",

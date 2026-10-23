@@ -1063,6 +1063,11 @@ def library_source_inventory(
         )
 
     saved_folder_paths = set(folders)
+    folder_is_new = bool(
+        normalized_folder
+        and folder_available
+        and normalized_folder not in saved_folder_paths
+    )
     discovered_folder_paths: set[str] = set()
     if folder_available:
         current_path = root.joinpath(*PurePosixPath(normalized_folder).parts)
@@ -1112,6 +1117,7 @@ def library_source_inventory(
         last_scan_at=source.last_scan_at if source else None,
         folder=normalized_folder,
         folder_available=folder_available,
+        folder_is_new=folder_is_new,
         counts=LibrarySourceCounts(**current_counts),
         folders=[
             LibrarySourceFolder(

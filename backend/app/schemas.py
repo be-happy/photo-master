@@ -157,6 +157,7 @@ class LibrarySourceInventory(BaseModel):
     last_scan_at: datetime | None
     folder: str
     folder_available: bool
+    folder_is_new: bool = False
     counts: LibrarySourceCounts
     folders: list[LibrarySourceFolder]
     total: int
