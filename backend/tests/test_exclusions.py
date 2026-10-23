@@ -928,6 +928,18 @@ def test_pause_and_resume_control_all_worker_consumers(
 
     celery = Celery()
     monkeypatch.setattr(main, "celery_app", celery)
+    migrations = []
+    monkeypatch.setattr(
+        main,
+        "remove_legacy_matching_queue_binding",
+        lambda: migrations.append("unbind"),
+    )
+    monkeypatch.setattr(
+        main, "migrate_legacy_matching_tasks", lambda: migrations.append(True)
+    )
+    monkeypatch.setattr(
+        main, "migrate_misrouted_matching_tasks", lambda: migrations.append(True)
+    )
     redis = main.control_redis
     redis.values["workers:heartbeat:processing@host"] = "recent"
     redis.values["workers:heartbeat:processing@host-2"] = "recent"
@@ -942,6 +954,7 @@ def test_pause_and_resume_control_all_worker_consumers(
     resume_response = client.post("/api/workers/resume")
     assert resume_response.status_code == 200, resume_response.text
     assert main.control_redis.get("workers:paused") is None
+    assert migrations == ["unbind", True, True]
     assert celery.control.calls == [
         *(("cancel", queue, None) for queue in tasks.WORKER_QUEUES),
         ("add", tasks.WORKER_QUEUE, ["processing@host"]),

@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import json
 import logging
@@ -20,6 +21,7 @@ from celery.signals import (
     worker_shutdown,
 )
 from kombu import Queue
+from kombu.transport.redis import Channel as RedisChannel
 from redis import Redis
 from sqlalchemy import and_, case, delete, func, or_, select, text, update
 from sqlalchemy.engine import Connection
@@ -57,6 +59,9 @@ from app.visual_matching import images_are_geometric_matches
 WORKER_QUEUE = "celery"
 TRAVERSAL_QUEUE = "traversal"
 MATCHING_QUEUE = "matching"
+LEGACY_PROCESSING_QUEUE = "legacy-processing-hold"
+LEGACY_MATCHING_HOLD_QUEUE = "legacy-matching-hold"
+LEGACY_MATCHING_ITEMS_HOLD_QUEUE = "legacy-matching-items-hold"
 WORKER_QUEUES = (TRAVERSAL_QUEUE, WORKER_QUEUE, MATCHING_QUEUE)
 TRAVERSAL_PRIORITY = 1
 PROCESSING_PRIORITY = 5
@@ -74,7 +79,9 @@ celery_app.conf.update(
     worker_prefetch_multiplier=1,
     task_default_queue=WORKER_QUEUE,
     task_default_priority=PROCESSING_PRIORITY,
-    task_queues=tuple(Queue(queue) for queue in WORKER_QUEUES),
+    task_queues=tuple(
+        Queue(queue, routing_key=queue) for queue in WORKER_QUEUES
+    ),
     task_routes={
         "app.scan_library": {
             "queue": TRAVERSAL_QUEUE,
@@ -95,6 +102,7 @@ celery_app.conf.update(
     },
 )
 control_redis = Redis.from_url(settings.control_redis_url, decode_responses=True)
+broker_redis = Redis.from_url(settings.redis_url, decode_responses=True)
 logger = logging.getLogger(__name__)
 _worker_heartbeat_threads: dict[str, threading.Event] = {}
 _local_traversal_lock = threading.Lock()
@@ -154,16 +162,32 @@ def _allocate_worker_queues(
     traversal_active: bool,
     matching_pending: bool,
     processing_pending: bool,
+    matching_in_progress: bool = False,
+    already_matching_workers: set[str] | None = None,
 ) -> dict[str, str]:
     available = sorted(worker_names)
+    already_matching_workers = already_matching_workers or set()
     assignments: dict[str, str] = {}
     if traversal_pending and not traversal_active and available:
         assignments[available.pop(0)] = TRAVERSAL_QUEUE
 
     if not available:
         return assignments
-    if matching_pending and processing_pending:
-        assignments[available.pop(0)] = MATCHING_QUEUE
+    if matching_pending and processing_pending and not matching_in_progress:
+        matching_workers = sorted(set(available) & already_matching_workers)
+        if matching_workers:
+            matching_worker = matching_workers[0]
+            available.remove(matching_worker)
+        else:
+            matching_worker = available.pop(0)
+        assignments[matching_worker] = MATCHING_QUEUE
+        assignments.update({worker: WORKER_QUEUE for worker in available})
+    elif matching_pending and processing_pending:
+        matching_workers = sorted(set(available) & already_matching_workers)
+        if matching_workers:
+            matching_worker = matching_workers[0]
+            assignments[matching_worker] = MATCHING_QUEUE
+            available.remove(matching_worker)
         assignments.update({worker: WORKER_QUEUE for worker in available})
     elif matching_pending:
         assignments.update({worker: MATCHING_QUEUE for worker in available})
@@ -211,7 +235,315 @@ def _pending_work_counts() -> tuple[bool, bool, bool]:
                 .where(PhotoJob.status == "queued")
             )
         )
+    processing_pending = processing_pending or bool(
+        _broker_queue_depth(WORKER_QUEUE)
+    )
     return traversal_pending, matching_pending, processing_pending
+
+
+def _broker_queue_depth(queue_name: str) -> int:
+    depth = broker_redis.llen(queue_name)
+    priority_prefix = f"{queue_name}\x06\x16"
+    for key in broker_redis.scan_iter(match=f"{priority_prefix}*"):
+        depth += broker_redis.llen(key)
+    return depth
+
+
+def remove_legacy_matching_queue_binding() -> int:
+    with celery_app.connection_for_write() as connection:
+        channel = connection.channel()
+        channel.queue_unbind(
+            queue=MATCHING_QUEUE,
+            exchange=WORKER_QUEUE,
+            routing_key=WORKER_QUEUE,
+        )
+        binding_key = RedisChannel.keyprefix_queue % WORKER_QUEUE
+        binding = RedisChannel.sep.join((WORKER_QUEUE, "", MATCHING_QUEUE))
+        return broker_redis.srem(binding_key, binding)
+
+
+def _queued_inbox_item_ids(queue_name: str) -> set[UUID]:
+    queue_keys = [queue_name]
+    queue_keys.extend(
+        broker_redis.scan_iter(match=f"{queue_name}\x06\x16*")
+    )
+    item_ids: set[UUID] = set()
+    for queue_key in queue_keys:
+        for raw_message in broker_redis.lrange(queue_key, 0, -1):
+            message = json.loads(raw_message)
+            if message.get("headers", {}).get("task") != "app.process_inbox_item":
+                continue
+            payload = json.loads(base64.b64decode(message["body"]))
+            item_ids.add(UUID(payload[0][0]))
+    return item_ids
+
+
+def migrate_legacy_matching_tasks() -> int:
+    lock_key = "workers:migrate:legacy-matches"
+    complete_key = f"{lock_key}:complete"
+    lock_token = str(uuid4())
+    try:
+        if control_redis.get(complete_key) == "1":
+            return 0
+        if not control_redis.set(lock_key, lock_token, nx=True, ex=300):
+            return 0
+    except Exception:
+        logger.exception("Could not acquire legacy task migration lock")
+        raise
+
+    moved = 0
+    held = Queue(
+        LEGACY_PROCESSING_QUEUE,
+        routing_key=LEGACY_PROCESSING_QUEUE,
+        durable=True,
+    )
+    try:
+        matching_queue = celery_app.amqp.queues[MATCHING_QUEUE]
+        traversal_queue = celery_app.amqp.queues[TRAVERSAL_QUEUE]
+        with celery_app.connection_for_write() as connection:
+            channel = connection.channel()
+            producer = celery_app.amqp.Producer(channel)
+            matching_queue.bind(channel).declare()
+            traversal_queue.bind(channel).declare()
+            held.bind(channel).declare()
+
+            def republish(message, queue) -> None:
+                properties = {
+                    key: message.properties[key]
+                    for key in (
+                        "correlation_id",
+                        "reply_to",
+                        "delivery_mode",
+                        "expiration",
+                        "timestamp",
+                        "type",
+                        "user_id",
+                        "app_id",
+                    )
+                    if message.properties.get(key) is not None
+                }
+                producer.publish(
+                    message.payload,
+                    exchange=queue.exchange,
+                    routing_key=queue.routing_key,
+                    serializer="json",
+                    headers=message.headers,
+                    priority=message.properties.get("priority", 0),
+                    declare=[queue],
+                    **properties,
+                )
+
+            def restore_held_messages() -> None:
+                held_count = _broker_queue_depth(LEGACY_PROCESSING_QUEUE)
+                for _ in range(held_count):
+                    message = channel.basic_get(LEGACY_PROCESSING_QUEUE)
+                    if message is None:
+                        break
+                    try:
+                        republish(message, celery_app.amqp.queues[WORKER_QUEUE])
+                    except Exception:
+                        message.reject(requeue=True)
+                        raise
+                    message.ack()
+
+            restore_held_messages()
+            queued_count = _broker_queue_depth(WORKER_QUEUE)
+            try:
+                for _ in range(queued_count):
+                    message = channel.basic_get(WORKER_QUEUE)
+                    if message is None:
+                        break
+                    task_name = message.headers.get("task")
+                    if task_name == "app.process_inbox_match":
+                        target_queue = matching_queue
+                    elif task_name in {"app.scan_library", "app.scan_inbox"}:
+                        target_queue = traversal_queue
+                    else:
+                        target_queue = held
+                    try:
+                        republish(message, target_queue)
+                    except Exception:
+                        message.reject(requeue=True)
+                        raise
+                    message.ack()
+                    if target_queue is matching_queue:
+                        moved += 1
+            finally:
+                restore_held_messages()
+        control_redis.set(complete_key, "1")
+        return moved
+    finally:
+        try:
+            control_redis.eval(
+                "if redis.call('get', KEYS[1]) == ARGV[1] then "
+                "return redis.call('del', KEYS[1]) else return 0 end",
+                1,
+                lock_key,
+                lock_token,
+            )
+        except Exception:
+            logger.exception("Could not release legacy task migration lock")
+
+
+def migrate_misrouted_matching_tasks() -> int:
+    lock_key = "workers:migrate:matching-copies"
+    complete_key = f"{lock_key}:complete"
+    lock_token = str(uuid4())
+    try:
+        if control_redis.get(complete_key) == "1":
+            return 0
+        if not control_redis.set(lock_key, lock_token, nx=True, ex=300):
+            return 0
+    except Exception:
+        logger.exception("Could not acquire duplicate task migration lock")
+        raise
+
+    migrated = 0
+    items_hold = Queue(
+        LEGACY_MATCHING_ITEMS_HOLD_QUEUE,
+        routing_key=LEGACY_MATCHING_ITEMS_HOLD_QUEUE,
+        durable=True,
+    )
+    other_hold = Queue(
+        LEGACY_MATCHING_HOLD_QUEUE,
+        routing_key=LEGACY_MATCHING_HOLD_QUEUE,
+        durable=True,
+    )
+    try:
+        with celery_app.connection_for_write() as connection:
+            channel = connection.channel()
+            producer = celery_app.amqp.Producer(channel)
+            matching_queue = celery_app.amqp.queues[MATCHING_QUEUE]
+            processing_queue = celery_app.amqp.queues[WORKER_QUEUE]
+            traversal_queue = celery_app.amqp.queues[TRAVERSAL_QUEUE]
+            items_hold.bind(channel).declare()
+            other_hold.bind(channel).declare()
+
+            def republish(message, queue) -> None:
+                properties = {
+                    key: message.properties[key]
+                    for key in (
+                        "correlation_id",
+                        "reply_to",
+                        "delivery_mode",
+                        "expiration",
+                        "timestamp",
+                        "type",
+                        "user_id",
+                        "app_id",
+                    )
+                    if message.properties.get(key) is not None
+                }
+                producer.publish(
+                    message.payload,
+                    exchange=queue.exchange,
+                    routing_key=queue.routing_key,
+                    serializer="json",
+                    headers=message.headers,
+                    priority=message.properties.get("priority", 0),
+                    declare=[queue],
+                    **properties,
+                )
+
+            for hold_queue in (items_hold, other_hold):
+                held_count = _broker_queue_depth(hold_queue.name)
+                for _ in range(held_count):
+                    message = channel.basic_get(hold_queue.name)
+                    if message is None:
+                        break
+                    try:
+                        republish(message, matching_queue)
+                    except Exception:
+                        message.reject(requeue=True)
+                        raise
+                    message.ack()
+
+            queued_count = _broker_queue_depth(MATCHING_QUEUE)
+            processing_item_ids = _queued_inbox_item_ids(WORKER_QUEUE)
+            queued_item_ids: set[UUID] = set()
+            for _ in range(queued_count):
+                message = channel.basic_get(MATCHING_QUEUE)
+                if message is None:
+                    break
+                task_name = message.headers.get("task")
+                if task_name == "app.process_inbox_item":
+                    queued_item_ids.add(UUID(message.payload[0][0]))
+                    hold_queue = items_hold
+                else:
+                    hold_queue = other_hold
+                try:
+                    republish(message, hold_queue)
+                except Exception:
+                    message.reject(requeue=True)
+                    raise
+                message.ack()
+
+            item_statuses: dict[UUID, str] = {}
+            item_ids = list(queued_item_ids)
+            with SessionLocal() as db:
+                for start in range(0, len(item_ids), 500):
+                    item_statuses.update(
+                        db.execute(
+                            select(ScanItem.id, ScanItem.status).where(
+                                ScanItem.id.in_(item_ids[start : start + 500])
+                            )
+                        ).all()
+                    )
+
+            kept_item_ids: set[UUID] = set()
+            held_item_count = _broker_queue_depth(LEGACY_MATCHING_ITEMS_HOLD_QUEUE)
+            for _ in range(held_item_count):
+                message = channel.basic_get(LEGACY_MATCHING_ITEMS_HOLD_QUEUE)
+                if message is None:
+                    break
+                item_id = UUID(message.payload[0][0])
+                should_keep = (
+                    item_statuses.get(item_id) in {"queued", "processing"}
+                    and item_id not in kept_item_ids
+                    and item_id not in processing_item_ids
+                )
+                if should_keep:
+                    try:
+                        republish(message, processing_queue)
+                    except Exception:
+                        message.reject(requeue=True)
+                        raise
+                    kept_item_ids.add(item_id)
+                    migrated += 1
+                message.ack()
+
+            held_other_count = _broker_queue_depth(LEGACY_MATCHING_HOLD_QUEUE)
+            for _ in range(held_other_count):
+                message = channel.basic_get(LEGACY_MATCHING_HOLD_QUEUE)
+                if message is None:
+                    break
+                task_name = message.headers.get("task")
+                if task_name == "app.process_inbox_match":
+                    target_queue = matching_queue
+                elif task_name in {"app.scan_library", "app.scan_inbox"}:
+                    target_queue = traversal_queue
+                else:
+                    target_queue = processing_queue
+                try:
+                    republish(message, target_queue)
+                except Exception:
+                    message.reject(requeue=True)
+                    raise
+                message.ack()
+
+        control_redis.set(complete_key, "1")
+        return migrated
+    finally:
+        try:
+            control_redis.eval(
+                "if redis.call('get', KEYS[1]) == ARGV[1] then "
+                "return redis.call('del', KEYS[1]) else return 0 end",
+                1,
+                lock_key,
+                lock_token,
+            )
+        except Exception:
+            logger.exception("Could not release duplicate task migration lock")
 
 
 def _set_worker_queues(hostname: str, desired: tuple[str, ...]) -> None:
@@ -249,12 +581,12 @@ def rebalance_worker_queues() -> None:
         traversal_pending, matching_pending, processing_pending = (
             _pending_work_counts()
         )
-        active_hosts: set[str] = set()
         traversal_active = False
+        matching_in_progress = False
+        active_matching_hosts: set[str] = set()
         for hostname in hostnames:
             assigned_queues = worker_queues_for_hostname(hostname)
-            if traversal_pending and TRAVERSAL_QUEUE in assigned_queues:
-                active_hosts.add(hostname)
+            if TRAVERSAL_QUEUE in assigned_queues:
                 traversal_active = True
             reserved_keys = control_redis.scan_iter(
                 f"workers:reserved:{hostname}:*"
@@ -262,11 +594,14 @@ def rebalance_worker_queues() -> None:
             for reserved_key in reserved_keys:
                 reserved_task = control_redis.hgetall(reserved_key)
                 if reserved_task:
-                    active_hosts.add(hostname)
-                    traversal_active |= reserved_task.get("task_name") in {
+                    task_name = reserved_task.get("task_name")
+                    traversal_active |= task_name in {
                         "app.scan_library",
                         "app.scan_inbox",
                     }
+                    if task_name == "app.process_inbox_match":
+                        matching_in_progress = True
+                        active_matching_hosts.add(hostname)
             active_keys = control_redis.scan_iter(
                 f"{_worker_key(hostname, 'active')}:*"
             )
@@ -274,18 +609,27 @@ def rebalance_worker_queues() -> None:
                 active_task = control_redis.hgetall(active_key)
                 if not active_task:
                     continue
-                active_hosts.add(hostname)
-                traversal_active |= active_task.get("task_name") in {
+                task_name = active_task.get("task_name")
+                traversal_active |= task_name in {
                     "app.scan_library",
                     "app.scan_inbox",
                 }
-
+                if task_name == "app.process_inbox_match":
+                    matching_in_progress = True
+                    active_matching_hosts.add(hostname)
+        already_matching_workers = {
+            hostname for hostname in hostnames
+            if MATCHING_QUEUE in worker_queues_for_hostname(hostname)
+        }
+        already_matching_workers.update(active_matching_hosts)
         assignments = _allocate_worker_queues(
-            [hostname for hostname in hostnames if hostname not in active_hosts],
+            hostnames,
             traversal_pending=traversal_pending,
             traversal_active=traversal_active,
             matching_pending=matching_pending,
             processing_pending=processing_pending,
+            matching_in_progress=matching_in_progress,
+            already_matching_workers=already_matching_workers,
         )
         for hostname, queue in assignments.items():
             _set_worker_queues(hostname, (queue,))

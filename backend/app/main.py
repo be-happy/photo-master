@@ -72,6 +72,9 @@ from app.tasks import (
     process_photo,
     scan_inbox,
     scan_library,
+    migrate_misrouted_matching_tasks,
+    migrate_legacy_matching_tasks,
+    remove_legacy_matching_queue_binding,
     worker_queues_for_hostname,
 )
 
@@ -2357,8 +2360,13 @@ def pause_workers() -> WorkerState:
 @app.post("/api/workers/resume", response_model=WorkerState)
 def resume_workers() -> WorkerState:
     try:
+        if remove_legacy_matching_queue_binding():
+            control_redis.delete("workers:migrate:legacy-matches:complete")
+        migrate_legacy_matching_tasks()
+        migrate_misrouted_matching_tasks()
         for key in control_redis.scan_iter("workers:heartbeat:*"):
             hostname = key.rsplit(":", 1)[-1]
+            control_redis.delete(f"workers:queues:{hostname}")
             for queue in worker_queues_for_hostname(hostname):
                 celery_app.control.add_consumer(queue, destination=[hostname])
         control_redis.delete("workers:paused")

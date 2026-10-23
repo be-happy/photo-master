@@ -1,11 +1,14 @@
+import base64
 import json
 from datetime import datetime, timedelta
 from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
+from celery import Celery
 from celery.exceptions import Retry
 from fastapi.testclient import TestClient
+from kombu import Queue
 from PIL import Image, ImageDraw, ImageOps
 from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import sessionmaker
@@ -1182,6 +1185,14 @@ def test_worker_queues_reserve_matching_and_prioritize_traversal(
         "queue": tasks.MATCHING_QUEUE,
         "priority": tasks.INBOX_MATCH_PRIORITY,
     }
+    assert {
+        queue.name: queue.routing_key
+        for queue in tasks.celery_app.conf.task_queues
+    } == {
+        tasks.TRAVERSAL_QUEUE: tasks.TRAVERSAL_QUEUE,
+        tasks.WORKER_QUEUE: tasks.WORKER_QUEUE,
+        tasks.MATCHING_QUEUE: tasks.MATCHING_QUEUE,
+    }
     assert tasks.worker_queues_for_hostname("processing@worker") == (
         tasks.MATCHING_QUEUE,
     )
@@ -1189,6 +1200,66 @@ def test_worker_queues_reserve_matching_and_prioritize_traversal(
         "priority_steps": [0, 1, 5, 9],
         "queue_order_strategy": "priority",
     }
+
+
+def test_removing_legacy_queue_binding_stops_processing_message_duplication(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    migration_app = Celery("binding-test", broker="memory://")
+    migration_app.conf.task_queues = (
+        Queue(tasks.WORKER_QUEUE, routing_key=tasks.WORKER_QUEUE),
+        Queue(tasks.MATCHING_QUEUE, routing_key=tasks.MATCHING_QUEUE),
+    )
+    with migration_app.connection_for_write() as connection:
+        channel = connection.channel()
+        channel.exchange_declare(
+            exchange=tasks.WORKER_QUEUE,
+            type="direct",
+            durable=True,
+        )
+        channel.queue_declare(tasks.WORKER_QUEUE)
+        channel.queue_declare(tasks.MATCHING_QUEUE)
+        channel.queue_bind(
+            queue=tasks.MATCHING_QUEUE,
+            exchange=tasks.WORKER_QUEUE,
+            routing_key=tasks.WORKER_QUEUE,
+        )
+        channel.queue_bind(
+            queue=tasks.MATCHING_QUEUE,
+            exchange=tasks.WORKER_QUEUE,
+            routing_key=tasks.MATCHING_QUEUE,
+        )
+    monkeypatch.setattr(tasks, "celery_app", migration_app)
+
+    class BindingRedis:
+        calls = []
+
+        def srem(self, key, value):
+            self.calls.append((key, value))
+
+    redis = BindingRedis()
+    monkeypatch.setattr(tasks, "broker_redis", redis)
+
+    tasks.remove_legacy_matching_queue_binding()
+    migration_app.send_task(
+        "app.process_inbox_item",
+        args=["file-item", "scan"],
+        queue=tasks.WORKER_QUEUE,
+    )
+
+    with migration_app.connection_for_read() as connection:
+        channel = connection.channel()
+        assert (tasks.WORKER_QUEUE, None, tasks.MATCHING_QUEUE) not in channel.get_table(
+            tasks.WORKER_QUEUE
+        )
+        assert channel.basic_get(tasks.WORKER_QUEUE) is not None
+        assert channel.basic_get(tasks.MATCHING_QUEUE) is None
+    assert redis.calls == [
+        (
+            "_kombu.binding.celery",
+            f"celery\x06\x16\x06\x16{tasks.MATCHING_QUEUE}",
+        )
+    ]
 
 
 def test_worker_allocator_splits_matching_and_processing_slots() -> None:
@@ -1218,6 +1289,249 @@ def test_worker_allocator_prefers_matching_for_one_slot() -> None:
     )
 
     assert assignments == {"worker-1": tasks.MATCHING_QUEUE}
+
+
+def test_worker_allocator_does_not_add_match_slot_when_one_is_active() -> None:
+    assignments = tasks._allocate_worker_queues(
+        ["worker-1", "worker-2", "worker-3"],
+        traversal_pending=False,
+        traversal_active=False,
+        matching_pending=True,
+        processing_pending=True,
+        matching_in_progress=True,
+    )
+
+    assert assignments == {
+        "worker-1": tasks.WORKER_QUEUE,
+        "worker-2": tasks.WORKER_QUEUE,
+        "worker-3": tasks.WORKER_QUEUE,
+    }
+
+
+def test_worker_allocator_preserves_only_one_existing_idle_match_slot() -> None:
+    assignments = tasks._allocate_worker_queues(
+        ["worker-1", "worker-2", "worker-3"],
+        traversal_pending=False,
+        traversal_active=False,
+        matching_pending=True,
+        processing_pending=True,
+        already_matching_workers={"worker-2", "worker-3"},
+    )
+
+    assert assignments == {
+        "worker-1": tasks.WORKER_QUEUE,
+        "worker-2": tasks.MATCHING_QUEUE,
+        "worker-3": tasks.WORKER_QUEUE,
+    }
+
+
+def test_broker_queue_depth_includes_priority_lists(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class BrokerRedis:
+        queues = {
+            "celery": 3,
+            f"celery\x06\x165": 2,
+            "matching": 4,
+        }
+
+        def llen(self, key):
+            return self.queues.get(key, 0)
+
+        def scan_iter(self, match):
+            prefix = match.removesuffix("*")
+            return [key for key in self.queues if key.startswith(prefix)]
+
+    monkeypatch.setattr(tasks, "broker_redis", BrokerRedis())
+
+    assert tasks._broker_queue_depth(tasks.WORKER_QUEUE) == 5
+
+
+def test_legacy_match_migration_leaves_processing_tasks_in_default_queue(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    migration_app = Celery("migration-test", broker="memory://")
+    migration_app.conf.update(
+        task_default_queue=tasks.WORKER_QUEUE,
+        task_default_exchange=tasks.WORKER_QUEUE,
+        task_default_routing_key=tasks.WORKER_QUEUE,
+        task_queues=(
+            Queue(tasks.WORKER_QUEUE, routing_key=tasks.WORKER_QUEUE),
+            Queue(tasks.MATCHING_QUEUE, routing_key=tasks.MATCHING_QUEUE),
+        ),
+    )
+    migration_app.send_task(
+        "app.process_inbox_match",
+        args=["match-item", "scan"],
+        queue=tasks.WORKER_QUEUE,
+    )
+    migration_app.send_task(
+        "app.process_inbox_item",
+        args=["file-item", "scan"],
+        queue=tasks.WORKER_QUEUE,
+    )
+
+    class ControlRedis:
+        values = {}
+
+        def set(self, key, value, nx=False, ex=None):
+            if nx and key in self.values:
+                return False
+            self.values[key] = value
+            return True
+
+        def get(self, key):
+            return self.values.get(key)
+
+        def eval(self, _script, _key_count, key, token):
+            if self.values.get(key) == token:
+                self.values.pop(key)
+
+    class BrokerRedis:
+        def llen(self, key):
+            if key == tasks.WORKER_QUEUE:
+                return 2
+            if key == tasks.LEGACY_PROCESSING_QUEUE:
+                return 1
+            return 0
+
+        def scan_iter(self, match):
+            return []
+
+    monkeypatch.setattr(tasks, "celery_app", migration_app)
+    monkeypatch.setattr(tasks, "control_redis", ControlRedis())
+    monkeypatch.setattr(tasks, "broker_redis", BrokerRedis())
+
+    assert tasks.migrate_legacy_matching_tasks() == 1
+    assert tasks.control_redis.get("workers:migrate:legacy-matches:complete") == "1"
+    assert tasks.migrate_legacy_matching_tasks() == 0
+
+    with migration_app.connection_for_read() as connection:
+        channel = connection.channel()
+        remaining = channel.basic_get(tasks.WORKER_QUEUE)
+        migrated = channel.basic_get(tasks.MATCHING_QUEUE)
+        assert remaining.headers["task"] == "app.process_inbox_item"
+        assert migrated.headers["task"] == "app.process_inbox_match"
+        remaining.ack()
+        migrated.ack()
+
+
+def test_misrouted_matching_messages_keep_only_pending_item_tasks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    migration_app = Celery("duplicate-migration-test", broker="memory://")
+    migration_app.conf.update(
+        task_default_queue=tasks.WORKER_QUEUE,
+        task_default_exchange="celery",
+        task_default_routing_key=tasks.WORKER_QUEUE,
+        task_queues=tuple(
+            Queue(queue, routing_key=queue)
+            for queue in (
+                tasks.WORKER_QUEUE,
+                tasks.MATCHING_QUEUE,
+                tasks.TRAVERSAL_QUEUE,
+            )
+        ),
+    )
+    queued_item_id = str(uuid4())
+    completed_item_id = str(uuid4())
+    migration_app.send_task(
+        "app.process_inbox_match",
+        args=["match-item", "scan"],
+        queue=tasks.MATCHING_QUEUE,
+    )
+    migration_app.send_task(
+        "app.process_inbox_item",
+        args=[queued_item_id, "scan"],
+        queue=tasks.WORKER_QUEUE,
+    )
+    for item_id in (queued_item_id, queued_item_id, completed_item_id):
+        migration_app.send_task(
+            "app.process_inbox_item",
+            args=[item_id, "scan"],
+            queue=tasks.MATCHING_QUEUE,
+        )
+
+    class ControlRedis:
+        values = {}
+
+        def get(self, key):
+            return self.values.get(key)
+
+        def set(self, key, value, nx=False, ex=None):
+            if nx and key in self.values:
+                return False
+            self.values[key] = value
+            return True
+
+        def eval(self, _script, _key_count, key, token):
+            if self.values.get(key) == token:
+                self.values.pop(key)
+
+    class BrokerRedis:
+        existing_processing_message = json.dumps(
+            {
+                "headers": {"task": "app.process_inbox_item"},
+                "body": base64.b64encode(
+                    json.dumps(
+                        [[queued_item_id, "scan"], {}, {"callbacks": None}]
+                    ).encode()
+                ).decode(),
+            }
+        )
+
+        def llen(self, key):
+            return {
+                tasks.MATCHING_QUEUE: 4,
+                tasks.LEGACY_MATCHING_ITEMS_HOLD_QUEUE: 3,
+                tasks.LEGACY_MATCHING_HOLD_QUEUE: 1,
+            }.get(key, 0)
+
+        def scan_iter(self, match):
+            return []
+
+        def lrange(self, key, _start, _end):
+            return (
+                [self.existing_processing_message]
+                if key == tasks.WORKER_QUEUE
+                else []
+            )
+
+    class Database:
+        class Result:
+            def all(self):
+                return [
+                    (UUID(queued_item_id), "queued"),
+                    (UUID(completed_item_id), "complete"),
+                ]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def execute(self, _statement):
+            return self.Result()
+
+    monkeypatch.setattr(tasks, "celery_app", migration_app)
+    monkeypatch.setattr(tasks, "control_redis", ControlRedis())
+    monkeypatch.setattr(tasks, "broker_redis", BrokerRedis())
+    monkeypatch.setattr(tasks, "SessionLocal", Database)
+
+    assert tasks.migrate_misrouted_matching_tasks() == 0
+
+    with migration_app.connection_for_read() as connection:
+        channel = connection.channel()
+        migrated_item = channel.basic_get(tasks.WORKER_QUEUE)
+        preserved_match = channel.basic_get(tasks.MATCHING_QUEUE)
+        assert migrated_item.headers["task"] == "app.process_inbox_item"
+        assert migrated_item.payload[0][0] == queued_item_id
+        assert preserved_match.headers["task"] == "app.process_inbox_match"
+        assert channel.basic_get(tasks.WORKER_QUEUE) is None
+        assert channel.basic_get(tasks.MATCHING_QUEUE) is None
+        migrated_item.ack()
+        preserved_match.ack()
 
 
 def test_worker_queue_assignment_moves_idle_worker_between_queues(
