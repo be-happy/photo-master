@@ -2439,6 +2439,15 @@ def search_photos(
         return [PhotoResult.model_validate(photo, from_attributes=True) for photo in photos]
 
 
+@app.get("/api/photos/{photo_id}", response_model=PhotoResult)
+def get_photo(photo_id: UUID) -> PhotoResult:
+    with SessionLocal() as db:
+        photo = db.get(Photo, photo_id)
+        if photo is None:
+            raise HTTPException(status_code=404, detail="Photo not found")
+        return PhotoResult.model_validate(photo, from_attributes=True)
+
+
 @app.post("/api/photos/{photo_id}/rescan", response_model=ScanResult, status_code=202)
 def rescan_photo(photo_id: UUID) -> ScanResult:
     with SessionLocal() as db:

@@ -114,6 +114,8 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
 .lightbox-info h2 { margin: 0 0 10px; overflow-wrap: anywhere; font: 600 17px Manrope, sans-serif; }
 .lightbox-info > p { overflow-wrap: anywhere; color: var(--muted); font-size: 10px; line-height: 1.6; }
 .detail-row { display: grid; gap: 12px; margin-top: 23px; color: #d1d4c9; font-size: 11px; }
+.preview-reprocess { margin-top: 22px; }
+.preview-rescan-notice { margin: 12px 0 0; color: var(--muted); font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
 .missing-detail { margin-top: 22px; color: #e2bd77 !important; }
 .lightbox-close { position: absolute; z-index: 1; top: 10px; right: 10px; width: 32px; height: 32px; border: 1px solid #65675e; border-radius: 50%; color: #fff; background: #171815c9; font-size: 21px; }
 

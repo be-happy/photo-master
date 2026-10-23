@@ -142,8 +142,13 @@ This document tracks completed and planned work. Checked items are complete. See
   - Stop all workers from consuming the default queue while paused, including workers that start later; retain task-level pause checks for work already reserved at the pause boundary.
   - Check the shared pause flag before Library and Inbox file-item tasks mark work as processing; retry paused work without changing queued status or scan completion counts.
   - Preserve the existing photo-job pause behavior and ensure long-lived pause does not exhaust finite retries.
-  - Configure four worker instances by default, each with concurrency one, so each reported worker handles at most one task at a time.
+  - Configure two worker instances by default, each with concurrency two, for four concurrent tasks total.
   - Update README guidance and test paused file-item status/retry behavior and the default worker configuration.
+- [x] Add reprocessing to the photo preview:
+  - Show a **Reprocess photo** action in the photo preview popup only when the photo's original is available.
+  - Reuse the existing per-photo rescan endpoint and its source/path validation; keep the preview open and report queued, completed, failed, or still-running status.
+  - Refresh photo metadata on completion and reload the thumbnail with a fresh URL; disable the action while the request or job is active.
+  - Verify the available and missing-original cases and build the web UI.
 - [ ] Refine scan progress, search and preview details, error reporting, and responsive layout based on use.
 
 ## Before regular use

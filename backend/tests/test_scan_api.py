@@ -105,6 +105,31 @@ def test_api_startup_migrates_flat_library_preview_and_keeps_thumbnail_url(
     assert response.content == b"cached jpeg"
 
 
+def test_get_photo_returns_latest_catalog_state(test_client) -> None:
+    client, test_session = test_client
+    with test_session() as db:
+        source = Source(root_path="/photos")
+        db.add(source)
+        db.flush()
+        photo = Photo(
+            source_id=source.id,
+            file_path="/photos/photo.jpg",
+            file_name="photo.jpg",
+            processing_status="complete",
+            camera_make="Example Camera",
+        )
+        db.add(photo)
+        db.commit()
+        photo_id = photo.id
+
+    response = client.get(f"/api/photos/{photo_id}")
+
+    assert response.status_code == 200
+    assert response.json()["id"] == str(photo_id)
+    assert response.json()["camera_make"] == "Example Camera"
+    assert response.json()["processing_status"] == "complete"
+
+
 def test_stale_library_scan_is_reported_and_can_be_recovered(
     test_client, monkeypatch
 ) -> None:

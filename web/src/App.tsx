@@ -580,6 +580,9 @@ function App() {
   const [unsupportedLoading, setUnsupportedLoading] = useState(false);
   const [library, setLibrary] = useState<LibraryState | null>(null);
   const [selectedPhoto, setSelectedPhoto] = useState<Photo | null>(null);
+  const [previewRescanNotice, setPreviewRescanNotice] = useState("");
+  const [previewVersion, setPreviewVersion] = useState(0);
+  const [reprocessingPhotoId, setReprocessingPhotoId] = useState<string | null>(null);
   const [selectedInboxItem, setSelectedInboxItem] = useState<InboxItem | null>(null);
   const [inboxReviewSession, setInboxReviewSession] = useState<InboxReviewSession | null>(null);
   const [query, setQuery] = useState("");
@@ -622,6 +625,11 @@ function App() {
       if (photoResult !== null) {
         setPhotos(photoResult);
         photosLoaded.current = true;
+        setSelectedPhoto((current) => (
+          current
+            ? photoResult.find((photo) => photo.id === current.id) ?? current
+            : current
+        ));
       }
       setInbox(inboxResult);
       setTrash(trashResult);
@@ -955,18 +963,63 @@ function App() {
     }
   }
 
-  async function rescanSourcePhoto(photoId: string) {
+  async function rescanSourcePhoto(
+    photoId: string,
+    showResult: (message: string) => void = setNotice,
+    onComplete?: (photo: Photo) => void,
+  ) {
     setBusy(true);
+    setReprocessingPhotoId(photoId);
+    showResult("");
     try {
       const scan = await api<Scan>(`/photos/${photoId}/rescan`, { method: "POST" });
       await refresh(false);
       setSourceReload((value) => value + 1);
-      setNotice(scan.message ?? "Queued file reprocessing from the original.");
+      showResult(scan.message ?? "Queued file reprocessing from the original.");
     } catch (error) {
       await refresh(false);
-      setNotice(error instanceof Error ? error.message : "Could not reprocess this file.");
-    } finally {
+      showResult(error instanceof Error ? error.message : "Could not reprocess this file.");
       setBusy(false);
+      setReprocessingPhotoId(null);
+      return;
+    }
+    setBusy(false);
+
+    if (!onComplete) {
+      setReprocessingPhotoId(null);
+      return;
+    }
+
+    if (workers.paused) {
+      showResult("Reprocessing is queued. Resume workers to process this photo.");
+      setReprocessingPhotoId(null);
+      return;
+    }
+
+    const deadline = Date.now() + 180_000;
+    try {
+      while (Date.now() < deadline) {
+        await new Promise((resolve) => window.setTimeout(resolve, 1000));
+        const updatedPhoto = await api<Photo>(`/photos/${photoId}`);
+        setSelectedPhoto((current) => (
+          current?.id === photoId ? updatedPhoto : current
+        ));
+        if (updatedPhoto.processing_status === "complete") {
+          await refresh(true);
+          onComplete(updatedPhoto);
+          showResult("Reprocessing completed. Metadata and preview were refreshed from the original.");
+          return;
+        }
+        if (updatedPhoto.processing_status === "failed") {
+          showResult(updatedPhoto.processing_error ?? "Photo reprocessing failed.");
+          return;
+        }
+      }
+      showResult("Reprocessing is still in progress. Check Activity for its current status.");
+    } catch (error) {
+      showResult(error instanceof Error ? error.message : "Could not check reprocessing status.");
+    } finally {
+      setReprocessingPhotoId(null);
     }
   }
 
@@ -2603,7 +2656,11 @@ function App() {
                   <button
                     className="photo-frame preview-button"
                     type="button"
-                    onClick={() => setSelectedPhoto(photo)}
+                    onClick={() => {
+                      setPreviewRescanNotice("");
+                      setPreviewVersion(0);
+                      setSelectedPhoto(photo);
+                    }}
                     aria-label={`Preview ${photo.file_name}`}
                   >
                     <img src={`/api/photos/${photo.id}/thumbnail`} alt="" loading="lazy" />
@@ -2875,7 +2932,10 @@ function App() {
             >
               ×
             </button>
-            <img src={`/api/photos/${selectedPhoto.id}/thumbnail`} alt={selectedPhoto.file_name} />
+            <img
+              src={`/api/photos/${selectedPhoto.id}/thumbnail?v=${previewVersion}`}
+              alt={selectedPhoto.file_name}
+            />
             <div className="lightbox-info">
               <h2>{selectedPhoto.file_name}</h2>
               <p>{selectedPhoto.file_path}</p>
@@ -2893,6 +2953,25 @@ function App() {
                     : "Location unknown"}
                 </span>
               </div>
+              {selectedPhoto.availability === "available" && (
+                <button
+                  className="button primary preview-reprocess"
+                  type="button"
+                  disabled={reprocessingPhotoId === selectedPhoto.id || busy}
+                  onClick={() => void rescanSourcePhoto(
+                    selectedPhoto.id,
+                    setPreviewRescanNotice,
+                    () => setPreviewVersion(Date.now()),
+                  )}
+                >
+                  {reprocessingPhotoId === selectedPhoto.id ? "Reprocessing…" : "Reprocess photo"}
+                </button>
+              )}
+              {previewRescanNotice && (
+                <p className="preview-rescan-notice" role="status" aria-live="polite">
+                  {previewRescanNotice}
+                </p>
+              )}
               {selectedPhoto.availability === "missing" && (
                 <p className="missing-detail">The original is unavailable; this cached preview remains in the catalog.</p>
               )}
