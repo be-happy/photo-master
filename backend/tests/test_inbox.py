@@ -1279,6 +1279,56 @@ def test_worker_allocator_splits_matching_and_processing_slots() -> None:
     }
 
 
+def test_pending_work_counts_ignore_queued_items_from_failed_scans(
+    inbox_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _client, test_session, _photo_root, _inbox_root = inbox_client
+    with test_session() as db:
+        failed_scan = InboxScan(status="failed")
+        active_scan = InboxScan(status="scanning")
+        db.add_all([failed_scan, active_scan])
+        db.flush()
+        db.add_all(
+            [
+                ScanItem(
+                    scan_type="inbox",
+                    scan_id=failed_scan.id,
+                    item_kind="file",
+                    relative_path="failed.jpg",
+                    file_path="/inbox/failed.jpg",
+                    status="queued",
+                ),
+                ScanItem(
+                    scan_type="inbox",
+                    scan_id=active_scan.id,
+                    item_kind="match",
+                    relative_path="active.jpg",
+                    file_path="/inbox/active.jpg",
+                    status="queued",
+                ),
+            ]
+        )
+        db.commit()
+        failed_scan_id = failed_scan.id
+
+    class EmptyBroker:
+        def llen(self, _key):
+            return 0
+
+        def scan_iter(self, match):
+            return []
+
+    monkeypatch.setattr(tasks, "broker_redis", EmptyBroker())
+
+    assert tasks._pending_work_counts() == (False, True, False)
+
+    with test_session() as db:
+        db.get(InboxScan, failed_scan_id).status = "scanning"
+        db.commit()
+
+    assert tasks._pending_work_counts() == (False, True, True)
+
+
 def test_worker_allocator_prefers_matching_for_one_slot() -> None:
     assignments = tasks._allocate_worker_queues(
         ["worker-1"],
