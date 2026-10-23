@@ -549,6 +549,7 @@ function App() {
   const [inboxOffset, setInboxOffset] = useState(0);
   const [trash, setTrash] = useState<TrashItem[]>([]);
   const [damagedTrashReport, setDamagedTrashReport] = useState<DamagedTrashResult | null>(null);
+  const [restoreNotice, setRestoreNotice] = useState("");
   const [activeView, setActiveView] = useState<
     "library" | "source" | "inbox" | "trash" | "activity" | "report" | "preview-issues"
   >("library");
@@ -638,6 +639,12 @@ function App() {
     const timer = window.setInterval(() => void refresh(false), 5000);
     return () => window.clearInterval(timer);
   }, [refresh]);
+
+  useEffect(() => {
+    if (!restoreNotice) return;
+    const timer = window.setTimeout(() => setRestoreNotice(""), 5000);
+    return () => window.clearTimeout(timer);
+  }, [restoreNotice]);
 
   useEffect(() => {
     api<ExclusionSettings>("/settings/exclusions")
@@ -1285,7 +1292,8 @@ function App() {
     try {
       await api<TrashItem>(`/trash/${item.action_id}/restore`, { method: "POST" });
       await refresh(false);
-      setNotice(`Restored ${item.relative_path} to the inbox.`);
+      setNotice("");
+      setRestoreNotice(`Restored ${item.relative_path} to the inbox.`);
     } catch (error) {
       setNotice(error instanceof Error ? error.message : "Could not restore the inbox file.");
     } finally {
@@ -1569,6 +1577,11 @@ function App() {
       )}
 
       {notice && <div className="notice" role="alert">{notice}</div>}
+      {restoreNotice && (
+        <div className="restore-toast" role="status" aria-live="polite">
+          {restoreNotice}
+        </div>
+      )}
       {damagedTrashReport && (
         <details className="damaged-trash-report">
           <summary>
