@@ -284,8 +284,8 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
 .source-breadcrumbs, .source-breadcrumb { display: flex; align-items: center; gap: 8px; }
 .source-breadcrumbs { flex-wrap: wrap; color: var(--muted); font-size: 10px; }
 .source-breadcrumbs .text-button { margin: 0; }
-.source-layout { display: grid; grid-template-columns: minmax(230px, 280px) minmax(0, 1fr); gap: 20px; align-items: start; min-width: 0; }
-.source-folder-nav { min-width: 0; max-height: calc(100vh - 260px); overflow: auto; padding-right: 14px; border-right: 1px solid var(--line); }
+.source-layout { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; min-width: 0; }
+.source-folder-nav { min-width: 0; padding-bottom: 12px; border-bottom: 1px solid var(--line); }
 .source-folder-nav-heading { display: flex; align-items: center; justify-content: space-between; margin-bottom: 9px; color: var(--muted); }
 .source-folder-nav-heading h3 { margin: 0; color: #d1d4c9; font: 600 11px Manrope, sans-serif; }
 .source-folder-nav-heading span { font-size: 9px; }
@@ -299,7 +299,7 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
 .source-scan-state span { color: #c7b893; font-size: 9px; overflow-wrap: anywhere; }
 .source-scan-state.failed { border-color: #6a463b; background: #382923; }
 .source-scan-state.failed strong, .source-scan-state.failed span { color: #ffd9c8; }
-.source-folder-list { display: grid; gap: 5px; }
+.source-folder-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 240px), 1fr)); align-items: start; gap: 4px 18px; }
 .source-folder-row { display: grid; gap: 6px; padding: 8px 0; border-bottom: 1px solid #30312c; }
 .source-folder-row.unavailable { border: 1px solid #594c32; background: #242218; }
 .source-folder-row-main { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 6px; }
@@ -332,8 +332,6 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
 
 @media (max-width: 920px) {
   .source-shell { padding-right: 28px; padding-left: 28px; }
-  .source-layout { grid-template-columns: minmax(0, 1fr); gap: 14px; }
-  .source-folder-nav { max-height: 300px; padding-right: 0; padding-bottom: 10px; border-right: 0; border-bottom: 1px solid var(--line); }
   .source-file-list { grid-template-columns: minmax(0, 1fr); }
 }
 
