@@ -2727,12 +2727,6 @@ function App() {
               </span>
               {inbox.scan && (
                 <span className="inbox-scan-counts">
-                  {inbox.scan.matching_items > 0 && (
-                    <span className="inbox-matching-count">
-                      {inbox.scan.matching_items.toLocaleString()} awaiting match
-                    </span>
-                  )}
-                  {inbox.scan.matching_items > 0 && " · "}
                   {inbox.scan.exact_matches > 0 ? (
                     <button
                       className="scan-count-button"
@@ -2788,6 +2782,15 @@ function App() {
               )}
             </div>
           </div>
+          {(inbox.scan?.status === "queued" || inbox.scan?.status === "scanning") && (
+            <div className="inbox-matching-count-box" aria-live="polite">
+              <strong>{inbox.scan.matching_items.toLocaleString()}</strong>
+              <span>
+                <b>Awaiting match</b>
+                <small>Analyzed photos waiting for a Library match result</small>
+              </span>
+            </div>
+          )}
           {(inboxFilterStatus || (inbox.scan?.damaged ?? 0) > 0) && (
             <div className="inbox-filter-bar">
               {inboxFilterStatus ? (

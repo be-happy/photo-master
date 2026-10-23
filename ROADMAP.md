@@ -152,9 +152,9 @@ This document tracks completed and planned work. Checked items are complete. See
   - Refresh photo metadata on completion and reload the thumbnail with a fresh URL; disable the action while the request or job is active.
   - Verify the available and missing-original cases and build the web UI.
 - [x] Show the number of Inbox photos awaiting matching:
-  - Add a live count to the Inbox scan summary for successfully analyzed photos that do not yet have a final match outcome.
+  - Add a dedicated live count box to the Inbox scan summary for successfully analyzed photos that do not yet have a final match outcome; keep it visible during an active scan even when the count is zero.
   - Include photos waiting for catalog fingerprint preparation as well as queued or active Library-match tasks; do not count photos still undergoing analysis or already classified.
-  - Label the count clearly as matching/awaiting a match, refresh it with the existing Inbox polling, and keep it distinct from final Exact, Possible, Unmatched, and Damaged outcomes.
+  - Label the count clearly as awaiting a match, refresh it with the existing Inbox polling, and keep it distinct from final Exact, Possible, Unmatched, and Damaged outcomes.
   - Cover the count across the waiting, queued/active, and completed states and validate the production web build.
 - [ ] Split Inbox file analysis from Library matching:
   - Have the per-file analysis task read each supported Inbox photo once and save its metadata, preview, exact hash, and visual fingerprints without performing Library matching.
