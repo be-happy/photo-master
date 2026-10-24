@@ -115,6 +115,10 @@ This document tracks completed and planned work. Checked items are complete. See
   - Enable Exact and Possible comparison sessions as soon as matching items exist, including while a scan is queued, running, or has failed; sessions review the candidates found so far.
   - Make Unmatched and Damaged counts filter the Inbox grid to matching items, with a clear way to return to all items.
   - Extend the Inbox API status filter to support all four categories, keep live counts and per-scan filtering consistent, test the API filters during active and completed scans, and validate the production UI build.
+- [x] Add pagination to the unfiltered Inbox grid:
+  - Show Previous/Next controls and the visible item range out of the current scan's total, using the existing page size and stable relative-path ordering.
+  - Preserve category filtering and its existing pagination; reset to the first page when changing or clearing a filter or when the active scan changes.
+  - Verify page boundaries, empty results, live scan count changes, and filtered/unfiltered navigation; run the applicable backend tests and production web build.
 - [x] Show more live worker activity in the Activity view:
   - Report every concurrent task's processing stage and elapsed time, alongside photo paths and worker heartbeat/online state.
   - Show scan progress (completed versus total photos) where it can be determined reliably.

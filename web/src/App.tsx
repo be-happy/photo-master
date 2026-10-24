@@ -579,6 +579,7 @@ function App() {
   const [photos, setPhotos] = useState<Photo[]>([]);
   const photosLoaded = useRef(false);
   const lastPhotoQuery = useRef("include_missing=false");
+  const lastInboxScanId = useRef<string | null>(null);
   const [inbox, setInbox] = useState<InboxState>({ scan: null, items: [] });
   const [inboxFilterStatus, setInboxFilterStatus] = useState<InboxFilterStatus | null>(null);
   const [inboxOffset, setInboxOffset] = useState(0);
@@ -639,6 +640,11 @@ function App() {
   const [exclusionDraft, setExclusionDraft] = useState("");
   const [exclusionsOpen, setExclusionsOpen] = useState(false);
   const [savingExclusions, setSavingExclusions] = useState(false);
+  const inboxPageTotal = inbox.scan
+    ? inboxFilterStatus
+      ? inboxStatusCount(inbox.scan, inboxFilterStatus)
+      : inbox.scan.total_items
+    : 0;
 
   const refresh = useCallback(async (loadPhotos = true) => {
     try {
@@ -666,7 +672,26 @@ function App() {
             : current
         ));
       }
-      setInbox(inboxResult);
+      const inboxScanId = inboxResult.scan?.id ?? null;
+      const inboxTotal = inboxResult.scan
+        ? inboxFilterStatus
+          ? inboxStatusCount(inboxResult.scan, inboxFilterStatus)
+          : inboxResult.scan.total_items
+        : 0;
+      const lastInboxOffset = inboxTotal > 0
+        ? Math.floor((inboxTotal - 1) / INBOX_PAGE_SIZE) * INBOX_PAGE_SIZE
+        : 0;
+      const scanChanged = lastInboxScanId.current !== inboxScanId;
+      lastInboxScanId.current = inboxScanId;
+      if (scanChanged && inboxOffset !== 0) {
+        setInboxOffset(0);
+        setInbox({ ...inboxResult, items: [] });
+      } else if (inboxOffset > lastInboxOffset) {
+        setInboxOffset(lastInboxOffset);
+        setInbox({ ...inboxResult, items: [] });
+      } else {
+        setInbox(inboxResult);
+      }
       setTrash(trashResult);
       setScans(scanResult);
       setWorkers(workerResult);
@@ -2957,18 +2982,26 @@ function App() {
               ))}
             </div>
           )}
-          {inboxFilterStatus && inbox.scan && (
-            <div className="inbox-filter-pagination">
+          {inbox.scan && (inboxPageTotal > 0 || inboxFilterStatus) && (
+            <div className="inbox-pagination">
               <span>
                 Showing {inbox.items.length === 0 ? 0 : inboxOffset + 1}–
-                {Math.min(inboxOffset + inbox.items.length, inboxStatusCount(inbox.scan, inboxFilterStatus))}
-                {" of "}{inboxStatusCount(inbox.scan, inboxFilterStatus).toLocaleString()}
+                {Math.min(
+                  inboxOffset + inbox.items.length,
+                  inboxPageTotal,
+                ).toLocaleString()}
+                {" of "}
+                {inboxPageTotal.toLocaleString()}
               </span>
               <div>
                 <button
                   className="button quiet"
                   type="button"
-                  disabled={busy || inboxOffset === 0}
+                  disabled={
+                    busy ||
+                    inboxOffset === 0 ||
+                    inboxPageTotal === 0
+                  }
                   onClick={() => pageInboxItems(Math.max(0, inboxOffset - INBOX_PAGE_SIZE))}
                 >
                   Previous
@@ -2978,7 +3011,7 @@ function App() {
                   type="button"
                   disabled={
                     busy ||
-                    inboxOffset + inbox.items.length >= inboxStatusCount(inbox.scan, inboxFilterStatus)
+                    inboxOffset + inbox.items.length >= inboxPageTotal
                   }
                   onClick={() => pageInboxItems(inboxOffset + INBOX_PAGE_SIZE)}
                 >

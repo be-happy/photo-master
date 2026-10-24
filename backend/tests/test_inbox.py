@@ -1041,6 +1041,15 @@ def test_inbox_items_can_page_each_match_status_during_scan(inbox_client) -> Non
     damaged_page = client.get(
         f"/api/inbox?scan_id={scan_id}&status=damaged"
     )
+    first_all_page = client.get(
+        f"/api/inbox?scan_id={scan_id}&limit=2&offset=0"
+    )
+    last_all_page = client.get(
+        f"/api/inbox?scan_id={scan_id}&limit=2&offset=4"
+    )
+    empty_all_page = client.get(
+        f"/api/inbox?scan_id={scan_id}&limit=2&offset=6"
+    )
 
     assert exact_page.status_code == 200
     assert [item["relative_path"] for item in exact_page.json()["items"]] == [
@@ -1057,6 +1066,35 @@ def test_inbox_items_can_page_each_match_status_during_scan(inbox_client) -> Non
     ]
     assert [item["relative_path"] for item in damaged_page.json()["items"]] == [
         "f-damaged.jpg"
+    ]
+    assert first_all_page.json()["scan"]["total_items"] == 6
+    assert [item["relative_path"] for item in first_all_page.json()["items"]] == [
+        "a-exact.jpg",
+        "b-exact.jpg",
+    ]
+    assert [item["relative_path"] for item in last_all_page.json()["items"]] == [
+        "e-unmatched.jpg",
+        "f-damaged.jpg",
+    ]
+    assert empty_all_page.json()["items"] == []
+
+    (inbox_root / "z-unmatched.jpg").write_bytes(b"inbox file")
+    with test_session() as db:
+        db.add(
+            InboxItem(
+                scan_id=scan_id,
+                relative_path="z-unmatched.jpg",
+                file_name="z-unmatched.jpg",
+                status="unmatched",
+            )
+        )
+        db.commit()
+    changed_total_page = client.get(
+        f"/api/inbox?scan_id={scan_id}&limit=2&offset=6"
+    )
+    assert changed_total_page.json()["scan"]["total_items"] == 7
+    assert [item["relative_path"] for item in changed_total_page.json()["items"]] == [
+        "z-unmatched.jpg"
     ]
 
 
