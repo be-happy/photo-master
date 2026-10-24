@@ -209,6 +209,9 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
 .activity-summary > div, .report-totals > div { padding: 15px; border: 1px solid var(--line); border-radius: 7px; background: #20211e; }
 .activity-summary strong, .report-totals strong { display: block; margin-bottom: 5px; color: #e8eadd; font: 600 19px Manrope, sans-serif; }
 .activity-summary span, .report-totals span { color: var(--muted); font-size: 10px; }
+.activity-summary .activity-work-count > span { display: block; margin-bottom: 5px; }
+.activity-summary .activity-work-count > p { margin: 0; color: #e8eadd; font-size: 11px; }
+.activity-summary .activity-work-count > p strong { display: inline; margin: 0; font-size: 15px; }
 .activity-card, .report-card { min-width: 0; padding: 16px; border: 1px solid var(--line); border-radius: 7px; background: #20211e; }
 .activity-card h3, .report-card h3 { margin: 0 0 12px; font: 600 13px Manrope, sans-serif; }
 .activity-card p { margin: 8px 0; color: var(--muted); font-size: 10px; line-height: 1.5; }

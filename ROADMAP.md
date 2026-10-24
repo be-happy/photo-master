@@ -206,6 +206,12 @@ This document tracks completed and planned work. Checked items are complete. See
   - When matching and processing are both pending, allocate one available worker slot to matching and the remaining slots to processing. If only one slot is available, prefer matching. Once processing work is empty, allow all available workers to drain matching; if matching is empty, allow all available workers to process.
   - Never interrupt active or reserved tasks; defer queue reassignment for occupied slots until they become available. Preserve pause/resume, queue visibility, task retry behavior, and durable scan progress.
   - Configure broker queues/priorities so the intended ordering is preserved. Test global traversal serialization, idle-versus-busy worker selection, behavior when all slots are occupied, task allocation with both queues busy, single-worker behavior, and full match-pool use after processing drains. Update README scheduling guidance to describe the verified behavior.
+- [x] Split Activity scan-work counts by task type:
+  - Replace the combined queued/processing scan-item totals with distinct Library file-work, Inbox analysis, and Inbox matching task counts, each showing both queued and processing work.
+  - Count only items belonging to active scans; include match retries with Inbox matching and keep photo-processing jobs in their existing separate counters.
+  - Keep the Inbox “Awaiting match” outcome count distinct, preserve responsive Activity layout, and make the category labels understandable without requiring knowledge of internal `ScanItem` records.
+  - Add API regression coverage proving the categories do not overlap or omit active work, completed scans are excluded, and the existing combined counters are preserved; validate the production web UI build.
+  - Validation: 131 backend tests and 2 web tests pass; the production web UI builds successfully.
 - [ ] Refine scan progress, search and preview details, error reporting, and responsive layout based on use.
 
 ## Before regular use

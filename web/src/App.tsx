@@ -46,6 +46,12 @@ type WorkerState = {
   processing_jobs: number;
   queued_scan_items: number;
   processing_scan_items: number;
+  library_scan_items_queued: number;
+  library_scan_items_processing: number;
+  inbox_analysis_items_queued: number;
+  inbox_analysis_items_processing: number;
+  inbox_matching_items_queued: number;
+  inbox_matching_items_processing: number;
   orphaned_processing_jobs: number;
   workers: {
     name: string;
@@ -694,6 +700,12 @@ function App() {
     processing_jobs: 0,
     queued_scan_items: 0,
     processing_scan_items: 0,
+    library_scan_items_queued: 0,
+    library_scan_items_processing: 0,
+    inbox_analysis_items_queued: 0,
+    inbox_analysis_items_processing: 0,
+    inbox_matching_items_queued: 0,
+    inbox_matching_items_processing: 0,
     orphaned_processing_jobs: 0,
     workers: [],
     recent_jobs: [],
@@ -1874,8 +1886,27 @@ function App() {
           </div>
           <div className="activity-summary">
             <div><strong>{workers.workers.filter((worker) => worker.online).length}</strong><span>workers online</span></div>
-            <div><strong>{workers.processing_scan_items.toLocaleString()}</strong><span>scan items processing</span></div>
-            <div><strong>{workers.queued_scan_items.toLocaleString()}</strong><span>scan items queued</span></div>
+            <div className="activity-work-count">
+              <span>Library scan work</span>
+              <p>
+                <strong>{workers.library_scan_items_queued.toLocaleString()}</strong> queued ·{" "}
+                <strong>{workers.library_scan_items_processing.toLocaleString()}</strong> processing
+              </p>
+            </div>
+            <div className="activity-work-count">
+              <span>Inbox analysis</span>
+              <p>
+                <strong>{workers.inbox_analysis_items_queued.toLocaleString()}</strong> queued ·{" "}
+                <strong>{workers.inbox_analysis_items_processing.toLocaleString()}</strong> processing
+              </p>
+            </div>
+            <div className="activity-work-count">
+              <span>Inbox matching</span>
+              <p>
+                <strong>{workers.inbox_matching_items_queued.toLocaleString()}</strong> queued ·{" "}
+                <strong>{workers.inbox_matching_items_processing.toLocaleString()}</strong> processing
+              </p>
+            </div>
             <div><strong>{workers.processing_jobs.toLocaleString()}</strong><span>photo jobs processing</span></div>
             <div><strong>{workers.pending_jobs.toLocaleString()}</strong><span>photo jobs queued</span></div>
             {inbox.scan && (

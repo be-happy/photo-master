@@ -1182,6 +1182,7 @@ def test_worker_activity_includes_worker_heartbeat_and_recent_errors(test_client
     inbox_match_item_id = uuid4()
     inbox_queued_item_id = uuid4()
     inbox_stale_item_id = uuid4()
+    inbox_match_retry_item_id = uuid4()
 
     class FakeRedis:
         def get(self, key):
@@ -1290,6 +1291,31 @@ def test_worker_activity_includes_worker_heartbeat_and_recent_errors(test_client
                     status="queued",
                 ),
                 ScanItem(
+                    id=inbox_match_retry_item_id,
+                    scan_type="inbox",
+                    scan_id=inbox_scan.id,
+                    item_kind="match_retry",
+                    relative_path="retry.jpg",
+                    file_path="/inbox/retry.jpg",
+                    status="queued",
+                ),
+                ScanItem(
+                    scan_type="library",
+                    scan_id=scan.id,
+                    item_kind="file",
+                    relative_path="queued.jpg",
+                    file_path="/photos/queued.jpg",
+                    status="queued",
+                ),
+                ScanItem(
+                    scan_type="library",
+                    scan_id=scan.id,
+                    item_kind="file",
+                    relative_path="processing.jpg",
+                    file_path="/photos/processing.jpg",
+                    status="processing",
+                ),
+                ScanItem(
                     scan_type="inbox",
                     scan_id=completed_inbox_scan.id,
                     item_kind="file",
@@ -1332,8 +1358,14 @@ def test_worker_activity_includes_worker_heartbeat_and_recent_errors(test_client
     assert result["workers"][0]["name"] == "worker-one"
     assert result["workers"][0]["online"] is True
     assert result["processing_jobs"] == 2
-    assert result["queued_scan_items"] == 2
-    assert result["processing_scan_items"] == 2
+    assert result["library_scan_items_queued"] == 1
+    assert result["library_scan_items_processing"] == 1
+    assert result["inbox_analysis_items_queued"] == 2
+    assert result["inbox_analysis_items_processing"] == 1
+    assert result["inbox_matching_items_queued"] == 1
+    assert result["inbox_matching_items_processing"] == 1
+    assert result["queued_scan_items"] == 4
+    assert result["processing_scan_items"] == 3
     assert result["orphaned_processing_jobs"] == 1
     active_task = next(
         task

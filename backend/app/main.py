@@ -2020,19 +2020,51 @@ def worker_state() -> WorkerState:
                 (ScanItem.scan_type == "inbox")
                 & ScanItem.scan_id.in_(active_inbox_scans)
             )
-        queued_scan_items = 0
-        processing_scan_items = 0
+        scan_item_counts = {
+            "library_scan_items_queued": 0,
+            "library_scan_items_processing": 0,
+            "inbox_analysis_items_queued": 0,
+            "inbox_analysis_items_processing": 0,
+            "inbox_matching_items_queued": 0,
+            "inbox_matching_items_processing": 0,
+        }
         if active_scan_conditions:
-            queued_scan_items = db.scalar(
-                select(func.count())
-                .select_from(ScanItem)
-                .where(ScanItem.status == "queued", or_(*active_scan_conditions))
-            ) or 0
-            processing_scan_items = db.scalar(
-                select(func.count())
-                .select_from(ScanItem)
-                .where(ScanItem.status == "processing", or_(*active_scan_conditions))
-            ) or 0
+            grouped_scan_items = db.execute(
+                select(
+                    ScanItem.scan_type,
+                    ScanItem.item_kind,
+                    ScanItem.status,
+                    func.count(),
+                )
+                .where(
+                    or_(*active_scan_conditions),
+                    ScanItem.status.in_(("queued", "processing")),
+                )
+                .group_by(
+                    ScanItem.scan_type,
+                    ScanItem.item_kind,
+                    ScanItem.status,
+                )
+            )
+            for scan_type, item_kind, status, count in grouped_scan_items:
+                state = "queued" if status == "queued" else "processing"
+                if scan_type == "library":
+                    count_key = f"library_scan_items_{state}"
+                elif item_kind in {"match", "match_retry"}:
+                    count_key = f"inbox_matching_items_{state}"
+                else:
+                    count_key = f"inbox_analysis_items_{state}"
+                scan_item_counts[count_key] += count
+        queued_scan_items = (
+            scan_item_counts["library_scan_items_queued"]
+            + scan_item_counts["inbox_analysis_items_queued"]
+            + scan_item_counts["inbox_matching_items_queued"]
+        )
+        processing_scan_items = (
+            scan_item_counts["library_scan_items_processing"]
+            + scan_item_counts["inbox_analysis_items_processing"]
+            + scan_item_counts["inbox_matching_items_processing"]
+        )
         active_job_ids: list[UUID] = []
         active_scan_ids: list[UUID] = []
         for _, heartbeat_at, active_tasks in worker_rows:
@@ -2160,6 +2192,7 @@ def worker_state() -> WorkerState:
         processing_jobs=processing or 0,
         queued_scan_items=queued_scan_items,
         processing_scan_items=processing_scan_items,
+        **scan_item_counts,
         orphaned_processing_jobs=max((processing or 0) - active_processing_jobs, 0),
         workers=workers,
         recent_jobs=recent_jobs,
