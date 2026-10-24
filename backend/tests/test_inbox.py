@@ -1279,6 +1279,94 @@ def test_worker_allocator_splits_matching_and_processing_slots() -> None:
     }
 
 
+def test_worker_allocator_uses_idle_slots_for_traversal_and_matching() -> None:
+    traversal_assignments = tasks._allocate_worker_queues(
+        ["worker-1", "worker-2", "worker-3"],
+        traversal_pending=True,
+        traversal_active=False,
+        matching_pending=False,
+        processing_pending=True,
+        busy_workers={"worker-1", "worker-2"},
+    )
+    assert traversal_assignments == {"worker-3": tasks.TRAVERSAL_QUEUE}
+
+    matching_assignments = tasks._allocate_worker_queues(
+        ["worker-1", "worker-2", "worker-3"],
+        traversal_pending=False,
+        traversal_active=False,
+        matching_pending=True,
+        processing_pending=True,
+        busy_workers={"worker-1"},
+    )
+    assert matching_assignments == {
+        "worker-2": tasks.MATCHING_QUEUE,
+        "worker-3": tasks.WORKER_QUEUE,
+    }
+
+
+def test_rebalancer_assigns_traversal_to_idle_worker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class SchedulerRedis:
+        values = {
+            tasks._worker_assignment_key("worker-1"): json.dumps(
+                [tasks.WORKER_QUEUE]
+            ),
+            tasks._worker_assignment_key("worker-2"): json.dumps(
+                [tasks.WORKER_QUEUE]
+            ),
+            tasks._worker_assignment_key("worker-3"): json.dumps(
+                [tasks.WORKER_QUEUE]
+            ),
+        }
+        hashes = {
+            tasks._active_task_key("worker-1", "active-photo"): {
+                "task_name": "app.process_photo"
+            },
+            tasks._reserved_task_key("worker-2", "reserved-item"): {
+                "task_name": "app.process_library_item"
+            },
+        }
+
+        def get(self, key):
+            return self.values.get(key)
+
+        def set(self, key, value, nx=False, ex=None):
+            if nx and key in self.values:
+                return False
+            self.values[key] = value
+            return True
+
+        def scan_iter(self, match):
+            prefix = match.removesuffix("*")
+            return [key for key in self.hashes if key.startswith(prefix)]
+
+        def hgetall(self, key):
+            return self.hashes.get(key, {})
+
+        def eval(self, _script, _key_count, key, _token):
+            self.values.pop(key, None)
+
+    redis = SchedulerRedis()
+    assignments = {}
+    monkeypatch.setattr(tasks, "control_redis", redis)
+    monkeypatch.setattr(
+        tasks, "_live_worker_hostnames", lambda: ["worker-1", "worker-2", "worker-3"]
+    )
+    monkeypatch.setattr(
+        tasks, "_pending_work_counts", lambda: (True, False, True)
+    )
+    monkeypatch.setattr(
+        tasks,
+        "_set_worker_queues",
+        lambda hostname, queues: assignments.__setitem__(hostname, queues),
+    )
+
+    tasks.rebalance_worker_queues()
+
+    assert assignments == {"worker-3": (tasks.TRAVERSAL_QUEUE,)}
+
+
 def test_pending_work_counts_ignore_queued_items_from_failed_scans(
     inbox_client, monkeypatch: pytest.MonkeyPatch
 ) -> None:

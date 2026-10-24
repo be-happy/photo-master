@@ -162,10 +162,12 @@ def _allocate_worker_queues(
     traversal_active: bool,
     matching_pending: bool,
     processing_pending: bool,
+    busy_workers: set[str] | None = None,
     matching_in_progress: bool = False,
     already_matching_workers: set[str] | None = None,
 ) -> dict[str, str]:
-    available = sorted(worker_names)
+    busy_workers = busy_workers or set()
+    available = sorted(set(worker_names) - busy_workers)
     already_matching_workers = already_matching_workers or set()
     assignments: dict[str, str] = {}
     if traversal_pending and not traversal_active and available:
@@ -602,16 +604,15 @@ def rebalance_worker_queues() -> None:
         traversal_active = False
         matching_in_progress = False
         active_matching_hosts: set[str] = set()
+        busy_workers: set[str] = set()
         for hostname in hostnames:
-            assigned_queues = worker_queues_for_hostname(hostname)
-            if TRAVERSAL_QUEUE in assigned_queues:
-                traversal_active = True
             reserved_keys = control_redis.scan_iter(
                 f"workers:reserved:{hostname}:*"
             )
             for reserved_key in reserved_keys:
                 reserved_task = control_redis.hgetall(reserved_key)
                 if reserved_task:
+                    busy_workers.add(hostname)
                     task_name = reserved_task.get("task_name")
                     traversal_active |= task_name in {
                         "app.scan_library",
@@ -627,6 +628,7 @@ def rebalance_worker_queues() -> None:
                 active_task = control_redis.hgetall(active_key)
                 if not active_task:
                     continue
+                busy_workers.add(hostname)
                 task_name = active_task.get("task_name")
                 traversal_active |= task_name in {
                     "app.scan_library",
@@ -646,6 +648,7 @@ def rebalance_worker_queues() -> None:
             traversal_active=traversal_active,
             matching_pending=matching_pending,
             processing_pending=processing_pending,
+            busy_workers=busy_workers,
             matching_in_progress=matching_in_progress,
             already_matching_workers=already_matching_workers,
         )
