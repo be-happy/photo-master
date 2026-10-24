@@ -12,6 +12,7 @@ Run commands from the repository root:
 - Build images: `docker compose build`
 - Backend tests: `docker compose --profile test run --build --rm backend-tests`
 - One backend test: `docker compose --profile test run --build --rm backend-tests python -m pytest tests/test_processing.py -k test_create_thumbnail_resizes_and_writes_jpeg`
+- Web tests: `npm --prefix web test`
 - Build the web UI: `docker compose build web`
 
 There is not yet a separate lint command. Keep this section aligned with the actual Compose services and project scripts.

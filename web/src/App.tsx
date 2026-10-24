@@ -1,4 +1,5 @@
 import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
+import { buildCameraReportTree, type CameraReportNode } from "./cameraReport";
 
 type Photo = {
   id: string;
@@ -474,6 +475,92 @@ function ReportShare({
       </span>
       <span className="report-share-value">{percentage.toFixed(1)}%</span>
     </span>
+  );
+}
+
+function CameraReportEntry({
+  node,
+  onSelect,
+  disabled,
+  totalPhotos,
+}: {
+  node: CameraReportNode;
+  onSelect: (bucket: ReportBucket) => void;
+  disabled: boolean;
+  totalPhotos: number;
+}) {
+  if (node.kind === "camera") {
+    return (
+      <button
+        className="report-row report-bucket-button with-share"
+        type="button"
+        disabled={disabled}
+        aria-label={`Show ${node.bucket.photos.toLocaleString()} photos for ${node.bucket.name} in Library`}
+        onClick={() => onSelect(node.bucket)}
+      >
+        <strong title={node.bucket.name}>{node.bucket.name}</strong>
+        <span>{node.bucket.photos.toLocaleString()} photos</span>
+        <span>{formatBytes(node.bucket.bytes)}</span>
+        <ReportShare photos={node.bucket.photos} totalPhotos={totalPhotos} />
+      </button>
+    );
+  }
+
+  return (
+    <details className="camera-report-group">
+      <summary className="report-row camera-report-group-summary">
+        <span className="camera-report-caret" aria-hidden="true" />
+        <strong title={node.prefix}>{node.prefix}</strong>
+        <span>{node.cameras.toLocaleString()} cameras</span>
+        <span>{formatBytes(node.bytes)}</span>
+        <ReportShare photos={node.photos} totalPhotos={totalPhotos} />
+      </summary>
+      <div className="camera-report-children">
+        {node.children.map((child) => (
+          <CameraReportEntry
+            key={child.key}
+            node={child}
+            onSelect={onSelect}
+            disabled={disabled}
+            totalPhotos={totalPhotos}
+          />
+        ))}
+      </div>
+    </details>
+  );
+}
+
+function CameraReportTable({
+  buckets,
+  onSelect,
+  disabled,
+  totalPhotos,
+}: {
+  buckets: ReportBucket[];
+  onSelect: (bucket: ReportBucket) => void;
+  disabled: boolean;
+  totalPhotos: number;
+}) {
+  const entries = buildCameraReportTree(buckets);
+  return (
+    <section className="report-card">
+      <h3>Camera</h3>
+      {entries.length === 0 ? (
+        <p className="muted-panel">No catalog data</p>
+      ) : (
+        <div className="report-table camera-report-tree">
+          {entries.map((entry) => (
+            <CameraReportEntry
+              key={entry.key}
+              node={entry}
+              onSelect={onSelect}
+              disabled={disabled}
+              totalPhotos={totalPhotos}
+            />
+          ))}
+        </div>
+      )}
+    </section>
   );
 }
 
@@ -2247,11 +2334,9 @@ function App() {
                   disabled={busy}
                   onSelect={(bucket) => openReportBucket("year_month", bucket.name)}
                 />
-                <ReportTable
-                  title="Camera"
+                <CameraReportTable
                   buckets={report.by_camera}
                   disabled={busy}
-                  alphabetical
                   totalPhotos={report.total_photos}
                   onSelect={(bucket) => openReportBucket("camera", bucket.name)}
                 />

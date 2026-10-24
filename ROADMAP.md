@@ -42,6 +42,11 @@ This document tracks completed and planned work. Checked items are complete. See
   - Sort Top-level folder, Capture year, Camera, and Capture year-month bucket rows alphabetically.
   - Add a compact horizontal bar to each bucket row showing its photo-count percentage; use all catalog photos for top-level folder, capture year, and camera, and the selected year's photos for capture year-month; preserve bucket counts, bytes, and click-through behavior.
   - Validate the web production build and verify sorting/percentage calculations against report data.
+- [x] Group related Camera report buckets in a foldable prefix tree:
+  - Tokenize camera labels into words and group labels sharing a word prefix when that prefix contains more than five distinct camera buckets; apply the same rule recursively within each group.
+  - Keep groups foldable and show aggregate photo and byte totals; retain individual camera rows with their alphabetical order, percentage bars, and exact Library-filter click-through behavior.
+  - Keep the change in the Report UI; do not alter camera metadata, report API results, or Library filtering.
+  - Test prefix construction, the five-versus-six bucket threshold, recursive groups, aggregate totals, and leaf filtering; type-check and production-build the UI.
 - [x] Add a dedicated Preview issues tab for previews needing attention:
   - Include photos whose processing failed, is incomplete/stuck, or whose generated preview is missing; show processing status and any recorded error.
   - Provide an explicit bulk retry action that queues only eligible photos whose originals are currently present and accessible; skip missing originals, queued jobs, and processing jobs still reported active, while superseding stale processing records.
