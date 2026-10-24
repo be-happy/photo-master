@@ -17,6 +17,7 @@ from sqlalchemy import and_, case, delete, func, not_, or_, select, update
 
 from app.config import get_settings
 from app.db import SessionLocal, init_db
+from app.errors import truncate_error_message
 from app.exclusions import is_excluded
 from app.models import (
     AppSetting,
@@ -257,7 +258,10 @@ def _inbox_scan_result(db, scan: InboxScan) -> InboxScanResult:
     ) or 0
     if scan.status not in {"queued", "scanning"}:
         return InboxScanResult.model_validate(scan, from_attributes=True).model_copy(
-            update={"matching_items": matching_items}
+            update={
+                "error": truncate_error_message(scan.error),
+                "matching_items": matching_items,
+            }
         )
     task = _inbox_scan_task(db, scan)
     age_start = scan.created_at
@@ -274,6 +278,7 @@ def _inbox_scan_result(db, scan: InboxScan) -> InboxScanResult:
             "task_state": task_state,
             "active_stage": task.get("stage"),
             "current_path": task.get("current_path") or None,
+            "error": truncate_error_message(scan.error),
             "recovery_available": recovery_available,
             "matching_items": matching_items,
         }
@@ -524,11 +529,11 @@ def _regular_file_exists(root: Path, relative_path: str, label: str) -> bool:
 
 def _reconcile_inbox_items(db) -> None:
     inbox_root = _resolve_directory(settings.inbox_root, "Inbox")
-    items = db.scalars(select(InboxItem)).all()
+    items = db.execute(select(InboxItem.id, InboxItem.relative_path))
     stale_ids = [
-        item.id
-        for item in items
-        if not _regular_file_exists(inbox_root, item.relative_path, "Inbox")
+        item_id
+        for item_id, relative_path in items
+        if not _regular_file_exists(inbox_root, relative_path, "Inbox")
     ]
     if not stale_ids:
         return
@@ -601,7 +606,7 @@ def _trash_result(action: InboxFileAction, item: InboxItem) -> TrashItemResult:
         trash_relative_path=action.trash_relative_path or action.relative_path,
         file_name=item.file_name,
         file_size=item.file_size,
-        error=item.error,
+        error=truncate_error_message(action.error),
         created_at=action.created_at,
     )
 
@@ -1369,7 +1374,7 @@ def inbox_items(
                     file_name=item.file_name,
                     file_size=item.file_size,
                     status=item.status,
-                    error=item.error,
+                    error=truncate_error_message(item.error),
                     thumbnail_available=bool(
                         item.thumbnail_path
                         and inbox_preview_path(settings.preview_root, item.id).is_file()

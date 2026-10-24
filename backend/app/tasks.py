@@ -28,6 +28,7 @@ from sqlalchemy.engine import Connection
 
 from app.config import get_settings
 from app.db import SessionLocal, engine
+from app.errors import truncate_error_message
 from app.exclusions import is_excluded
 from app.models import (
     InboxItem,
@@ -1354,7 +1355,9 @@ def _queue_ready_inbox_matches(scan_id: UUID) -> None:
                 )
                 if inbox_item is not None:
                     inbox_item.status = "match_failed"
-                    inbox_item.error = f"Could not enqueue Library match: {error}"
+                    inbox_item.error = truncate_error_message(
+                        f"Could not enqueue Library match: {error}"
+                    )
                     db.commit()
             _finish_scan_item(item_id, error)
 
@@ -1367,7 +1370,7 @@ def _finish_scan_item(item_id: UUID, error: Exception | None = None) -> None:
         if item is None or item.status in {"complete", "failed"}:
             return
         item.status = "failed" if error else "complete"
-        item.error = str(error) if error else None
+        item.error = truncate_error_message(str(error)) if error else None
         scan_model = Scan if item.scan_type == "library" else InboxScan
         if item.scan_type == "inbox" and item.item_kind == "catalog_fingerprint":
             values = {
@@ -1813,7 +1816,7 @@ def scan_library(self, scan_id: str, source_id: str) -> None:
             scan = db.get(Scan, scan_uuid)
             if scan:
                 scan.status = "failed"
-                scan.error = str(error)
+                scan.error = truncate_error_message(str(error))
                 scan.finished_at = utc_now()
                 db.commit()
         raise
@@ -2239,7 +2242,9 @@ def process_inbox_item(self, item_id: str, scan_id_text: str) -> None:
                     inbox_item.visual_color_hash = None
                     inbox_item.visual_region_hashes = None
                     inbox_item.status = "damaged"
-                    inbox_item.error = f"Image could not be analyzed: {error}"
+                    inbox_item.error = truncate_error_message(
+                        f"Image could not be analyzed: {error}"
+                    )
                     for key in (
                         "captured_at",
                         "camera_make",
@@ -2372,7 +2377,9 @@ def process_inbox_match(self, item_id: str, scan_id_text: str) -> None:
             )
             if inbox_item is not None:
                 inbox_item.status = "match_failed"
-                inbox_item.error = f"Could not match against Library: {error}"
+                inbox_item.error = truncate_error_message(
+                    f"Could not match against Library: {error}"
+                )
                 db.commit()
         _finish_scan_item(item_uuid, error)
         raise

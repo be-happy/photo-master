@@ -332,6 +332,33 @@ def test_inbox_scan_classifies_exact_unmatched_and_damaged_files(
     assert inbox_copy.read_bytes() == inbox_copy_bytes
 
 
+def test_inbox_response_truncates_oversized_saved_errors(inbox_client) -> None:
+    client, test_session, _, inbox_root = inbox_client
+    relative_path = "failed-image.jpg"
+    (inbox_root / relative_path).write_bytes(b"still present")
+    with test_session() as db:
+        scan = InboxScan(status="scanning")
+        db.add(scan)
+        db.flush()
+        db.add(
+            InboxItem(
+                scan_id=scan.id,
+                relative_path=relative_path,
+                file_name=relative_path,
+                status="match_failed",
+                error="x" * 100_000,
+            )
+        )
+        db.commit()
+
+    response = client.get("/api/inbox?limit=1")
+
+    assert response.status_code == 200
+    error = response.json()["items"][0]["error"]
+    assert len(error) == 2000
+    assert error.endswith("... [truncated]")
+
+
 def test_legacy_inbox_fingerprint_task_does_not_read_or_refresh_library_photo(
     inbox_client, monkeypatch
 ) -> None:
