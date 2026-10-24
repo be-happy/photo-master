@@ -5,6 +5,7 @@ import logging
 import os
 import stat as stat_module
 import threading
+import time
 from functools import wraps
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -23,7 +24,7 @@ from celery.signals import (
 from kombu import Queue
 from kombu.transport.redis import Channel as RedisChannel
 from redis import Redis
-from sqlalchemy import and_, case, delete, func, or_, select, text, update
+from sqlalchemy import and_, case, delete, func, or_, select, text, union, update
 from sqlalchemy.engine import Connection
 
 from app.config import get_settings
@@ -112,6 +113,10 @@ _traversal_lock_connections: dict[str, Connection | None] = {}
 _MIN_VISUAL_COLOR_SIMILARITY = 0.65
 _MAX_REGIONAL_VISUAL_DISTANCE = 4
 _MIN_REGIONAL_VISUAL_SUPPORT = 2
+_REGIONAL_HASH_BAND_COUNT = 8
+_MIN_REGIONAL_HASH_BAND_MATCHES = (
+    _REGIONAL_HASH_BAND_COUNT - _MAX_REGIONAL_VISUAL_DISTANCE
+)
 _MAX_VISUAL_CANDIDATES_TO_VERIFY = 20
 _VISUAL_CANDIDATE_QUERY_BATCH_SIZE = 1000
 
@@ -956,16 +961,27 @@ def _visual_candidates(
     color_value: str,
     region_hashes: list[str],
     query_path: Path,
+    metrics: dict[str, int | float] | None = None,
 ) -> list[tuple[Photo, int]]:
-    query_hashes = [value, *(region_hashes or [])]
-    values_by_band: dict[int, set[int]] = {}
-    for fingerprint in query_hashes:
-        for band, bucket in (
-            *visual_hash_bands(fingerprint),
-            *visual_region_bands(fingerprint),
-        ):
-            values_by_band.setdefault(band, set()).add(bucket)
-    candidate_ids = db.scalars(
+    full_frame_values_by_band: dict[int, set[int]] = {}
+    for band, bucket in visual_hash_bands(value):
+        full_frame_values_by_band.setdefault(band, set()).add(bucket)
+    regional_values_by_band: dict[int, set[int]] = {}
+    for fingerprint in [value, *(region_hashes or [])]:
+        for band, bucket in visual_region_bands(fingerprint):
+            regional_values_by_band.setdefault(band, set()).add(bucket)
+    full_frame_ids = select(PhotoVisualBucket.photo_id).join(
+        Photo, Photo.id == PhotoVisualBucket.photo_id
+    ).where(
+        or_(
+            *[
+                (PhotoVisualBucket.band == band)
+                & (PhotoVisualBucket.value.in_(values))
+                for band, values in full_frame_values_by_band.items()
+            ]
+        )
+    )
+    regional_ids = (
         select(PhotoVisualBucket.photo_id)
         .join(Photo, Photo.id == PhotoVisualBucket.photo_id)
         .where(
@@ -973,22 +989,43 @@ def _visual_candidates(
                 *[
                     (PhotoVisualBucket.band == band)
                     & (PhotoVisualBucket.value.in_(values))
-                    for band, values in values_by_band.items()
+                    for band, values in regional_values_by_band.items()
                 ]
-            ),
+            )
         )
-        .distinct()
-    ).all()
-    if not candidate_ids:
-        return []
-    candidates = []
-    for start in range(0, len(candidate_ids), _VISUAL_CANDIDATE_QUERY_BATCH_SIZE):
-        candidate_batch = candidate_ids[
-            start : start + _VISUAL_CANDIDATE_QUERY_BATCH_SIZE
+        .group_by(PhotoVisualBucket.photo_id)
+        # A regional hash within distance 4 must match at least four 8-bit bands.
+        .having(
+            func.count(func.distinct(PhotoVisualBucket.band))
+            >= _MIN_REGIONAL_HASH_BAND_MATCHES
+        )
+    )
+    candidate_lookup_started = time.perf_counter()
+    candidate_ids: set[UUID] = set(
+        db.scalars(
+            union(full_frame_ids, regional_ids)
+        ).all()
+    )
+    if metrics is not None:
+        metrics["visual_candidate_lookup_ms"] = (
+            time.perf_counter() - candidate_lookup_started
+        ) * 1000
+    candidate_id_list = list(candidate_ids)
+    candidates: list[tuple[UUID, int, str]] = []
+    candidate_count = 0
+    fetch_ms = 0.0
+    scoring_ms = 0.0
+    for offset in range(
+        0, len(candidate_id_list), _VISUAL_CANDIDATE_QUERY_BATCH_SIZE
+    ):
+        candidate_batch = candidate_id_list[
+            offset : offset + _VISUAL_CANDIDATE_QUERY_BATCH_SIZE
         ]
+        fetch_started = time.perf_counter()
         rows = db.execute(
             select(
-                Photo,
+                Photo.id,
+                Photo.file_path,
                 PhotoFingerprint.visual_hash,
                 PhotoFingerprint.visual_color_hash,
                 PhotoFingerprint.visual_region_hashes,
@@ -996,32 +1033,71 @@ def _visual_candidates(
             .join(PhotoFingerprint, PhotoFingerprint.photo_id == Photo.id)
             .where(Photo.id.in_(candidate_batch))
         ).all()
-        for photo, fingerprint, color_fingerprint, stored_regions in rows:
-            if fingerprint is None or color_fingerprint is None:
-                continue
-            full_frame_distance = visual_hash_distance(value, fingerprint)
-            color_similarity = visual_color_similarity(color_value, color_fingerprint)
-            if (
-                full_frame_distance <= 3
-                and color_similarity >= _MIN_VISUAL_COLOR_SIMILARITY
-            ):
-                candidates.append((photo, full_frame_distance))
-                continue
-            if full_frame_distance <= 3:
-                continue
-            regional_distance = _corroborated_regional_distance(
-                value,
-                region_hashes or [],
-                fingerprint,
-                _decode_region_hashes(stored_regions),
-            )
-            if regional_distance is not None:
-                candidates.append((photo, regional_distance))
+        fetch_ms += (time.perf_counter() - fetch_started) * 1000
+        for (
+            photo_id,
+            file_path,
+            fingerprint,
+            color_fingerprint,
+            stored_regions,
+        ) in rows:
+            scoring_started = time.perf_counter()
+            candidate_count += 1
+            if fingerprint is not None and color_fingerprint is not None:
+                full_frame_distance = visual_hash_distance(value, fingerprint)
+                if full_frame_distance <= 3:
+                    if (
+                        visual_color_similarity(color_value, color_fingerprint)
+                        >= _MIN_VISUAL_COLOR_SIMILARITY
+                    ):
+                        candidates.append((photo_id, full_frame_distance, file_path))
+                else:
+                    regional_distance = _corroborated_regional_distance(
+                        value,
+                        region_hashes or [],
+                        fingerprint,
+                        _decode_region_hashes(stored_regions),
+                    )
+                    if regional_distance is not None:
+                        candidates.append((photo_id, regional_distance, file_path))
+            scoring_ms += (time.perf_counter() - scoring_started) * 1000
+
+    if metrics is not None:
+        metrics["visual_candidate_ids"] = candidate_count
+        metrics["visual_candidate_fetch_ms"] = fetch_ms
+        metrics["visual_candidate_scoring_ms"] = scoring_ms
+    sorting_started = time.perf_counter()
     ranked_candidates = sorted(
-        candidates, key=lambda candidate: (candidate[1], candidate[0].file_path)
+        candidates, key=lambda candidate: (candidate[1], candidate[2])
     )
+    if metrics is not None:
+        metrics["visual_candidate_scoring_ms"] += (
+            time.perf_counter() - sorting_started
+        ) * 1000
+        metrics["visual_ranked_candidates"] = len(ranked_candidates)
+    verification_candidates = ranked_candidates[:_MAX_VISUAL_CANDIDATES_TO_VERIFY]
+    photo_load_started = time.perf_counter()
+    photos_by_id: dict[UUID, Photo] = {}
+    if verification_candidates:
+        photos_by_id = {
+            photo.id: photo
+            for photo in db.scalars(
+                select(Photo).where(
+                    Photo.id.in_(
+                        [photo_id for photo_id, _, _ in verification_candidates]
+                    )
+                )
+            ).all()
+        }
+    if metrics is not None:
+        metrics["visual_candidate_photo_load_ms"] = (
+            time.perf_counter() - photo_load_started
+        ) * 1000
     verified = []
-    for photo, distance in ranked_candidates[:_MAX_VISUAL_CANDIDATES_TO_VERIFY]:
+    verification_started = time.perf_counter()
+    verification_count = len(verification_candidates)
+    for photo_id, distance, _file_path in verification_candidates:
+        photo = photos_by_id[photo_id]
         verification_path = library_preview_path(settings.preview_root, photo.id)
         try:
             if not verification_path.is_file():
@@ -1037,6 +1113,12 @@ def _visual_candidates(
                 verification_path,
                 error,
             )
+    if metrics is not None:
+        metrics["geometric_verification_ms"] = (
+            time.perf_counter() - verification_started
+        ) * 1000
+        metrics["geometric_verification_count"] = verification_count
+        metrics["verified_candidates"] = len(verified)
     return verified[:5]
 
 
@@ -2290,6 +2372,7 @@ def process_inbox_match(self, item_id: str, scan_id_text: str) -> None:
         path = Path(scan_item.file_path)
 
     try:
+        match_started = time.perf_counter()
         _set_active_task_stage(item_id, self, "Matching against Library")
         _update_active_task(
             item_id, self, current_path=str(path), scan_id=scan_id_text
@@ -2326,6 +2409,7 @@ def process_inbox_match(self, item_id: str, scan_id_text: str) -> None:
             db.execute(
                 delete(InboxMatch).where(InboxMatch.inbox_item_id == inbox_item.id)
             )
+            exact_lookup_started = time.perf_counter()
             exact_photo_ids = list(
                 db.scalars(
                     select(PhotoFingerprint.photo_id)
@@ -2336,6 +2420,13 @@ def process_inbox_match(self, item_id: str, scan_id_text: str) -> None:
                     )
                 ).all()
             )
+            match_metrics: dict[str, int | float] = {
+                "exact_lookup_ms": (
+                    time.perf_counter() - exact_lookup_started
+                )
+                * 1000,
+                "exact_matches": len(exact_photo_ids),
+            }
             if exact_photo_ids:
                 inbox_item.status = "exact_duplicate"
                 db.add_all(
@@ -2354,6 +2445,7 @@ def process_inbox_match(self, item_id: str, scan_id_text: str) -> None:
                         inbox_item.visual_color_hash,
                         _decode_region_hashes(inbox_item.visual_region_hashes),
                         resolved_path,
+                        match_metrics,
                     )
                     if inbox_item.visual_hash and inbox_item.visual_color_hash
                     else []
@@ -2370,6 +2462,35 @@ def process_inbox_match(self, item_id: str, scan_id_text: str) -> None:
                 )
             inbox_item.error = None
             db.commit()
+            match_metrics["total_match_ms"] = (
+                time.perf_counter() - match_started
+            ) * 1000
+            log_match_metrics = (
+                logger.info
+                if match_metrics["total_match_ms"] >= 1000
+                else logger.debug
+            )
+            log_match_metrics(
+                "Inbox match performance item=%s status=%s total_ms=%.1f "
+                "exact_lookup_ms=%.1f exact_matches=%d visual_lookup_ms=%.1f "
+                "visual_fetch_ms=%.1f visual_ids=%d visual_scoring_ms=%.1f "
+                "ranked=%d photo_load_ms=%.1f "
+                "geometric_ms=%.1f geometric_checked=%d verified=%d",
+                item_id,
+                inbox_item.status,
+                match_metrics["total_match_ms"],
+                match_metrics["exact_lookup_ms"],
+                match_metrics["exact_matches"],
+                match_metrics.get("visual_candidate_lookup_ms", 0),
+                match_metrics.get("visual_candidate_fetch_ms", 0),
+                match_metrics.get("visual_candidate_ids", 0),
+                match_metrics.get("visual_candidate_scoring_ms", 0),
+                match_metrics.get("visual_ranked_candidates", 0),
+                match_metrics.get("visual_candidate_photo_load_ms", 0),
+                match_metrics.get("geometric_verification_ms", 0),
+                match_metrics.get("geometric_verification_count", 0),
+                match_metrics.get("verified_candidates", 0),
+            )
         _finish_scan_item(item_uuid)
     except Retry:
         raise

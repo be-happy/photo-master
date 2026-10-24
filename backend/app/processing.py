@@ -1,4 +1,5 @@
 from datetime import datetime
+from functools import lru_cache
 from io import BytesIO
 from math import sqrt
 from pathlib import Path
@@ -334,9 +335,14 @@ def visual_color_similarity(first: str, second: str) -> float:
     return intersection / total if total else 1.0
 
 
+@lru_cache(maxsize=8192)
+def _visual_hash_values(value: str) -> tuple[int, ...]:
+    return tuple(int(fingerprint, 16) for fingerprint in value.split(":"))
+
+
 def visual_hash_distance(first: str, second: str) -> int:
-    first_hashes = [int(value, 16) for value in first.split(":")]
-    second_hashes = [int(value, 16) for value in second.split(":")]
+    first_hashes = _visual_hash_values(first)
+    second_hashes = _visual_hash_values(second)
     return min(
         (left ^ right).bit_count()
         for left in first_hashes

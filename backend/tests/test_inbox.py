@@ -2269,11 +2269,75 @@ def test_visual_candidates_are_ranked_by_hash_distance(
     assert [distance for _, distance in candidates] == [0, 1]
 
 
+def test_visual_candidate_lookup_keeps_corroborated_regions_and_rejects_sparse_bucket_hits(
+    inbox_client, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _, test_session, photo_root, _ = inbox_client
+    monkeypatch.setattr(tasks, "images_are_geometric_matches", lambda *_paths: True)
+    query_hash = ":".join(["0000000000000000"] * 8)
+    catalog_hash = ":".join(["ffffffffffffffff"] * 8)
+    distractor_hash = ":".join(["0100010001000101"] * 8)
+    color_hash = "ff" * 24
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        db.add(source)
+        db.flush()
+        matching_photo = Photo(
+            source_id=source.id,
+            file_path=str(photo_root / "regional-match.jpg"),
+            file_name="regional-match.jpg",
+            availability="available",
+        )
+        distractor_photo = Photo(
+            source_id=source.id,
+            file_path=str(photo_root / "sparse-bucket-hit.jpg"),
+            file_name="sparse-bucket-hit.jpg",
+            availability="available",
+        )
+        db.add_all([matching_photo, distractor_photo])
+        db.flush()
+        for photo, fingerprint in (
+            (matching_photo, catalog_hash),
+            (distractor_photo, distractor_hash),
+        ):
+            preview_path = library_preview_path(tasks.settings.preview_root, photo.id)
+            preview_path.parent.mkdir(parents=True, exist_ok=True)
+            preview_path.write_bytes(b"preview")
+            db.add(
+                PhotoFingerprint(
+                    photo_id=photo.id,
+                    file_size=1,
+                    modified_ns=1,
+                    sha256="0" * 64,
+                    visual_hash=fingerprint,
+                    visual_color_hash=color_hash,
+                )
+            )
+            tasks._index_visual_fingerprint(db, photo.id, fingerprint)
+        db.flush()
+
+        metrics = {}
+        candidates = tasks._visual_candidates(
+            db,
+            query_hash,
+            color_hash,
+            ["ffffffffffffffff", "fffffffffffffffe"],
+            tmp_path / "query.jpg",
+            metrics,
+        )
+
+    assert [photo.file_name for photo, _ in candidates] == ["regional-match.jpg"]
+    assert metrics["visual_candidate_ids"] == 1
+    assert metrics["visual_ranked_candidates"] == 1
+    assert metrics["geometric_verification_count"] == 1
+    assert metrics["verified_candidates"] == 1
+
+
 def test_visual_candidate_photo_queries_are_batched_below_postgres_parameter_limit(
     tmp_path: Path,
 ) -> None:
     candidate_ids = [UUID(int=value) for value in range(1, 65_537)]
-    query_parameter_counts = []
+    query_parameter_counts: list[int] = []
 
     class CandidateResult:
         def all(self):
@@ -2282,6 +2346,9 @@ def test_visual_candidate_photo_queries_are_batched_below_postgres_parameter_lim
     class EmptyRows:
         def all(self):
             return []
+
+        def __iter__(self):
+            return iter(())
 
     class CandidateDatabase:
         def scalars(self, _statement):
