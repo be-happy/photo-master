@@ -301,7 +301,6 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
 .source-scan-state.failed strong, .source-scan-state.failed span { color: #ffd9c8; }
 .source-folder-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 240px), 1fr)); align-items: start; gap: 4px 18px; }
 .source-folder-row { display: grid; gap: 6px; padding: 8px 0; border-bottom: 1px solid #30312c; }
-.source-folder-row.unavailable { border: 1px solid #594c32; background: #242218; }
 .source-folder-row-main { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 6px; }
 .source-folder-title { display: grid; gap: 4px; min-width: 0; }
 .source-folder-link { display: flex; align-items: center; gap: 9px; min-width: 0; padding: 0; border: 0; color: #d1d4c9; background: transparent; text-align: left; }
