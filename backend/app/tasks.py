@@ -111,6 +111,7 @@ _MIN_VISUAL_COLOR_SIMILARITY = 0.65
 _MAX_REGIONAL_VISUAL_DISTANCE = 4
 _MIN_REGIONAL_VISUAL_SUPPORT = 2
 _MAX_VISUAL_CANDIDATES_TO_VERIFY = 20
+_VISUAL_CANDIDATE_QUERY_BATCH_SIZE = 1000
 
 
 def _worker_key(hostname: str, kind: str) -> str:
@@ -978,39 +979,42 @@ def _visual_candidates(
     ).all()
     if not candidate_ids:
         return []
-    rows = db.execute(
-        select(
-            Photo,
-            PhotoFingerprint.visual_hash,
-            PhotoFingerprint.visual_color_hash,
-            PhotoFingerprint.visual_region_hashes,
-        )
-        .join(PhotoFingerprint, PhotoFingerprint.photo_id == Photo.id)
-        .where(Photo.id.in_(candidate_ids))
-    ).all()
     candidates = []
-    for photo, fingerprint, color_fingerprint, stored_regions in rows:
-        if fingerprint is None or color_fingerprint is None:
-            continue
-        catalog_hashes = [fingerprint, *_decode_region_hashes(stored_regions)]
-        full_frame_distance = visual_hash_distance(value, fingerprint)
-        color_similarity = visual_color_similarity(color_value, color_fingerprint)
-        if (
-            full_frame_distance <= 3
-            and color_similarity >= _MIN_VISUAL_COLOR_SIMILARITY
-        ):
-            candidates.append((photo, full_frame_distance))
-            continue
-        if full_frame_distance <= 3:
-            continue
-        regional_distance = _corroborated_regional_distance(
-            value,
-            region_hashes or [],
-            fingerprint,
-            _decode_region_hashes(stored_regions),
-        )
-        if regional_distance is not None:
-            candidates.append((photo, regional_distance))
+    for start in range(0, len(candidate_ids), _VISUAL_CANDIDATE_QUERY_BATCH_SIZE):
+        candidate_batch = candidate_ids[
+            start : start + _VISUAL_CANDIDATE_QUERY_BATCH_SIZE
+        ]
+        rows = db.execute(
+            select(
+                Photo,
+                PhotoFingerprint.visual_hash,
+                PhotoFingerprint.visual_color_hash,
+                PhotoFingerprint.visual_region_hashes,
+            )
+            .join(PhotoFingerprint, PhotoFingerprint.photo_id == Photo.id)
+            .where(Photo.id.in_(candidate_batch))
+        ).all()
+        for photo, fingerprint, color_fingerprint, stored_regions in rows:
+            if fingerprint is None or color_fingerprint is None:
+                continue
+            full_frame_distance = visual_hash_distance(value, fingerprint)
+            color_similarity = visual_color_similarity(color_value, color_fingerprint)
+            if (
+                full_frame_distance <= 3
+                and color_similarity >= _MIN_VISUAL_COLOR_SIMILARITY
+            ):
+                candidates.append((photo, full_frame_distance))
+                continue
+            if full_frame_distance <= 3:
+                continue
+            regional_distance = _corroborated_regional_distance(
+                value,
+                region_hashes or [],
+                fingerprint,
+                _decode_region_hashes(stored_regions),
+            )
+            if regional_distance is not None:
+                candidates.append((photo, regional_distance))
     ranked_candidates = sorted(
         candidates, key=lambda candidate: (candidate[1], candidate[0].file_path)
     )

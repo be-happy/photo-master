@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 from kombu import Queue
 from PIL import Image, ImageDraw, ImageOps
 from sqlalchemy import create_engine, func, select
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -2232,6 +2233,45 @@ def test_visual_candidates_are_ranked_by_hash_distance(
 
     assert [photo.file_name for photo, _ in candidates] == ["nearer.jpg", "nearest.jpg"]
     assert [distance for _, distance in candidates] == [0, 1]
+
+
+def test_visual_candidate_photo_queries_are_batched_below_postgres_parameter_limit(
+    tmp_path: Path,
+) -> None:
+    candidate_ids = [UUID(int=value) for value in range(1, 65_537)]
+    query_parameter_counts = []
+
+    class CandidateResult:
+        def all(self):
+            return candidate_ids
+
+    class EmptyRows:
+        def all(self):
+            return []
+
+    class CandidateDatabase:
+        def scalars(self, _statement):
+            return CandidateResult()
+
+        def execute(self, statement):
+            compiled = statement.compile(
+                dialect=postgresql.dialect(),
+                compile_kwargs={"render_postcompile": True},
+            )
+            query_parameter_counts.append(len(compiled.params))
+            return EmptyRows()
+
+    candidates = tasks._visual_candidates(
+        CandidateDatabase(),
+        "1122334455667788",
+        "ff" * 24,
+        [],
+        tmp_path / "query.jpg",
+    )
+
+    assert candidates == []
+    assert len(query_parameter_counts) == 66
+    assert max(query_parameter_counts) <= tasks._VISUAL_CANDIDATE_QUERY_BATCH_SIZE
 
 
 def test_visual_candidate_verification_uses_library_preview_not_original(
