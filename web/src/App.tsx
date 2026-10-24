@@ -291,6 +291,17 @@ type InboxState = {
   items: InboxItem[];
 };
 
+type InboxMatchRetryResult = {
+  queued: boolean;
+  message: string;
+};
+
+type InboxMatchRetryBatchResult = {
+  queued: number;
+  skipped: number;
+  errors: string[];
+};
+
 type InboxFilterStatus =
   | "exact_duplicate"
   | "possible_match"
@@ -1288,6 +1299,54 @@ function App() {
   function pageInboxItems(offset: number) {
     setInbox((current) => ({ ...current, items: [] }));
     setInboxOffset(offset);
+  }
+
+  async function retryInboxItemMatch(item: InboxItem) {
+    setBusy(true);
+    try {
+      const result = await api<InboxMatchRetryResult>(
+        `/inbox/items/${item.id}/retry-match`,
+        { method: "POST" },
+      );
+      await refresh(false);
+      setNotice(result.message);
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "Could not retry Inbox matching.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function retryUnmatchedInboxItems() {
+    const scan = inbox.scan;
+    if (!scan || scan.unmatched === 0) return;
+    if (
+      !window.confirm(
+        `Queue another Library matching attempt for ${scan.unmatched.toLocaleString()} unmatched Inbox photos? This uses saved Inbox analysis and current stored Library fingerprints; it does not read originals.`,
+      )
+    ) {
+      return;
+    }
+    setBusy(true);
+    try {
+      const result = await api<InboxMatchRetryBatchResult>(
+        `/inbox/scans/${scan.id}/retry-unmatched`,
+        { method: "POST" },
+      );
+      await refresh(false);
+      const summary = [
+        `${result.queued.toLocaleString()} matching ${result.queued === 1 ? "retry" : "retries"} queued.`,
+        result.skipped > 0 ? `${result.skipped.toLocaleString()} skipped because their status changed.` : "",
+        result.errors.length > 0
+          ? `${result.errors.length.toLocaleString()} could not be queued: ${result.errors.slice(0, 3).join("; ")}`
+          : "",
+      ].filter(Boolean).join(" ");
+      setNotice(summary);
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "Could not retry unmatched Inbox items.");
+    } finally {
+      setBusy(false);
+    }
   }
 
   function openInboxItem(item: InboxItem) {
@@ -2875,6 +2934,16 @@ function App() {
                     Show all inbox items
                   </button>
                 )}
+                {inboxFilterStatus === "unmatched" && inbox.scan && inbox.scan.unmatched > 0 && (
+                  <button
+                    className="button quiet"
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void retryUnmatchedInboxItems()}
+                  >
+                    Retry all unmatched ({inbox.scan.unmatched.toLocaleString()})
+                  </button>
+                )}
               </div>
             </div>
           )}
@@ -2957,6 +3026,16 @@ function App() {
                             ? "Matching against Library…"
                             : `${Math.ceil(item.file_size / 1024)} KB`)}
                     </span>
+                    {item.status === "unmatched" && (
+                      <button
+                        className="text-button compare-button"
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void retryInboxItemMatch(item)}
+                      >
+                        Retry Library matching →
+                      </button>
+                    )}
                     <button
                       className="text-button compare-button"
                       type="button"

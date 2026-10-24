@@ -41,6 +41,8 @@ from app.schemas import (
     ExclusionPatternSettings,
     ExclusionPatterns,
     InboxItemResult,
+    InboxMatchRetryBatchResult,
+    InboxMatchRetryResult,
     InboxResult,
     InboxScanResult,
     FolderScanRequest,
@@ -70,6 +72,9 @@ from app.tasks import (
     WORKER_QUEUES,
     celery_app,
     process_photo,
+    process_inbox_match,
+    INBOX_MATCH_PRIORITY,
+    _finish_scan_item,
     scan_inbox,
     scan_library,
     migrate_misrouted_matching_tasks,
@@ -1355,6 +1360,203 @@ def inbox_items(
                 )
                 for item in items
             ],
+        )
+
+
+def _prepare_inbox_match_retry(db, item: InboxItem) -> ScanItem:
+    if item.status != "unmatched":
+        raise HTTPException(
+            status_code=409,
+            detail=f"Inbox item is {item.status}, not unmatched.",
+        )
+    if not item.sha256:
+        raise HTTPException(
+            status_code=409,
+            detail="Inbox image has no saved analysis. Scan the Inbox again before retrying.",
+        )
+
+    try:
+        inbox_root = settings.inbox_root.resolve(strict=True)
+        path = (inbox_root / PurePosixPath(item.relative_path)).resolve(strict=True)
+        path.relative_to(inbox_root)
+        file_stat = path.stat()
+        if not stat.S_ISREG(file_stat.st_mode):
+            raise OSError("Inbox path is not a regular file")
+    except (OSError, ValueError) as error:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Cannot retry matching because the Inbox file is unavailable: {error}",
+        ) from error
+
+    if (file_stat.st_size, file_stat.st_mtime_ns) != (
+        item.file_size,
+        item.modified_ns,
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="Inbox file changed since analysis. Scan the Inbox again before retrying.",
+        )
+
+    original_match = db.scalar(
+        select(ScanItem)
+        .where(
+            ScanItem.scan_type == "inbox",
+            ScanItem.scan_id == item.scan_id,
+            ScanItem.item_kind == "match",
+            ScanItem.relative_path == item.relative_path,
+        )
+        .with_for_update()
+    )
+    if original_match is None or original_match.status != "complete":
+        raise HTTPException(
+            status_code=409,
+            detail="The original Library matching task is not complete.",
+        )
+    scan_item = db.scalar(
+        select(ScanItem)
+        .where(
+            ScanItem.scan_type == "inbox",
+            ScanItem.scan_id == item.scan_id,
+            ScanItem.item_kind == "match_retry",
+            ScanItem.relative_path == item.relative_path,
+        )
+        .with_for_update()
+    )
+    if scan_item is None:
+        scan_item = ScanItem(
+            scan_type="inbox",
+            scan_id=item.scan_id,
+            item_kind="match_retry",
+            relative_path=item.relative_path,
+            file_path=str(path),
+        )
+        db.add(scan_item)
+        db.flush()
+    elif scan_item.status in {"queued", "processing"}:
+        raise HTTPException(
+            status_code=409,
+            detail="A matching retry for this Inbox item is already queued or processing.",
+        )
+    elif scan_item.status != "complete":
+        raise HTTPException(
+            status_code=409,
+            detail=f"The previous matching retry is {scan_item.status} and cannot be repeated.",
+        )
+    else:
+        scan_item.file_path = str(path)
+
+    scan = db.scalar(
+        select(InboxScan).where(InboxScan.id == item.scan_id).with_for_update()
+    )
+    if scan is None:
+        raise HTTPException(status_code=404, detail="Inbox scan not found")
+    scan.items_total += 1
+    scan_item.status = "queued"
+    scan_item.error = None
+    item.status = "matching"
+    item.error = None
+    db.commit()
+    return scan_item
+
+
+def _enqueue_inbox_match_retry(scan_item: ScanItem) -> None:
+    try:
+        process_inbox_match.apply_async(
+            args=[str(scan_item.id), str(scan_item.scan_id)],
+            task_id=str(scan_item.id),
+            priority=INBOX_MATCH_PRIORITY,
+        )
+    except Exception as error:
+        with SessionLocal() as db:
+            item = db.scalar(
+                select(InboxItem).where(
+                    InboxItem.scan_id == scan_item.scan_id,
+                    InboxItem.relative_path == scan_item.relative_path,
+                )
+            )
+            if item is not None:
+                item.status = "match_failed"
+                item.error = f"Could not enqueue Library match retry: {error}"
+                db.commit()
+        _finish_scan_item(scan_item.id, error)
+        raise
+
+
+@app.post(
+    "/api/inbox/items/{item_id}/retry-match",
+    response_model=InboxMatchRetryResult,
+    status_code=202,
+)
+def retry_inbox_item_match(item_id: UUID) -> InboxMatchRetryResult:
+    with SessionLocal() as db:
+        item = db.scalar(select(InboxItem).where(InboxItem.id == item_id).with_for_update())
+        if item is None:
+            raise HTTPException(status_code=404, detail="Inbox item not found")
+        scan_item = _prepare_inbox_match_retry(db, item)
+        try:
+            _enqueue_inbox_match_retry(scan_item)
+        except Exception as error:
+            raise HTTPException(
+                status_code=503,
+                detail=f"Could not queue matching retry: {error}",
+            ) from error
+        return InboxMatchRetryResult(
+            queued=True,
+            message=f"Matching retry queued for {item.relative_path}.",
+        )
+
+
+@app.post(
+    "/api/inbox/scans/{scan_id}/retry-unmatched",
+    response_model=InboxMatchRetryBatchResult,
+    status_code=202,
+)
+def retry_unmatched_inbox_items(scan_id: UUID) -> InboxMatchRetryBatchResult:
+    with SessionLocal() as db:
+        if db.get(InboxScan, scan_id) is None:
+            raise HTTPException(status_code=404, detail="Inbox scan not found")
+        active_actions = select(InboxFileAction.inbox_item_id).where(
+            InboxFileAction.status.in_(("moving", "trashed", "restoring"))
+        )
+        item_ids = list(
+            db.scalars(
+                select(InboxItem.id)
+                .where(
+                    InboxItem.scan_id == scan_id,
+                    InboxItem.status == "unmatched",
+                    InboxItem.id.not_in(active_actions),
+                )
+                .order_by(InboxItem.relative_path)
+            )
+        )
+
+        queued_items: list[ScanItem] = []
+        errors: list[str] = []
+        skipped = 0
+        for candidate_id in item_ids:
+            item = db.scalar(
+                select(InboxItem)
+                .where(InboxItem.id == candidate_id)
+                .with_for_update()
+            )
+            if item is None or item.status != "unmatched":
+                skipped += 1
+                continue
+            try:
+                queued_items.append(_prepare_inbox_match_retry(db, item))
+            except HTTPException as error:
+                errors.append(f"{item.relative_path}: {error.detail}")
+        queued = 0
+        for scan_item in queued_items:
+            try:
+                _enqueue_inbox_match_retry(scan_item)
+                queued += 1
+            except Exception as error:
+                errors.append(f"{scan_item.relative_path}: Could not queue retry: {error}")
+        return InboxMatchRetryBatchResult(
+            queued=queued,
+            skipped=skipped,
+            errors=errors,
         )
 
 

@@ -275,6 +275,17 @@ class InboxItemResult(BaseModel):
     visual_matches: list[VisualMatchResult]
 
 
+class InboxMatchRetryResult(BaseModel):
+    queued: bool
+    message: str
+
+
+class InboxMatchRetryBatchResult(BaseModel):
+    queued: int
+    skipped: int
+    errors: list[str]
+
+
 class TrashItemResult(BaseModel):
     action_id: UUID
     inbox_item_id: UUID

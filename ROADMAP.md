@@ -115,6 +115,11 @@ This document tracks completed and planned work. Checked items are complete. See
   - Enable Exact and Possible comparison sessions as soon as matching items exist, including while a scan is queued, running, or has failed; sessions review the candidates found so far.
   - Make Unmatched and Damaged counts filter the Inbox grid to matching items, with a clear way to return to all items.
   - Extend the Inbox API status filter to support all four categories, keep live counts and per-scan filtering consistent, test the API filters during active and completed scans, and validate the production UI build.
+- [x] Retry Library matching for unmatched Inbox items:
+  - Add a per-item retry action for unmatched cards and an explicit bulk action when viewing Unmatched; scope bulk retries to the current Inbox scan.
+  - Requeue only matching work, using the stored Inbox analysis and current stored Library fingerprints/index. Do not reanalyze Inbox files, refresh Library fingerprints, or read Library originals.
+  - Make retries durable and idempotent; prevent duplicate queueing for active/queued items, expose queued/processing state, and update the item's final outcome and live counts normally.
+  - Handle unavailable or changed Inbox files and enqueue failures explicitly. Test per-item and bulk eligibility, duplicate requests, retries that find new exact/visual matches or remain unmatched, failures, scan scoping, and UI behavior.
 - [x] Add pagination to the unfiltered Inbox grid:
   - Show Previous/Next controls and the visible item range out of the current scan's total, using the existing page size and stable relative-path ordering.
   - Preserve category filtering and its existing pagination; reset to the first page when changing or clearing a filter or when the active scan changes.

@@ -1098,6 +1098,228 @@ def test_inbox_items_can_page_each_match_status_during_scan(inbox_client) -> Non
     ]
 
 
+def _add_unmatched_match_retry_candidate(db, inbox_root: Path, scan_id, relative_path: str):
+    path = inbox_root / relative_path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"saved inbox analysis")
+    file_stat = path.stat()
+    inbox_item = InboxItem(
+        scan_id=scan_id,
+        relative_path=relative_path,
+        file_name=path.name,
+        file_size=file_stat.st_size,
+        modified_ns=file_stat.st_mtime_ns,
+        sha256="a" * 64,
+        status="unmatched",
+    )
+    scan_item = ScanItem(
+        scan_type="inbox",
+        scan_id=scan_id,
+        item_kind="match",
+        relative_path=relative_path,
+        file_path=str(path),
+        status="complete",
+    )
+    db.add_all([inbox_item, scan_item])
+    return inbox_item, scan_item
+
+
+def test_unmatched_inbox_item_can_retry_matching_against_updated_library_index(
+    inbox_client,
+) -> None:
+    client, test_session, photo_root, inbox_root = inbox_client
+    file_path = inbox_root / "new-match.jpg"
+    file_path.write_bytes(b"saved inbox analysis")
+    file_stat = file_path.stat()
+    sha256 = "a" * 64
+
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        scan = InboxScan(
+            status="completed",
+            traversal_complete=True,
+            items_total=1,
+            items_finished=1,
+        )
+        db.add_all([source, scan])
+        db.flush()
+        photo = Photo(
+            source_id=source.id,
+            file_path=str(photo_root / "new-original.jpg"),
+            file_name="new-original.jpg",
+            availability="available",
+        )
+        db.add(photo)
+        db.flush()
+        db.add_all(
+            [
+                PhotoFingerprint(
+                    photo_id=photo.id,
+                    file_size=123,
+                    modified_ns=456,
+                    sha256=sha256,
+                ),
+                InboxItem(
+                    scan_id=scan.id,
+                    relative_path="new-match.jpg",
+                    file_name="new-match.jpg",
+                    file_size=file_stat.st_size,
+                    modified_ns=file_stat.st_mtime_ns,
+                    sha256=sha256,
+                    status="unmatched",
+                ),
+                ScanItem(
+                    scan_type="inbox",
+                    scan_id=scan.id,
+                    item_kind="match",
+                    relative_path="new-match.jpg",
+                    file_path=str(file_path),
+                    status="complete",
+                ),
+            ]
+        )
+        db.commit()
+        scan_id = scan.id
+        photo_id = photo.id
+        inbox_item_id = db.scalar(
+            select(InboxItem.id).where(InboxItem.relative_path == "new-match.jpg")
+        )
+
+    response = client.post(f"/api/inbox/items/{inbox_item_id}/retry-match")
+
+    assert response.status_code == 202
+    assert response.json()["queued"] is True
+    with test_session() as db:
+        inbox_item = db.get(InboxItem, inbox_item_id)
+        assert inbox_item.status == "exact_duplicate"
+        assert db.scalar(
+            select(InboxMatch).where(
+                InboxMatch.inbox_item_id == inbox_item_id,
+                InboxMatch.photo_id == photo_id,
+            )
+        )
+        scan = db.get(InboxScan, scan_id)
+        assert scan.items_total == 2
+        assert scan.items_finished == 2
+
+    duplicate_response = client.post(f"/api/inbox/items/{inbox_item_id}/retry-match")
+    assert duplicate_response.status_code == 409
+
+
+def test_bulk_unmatched_retry_is_scoped_and_rejects_changed_files(
+    inbox_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, test_session, _photo_root, inbox_root = inbox_client
+    queued = []
+    monkeypatch.setattr(
+        tasks.process_inbox_match,
+        "apply_async",
+        lambda args, task_id=None, **kwargs: queued.append((args, task_id, kwargs)),
+    )
+    with test_session() as db:
+        first_scan = InboxScan(
+            status="completed",
+            traversal_complete=True,
+            items_total=1,
+            items_finished=1,
+        )
+        other_scan = InboxScan(
+            status="completed",
+            traversal_complete=True,
+            items_total=1,
+            items_finished=1,
+        )
+        db.add_all([first_scan, other_scan])
+        db.flush()
+        first_item, first_task = _add_unmatched_match_retry_candidate(
+            db, inbox_root, first_scan.id, "retry.jpg"
+        )
+        changed_item, changed_task = _add_unmatched_match_retry_candidate(
+            db, inbox_root, first_scan.id, "changed.jpg"
+        )
+        other_item, other_task = _add_unmatched_match_retry_candidate(
+            db, inbox_root, other_scan.id, "other.jpg"
+        )
+        changed_path = inbox_root / "changed.jpg"
+        changed_path.write_bytes(b"changed after analysis")
+        db.commit()
+        scan_id = first_scan.id
+        first_item_id = first_item.id
+        other_item_id = other_item.id
+
+    response = client.post(f"/api/inbox/scans/{scan_id}/retry-unmatched")
+
+    assert response.status_code == 202
+    result = response.json()
+    assert result["queued"] == 1
+    assert result["skipped"] == 0
+    assert len(result["errors"]) == 1
+    assert "changed.jpg" in result["errors"][0]
+    assert len(queued) == 1
+    assert queued[0][0][1] == str(scan_id)
+    with test_session() as db:
+        assert db.get(InboxItem, first_item_id).status == "matching"
+        assert db.get(InboxItem, changed_item.id).status == "unmatched"
+        assert db.get(InboxItem, other_item_id).status == "unmatched"
+        retry_task = db.scalar(
+            select(ScanItem).where(
+                ScanItem.scan_id == scan_id,
+                ScanItem.item_kind == "match_retry",
+                ScanItem.relative_path == "retry.jpg",
+            )
+        )
+        assert retry_task is not None
+        assert queued[0][0][0] == str(retry_task.id)
+        assert retry_task.status == "queued"
+        assert db.get(ScanItem, first_task.id).status == "complete"
+        assert db.get(ScanItem, changed_task.id).status == "complete"
+        assert db.get(ScanItem, other_task.id).status == "complete"
+
+
+def test_inbox_match_retry_enqueue_failure_is_visible(inbox_client, monkeypatch) -> None:
+    client, test_session, _photo_root, inbox_root = inbox_client
+
+    def fail_enqueue(*_args, **_kwargs):
+        raise RuntimeError("broker unavailable")
+
+    monkeypatch.setattr(tasks.process_inbox_match, "apply_async", fail_enqueue)
+    with test_session() as db:
+        scan = InboxScan(
+            status="completed",
+            traversal_complete=True,
+            items_total=1,
+            items_finished=1,
+        )
+        db.add(scan)
+        db.flush()
+        item, scan_item = _add_unmatched_match_retry_candidate(
+            db, inbox_root, scan.id, "retry-failure.jpg"
+        )
+        db.commit()
+        item_id = item.id
+        scan_item_id = scan_item.id
+
+    response = client.post(f"/api/inbox/items/{item_id}/retry-match")
+
+    assert response.status_code == 503
+    assert "broker unavailable" in response.json()["detail"]
+    with test_session() as db:
+        assert db.get(InboxItem, item_id).status == "match_failed"
+        assert db.get(ScanItem, scan_item_id).status == "complete"
+        retry_task = db.scalar(
+            select(ScanItem).where(
+                ScanItem.scan_id == db.get(ScanItem, scan_item_id).scan_id,
+                ScanItem.item_kind == "match_retry",
+            )
+        )
+        assert retry_task is not None
+        assert retry_task.status == "failed"
+        scan = db.get(InboxScan, retry_task.scan_id)
+        assert scan.items_total == 2
+        assert scan.items_finished == 2
+        assert scan.items_failed == 1
+
+
 def test_inbox_api_reports_photos_awaiting_match(inbox_client) -> None:
     client, test_session, _, inbox_root = inbox_client
     for file_name in (
@@ -1432,6 +1654,14 @@ def test_pending_work_counts_ignore_queued_items_from_failed_scans(
                     file_path="/inbox/active.jpg",
                     status="queued",
                 ),
+                ScanItem(
+                    scan_type="inbox",
+                    scan_id=active_scan.id,
+                    item_kind="match_retry",
+                    relative_path="retry.jpg",
+                    file_path="/inbox/retry.jpg",
+                    status="queued",
+                ),
             ]
         )
         db.commit()
@@ -1453,6 +1683,16 @@ def test_pending_work_counts_ignore_queued_items_from_failed_scans(
         db.commit()
 
     assert tasks._pending_work_counts() == (False, True, True)
+
+    with test_session() as db:
+        db.get(InboxScan, failed_scan_id).status = "failed"
+        active_scan = db.scalar(
+            select(InboxScan).where(InboxScan.status == "scanning")
+        )
+        active_scan.status = "completed"
+        db.commit()
+
+    assert tasks._pending_work_counts() == (False, True, False)
 
 
 def test_worker_allocator_prefers_matching_for_one_slot() -> None:

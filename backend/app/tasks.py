@@ -224,6 +224,15 @@ def _pending_work_counts() -> tuple[bool, bool, bool]:
                     InboxScan.status.in_(("queued", "scanning")),
                 )
             )
+            or db.scalar(
+                select(func.count())
+                .select_from(ScanItem)
+                .where(
+                    ScanItem.scan_type == "inbox",
+                    ScanItem.item_kind == "match_retry",
+                    ScanItem.status == "queued",
+                )
+            )
         )
         processing_pending = bool(
             db.scalar(
@@ -243,6 +252,7 @@ def _pending_work_counts() -> tuple[bool, bool, bool]:
                 .where(
                     ScanItem.scan_type == "inbox",
                     ScanItem.item_kind != "match",
+                    ScanItem.item_kind != "match_retry",
                     ScanItem.status == "queued",
                     InboxScan.status.in_(("queued", "scanning")),
                 )
