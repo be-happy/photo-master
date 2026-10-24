@@ -935,25 +935,36 @@ def library_source_inventory(
     with SessionLocal() as db:
         source = db.scalar(select(Source).where(Source.root_path == str(root)))
         exclusion_patterns = _get_exclusion_patterns(db)
-        if source is None:
-            photos = []
-            unsupported = []
-        else:
-            photos = db.execute(
-                select(Photo, PhotoFingerprint)
-                .outerjoin(PhotoFingerprint, PhotoFingerprint.photo_id == Photo.id)
-                .where(
-                    Photo.source_id == source.id,
-                    func.substr(Photo.file_path, 1, len(file_path_prefix))
-                    == file_path_prefix,
-                )
-            ).all()
-            unsupported = db.scalars(
-                select(UnsupportedFile).where(
-                    UnsupportedFile.location == "library",
-                    UnsupportedFile.relative_path.startswith(folder_prefix),
-                )
-            ).all()
+        source_id = source.id if source else None
+        source_status = source.status if source else "not_scanned"
+        last_scan_at = source.last_scan_at if source else None
+
+    def stream_rows(statement, *, scalars: bool = False):
+        with SessionLocal() as db:
+            statement = statement.execution_options(yield_per=1000)
+            result = db.scalars(statement) if scalars else db.execute(statement)
+            yield from result
+
+    if source_id is None:
+        photos = ()
+        unsupported = ()
+    else:
+        photos = stream_rows(
+            select(Photo, PhotoFingerprint)
+            .outerjoin(PhotoFingerprint, PhotoFingerprint.photo_id == Photo.id)
+            .where(
+                Photo.source_id == source_id,
+                func.substr(Photo.file_path, 1, len(file_path_prefix))
+                == file_path_prefix,
+            )
+        )
+        unsupported = stream_rows(
+            select(UnsupportedFile).where(
+                UnsupportedFile.location == "library",
+                UnsupportedFile.relative_path.startswith(folder_prefix),
+            ),
+            scalars=True,
+        )
 
     folders: dict[str, str] = {}
     folder_counts: dict[str, dict[str, int]] = {}
@@ -1118,8 +1129,8 @@ def library_source_inventory(
     files.sort(key=lambda item: (item.relative_path.casefold(), item.kind))
     return LibrarySourceInventory(
         root=str(root),
-        source_status=source.status if source else "not_scanned",
-        last_scan_at=source.last_scan_at if source else None,
+        source_status=source_status,
+        last_scan_at=last_scan_at,
         folder=normalized_folder,
         folder_available=folder_available,
         folder_is_new=folder_is_new,
