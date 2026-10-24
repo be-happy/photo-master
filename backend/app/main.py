@@ -950,7 +950,27 @@ def library_source_inventory(
         unsupported = ()
     else:
         photos = stream_rows(
-            select(Photo, PhotoFingerprint)
+            select(
+                Photo.id,
+                Photo.file_path,
+                Photo.processing_status,
+                Photo.file_name,
+                Photo.file_size,
+                Photo.modified_at,
+                Photo.availability,
+                Photo.processing_error,
+                Photo.captured_at,
+                Photo.camera_make,
+                Photo.camera_model,
+                Photo.lens_model,
+                Photo.width,
+                Photo.height,
+                Photo.latitude,
+                Photo.longitude,
+                PhotoFingerprint.sha256,
+                PhotoFingerprint.visual_hash,
+                PhotoFingerprint.visual_color_hash,
+            )
             .outerjoin(PhotoFingerprint, PhotoFingerprint.photo_id == Photo.id)
             .where(
                 Photo.source_id == source_id,
@@ -975,24 +995,20 @@ def library_source_inventory(
         "visual_fingerprint_missing": 0,
     }
     files: list[LibrarySourceFile] = []
-    for photo, fingerprint in photos:
-        relative_path = _relative_catalog_path(photo.file_path, root)
+    for row in photos:
+        relative_path = _relative_catalog_path(row.file_path, root)
         if relative_path is None or not relative_path.startswith(folder_prefix):
             continue
         remainder = relative_path[len(folder_prefix) :]
         preview_available = library_preview_path(
-            settings.preview_root, photo.id
+            settings.preview_root, row.id
         ).is_file()
         photo_counts = {
-            "processing_incomplete": int(photo.processing_status != "complete"),
+            "processing_incomplete": int(row.processing_status != "complete"),
             "preview_unavailable": int(not preview_available),
-            "exact_fingerprint_missing": int(
-                not fingerprint or not fingerprint.sha256
-            ),
+            "exact_fingerprint_missing": int(not row.sha256),
             "visual_fingerprint_missing": int(
-                not fingerprint
-                or not fingerprint.visual_hash
-                or not fingerprint.visual_color_hash
+                not row.visual_hash or not row.visual_color_hash
             ),
         }
         for key, value in photo_counts.items():
@@ -1027,28 +1043,26 @@ def library_source_inventory(
             LibrarySourceFile(
                 kind="photo",
                 relative_path=relative_path,
-                file_name=photo.file_name,
-                file_size=photo.file_size,
-                modified_at=photo.modified_at,
+                file_name=row.file_name,
+                file_size=row.file_size,
+                modified_at=row.modified_at,
                 extension=Path(relative_path).suffix.lower() or None,
-                photo_id=photo.id,
-                availability=photo.availability,
-                processing_status=photo.processing_status,
-                processing_error=photo.processing_error,
-                captured_at=photo.captured_at,
-                camera_make=photo.camera_make,
-                camera_model=photo.camera_model,
-                lens_model=photo.lens_model,
-                width=photo.width,
-                height=photo.height,
-                latitude=photo.latitude,
-                longitude=photo.longitude,
+                photo_id=row.id,
+                availability=row.availability,
+                processing_status=row.processing_status,
+                processing_error=row.processing_error,
+                captured_at=row.captured_at,
+                camera_make=row.camera_make,
+                camera_model=row.camera_model,
+                lens_model=row.lens_model,
+                width=row.width,
+                height=row.height,
+                latitude=row.latitude,
+                longitude=row.longitude,
                 preview_available=preview_available,
-                exact_fingerprint_available=bool(fingerprint and fingerprint.sha256),
+                exact_fingerprint_available=bool(row.sha256),
                 visual_fingerprint_available=bool(
-                    fingerprint
-                    and fingerprint.visual_hash
-                    and fingerprint.visual_color_hash
+                    row.visual_hash and row.visual_color_hash
                 ),
             )
         )
