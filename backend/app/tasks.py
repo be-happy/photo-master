@@ -46,6 +46,7 @@ from app.models import (
     utc_now,
 )
 from app.previews import inbox_preview_path, library_preview_path
+from app.source_inventory_cache import invalidate_source_inventory_summary
 from app.processing import (
     SUPPORTED_EXTENSIONS,
     analyze_photo,
@@ -1415,6 +1416,7 @@ def _finalize_library_scan(scan_id: UUID) -> None:
             source.status = "error"
             scan.finished_at = utc_now()
             db.commit()
+            invalidate_source_inventory_summary(control_redis)
             return
         root = settings.photo_root.resolve()
         patterns = _scan_exclusion_patterns(db, "library", scan_id)
@@ -1496,6 +1498,7 @@ def _finalize_library_scan(scan_id: UUID) -> None:
         if scan.status in {"failed", "completed", "partial"}:
             scan.finished_at = utc_now()
         db.commit()
+        invalidate_source_inventory_summary(control_redis)
 
 
 def _finalize_inbox_scan(scan_id: UUID) -> None:
@@ -1801,6 +1804,7 @@ def scan_library(self, scan_id: str, source_id: str) -> None:
                 source.status = "error"
             db.commit()
             _finalize_library_scan(scan_uuid)
+            invalidate_source_inventory_summary(control_redis)
     except OSError as error:
         with SessionLocal() as db:
             scan = db.get(Scan, scan_uuid)
@@ -1811,6 +1815,7 @@ def scan_library(self, scan_id: str, source_id: str) -> None:
                 scan.error = f"Folder scan was incomplete; missing-file reconciliation was skipped: {error}"
                 scan.finished_at = utc_now()
                 db.commit()
+        invalidate_source_inventory_summary(control_redis)
     except Exception as error:
         with SessionLocal() as db:
             scan = db.get(Scan, scan_uuid)
@@ -1819,6 +1824,7 @@ def scan_library(self, scan_id: str, source_id: str) -> None:
                 scan.error = truncate_error_message(str(error))
                 scan.finished_at = utc_now()
                 db.commit()
+        invalidate_source_inventory_summary(control_redis)
         raise
 
 
@@ -2462,7 +2468,12 @@ def process_photo(self, job_id: str) -> None:
                 db.execute(
                     update(Scan).where(Scan.id == scan_id).values(finished_at=utc_now())
                 )
+                invalidate_summary = True
+            else:
+                invalidate_summary = False
             db.commit()
+        if invalidate_summary:
+            invalidate_source_inventory_summary(control_redis)
         raise
 
     _set_active_task_stage(job_id, self, "Saving catalog details")
@@ -2521,4 +2532,9 @@ def process_photo(self, job_id: str) -> None:
                 else "completed"
             )
             scan.finished_at = utc_now()
+            invalidate_summary = True
+        else:
+            invalidate_summary = False
         db.commit()
+    if invalidate_summary:
+        invalidate_source_inventory_summary(control_redis)

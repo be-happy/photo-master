@@ -13,7 +13,7 @@ from uuid import UUID
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse
 from redis import Redis
-from sqlalchemy import and_, case, delete, func, not_, or_, select, update
+from sqlalchemy import and_, case, delete, func, literal, not_, or_, select, union_all, update
 
 from app.config import get_settings
 from app.db import SessionLocal, init_db
@@ -36,6 +36,11 @@ from app.models import (
     utc_now,
 )
 from app.previews import inbox_preview_path, library_preview_path, migrate_flat_previews
+from app.source_inventory_cache import (
+    get_source_inventory_summary,
+    invalidate_source_inventory_summary,
+    set_source_inventory_summary,
+)
 from app.schemas import (
     DamagedTrashFileResult,
     DamagedTrashResult,
@@ -919,6 +924,84 @@ def library_status() -> dict[str, str | None]:
         }
 
 
+def _library_source_summary(source_id: UUID, root: Path) -> dict:
+    cached = get_source_inventory_summary(control_redis, str(source_id))
+    if cached is not None:
+        return cached
+
+    folder_counts: dict[str, dict[str, int]] = {}
+    folders: dict[str, str] = {}
+    source_counts = {
+        "processing_incomplete": 0,
+        "preview_unavailable": 0,
+        "exact_fingerprint_missing": 0,
+        "visual_fingerprint_missing": 0,
+    }
+    root_prefix = f"{root.as_posix().rstrip('/')}/"
+    with SessionLocal() as db:
+        photos = db.execute(
+            select(
+                Photo.id,
+                Photo.file_path,
+                Photo.processing_status,
+                PhotoFingerprint.sha256,
+                PhotoFingerprint.visual_hash,
+                PhotoFingerprint.visual_color_hash,
+            )
+            .outerjoin(PhotoFingerprint, PhotoFingerprint.photo_id == Photo.id)
+            .where(
+                Photo.source_id == source_id,
+                func.substr(Photo.file_path, 1, len(root_prefix)) == root_prefix,
+            )
+            .execution_options(yield_per=1000)
+        )
+        for row in photos:
+            relative_path = _relative_catalog_path(row.file_path, root)
+            if relative_path is None:
+                continue
+            preview_available = library_preview_path(
+                settings.preview_root, row.id
+            ).is_file()
+            photo_counts = {
+                "processing_incomplete": int(row.processing_status != "complete"),
+                "preview_unavailable": int(not preview_available),
+                "exact_fingerprint_missing": int(not row.sha256),
+                "visual_fingerprint_missing": int(
+                    not row.visual_hash or not row.visual_color_hash
+                ),
+            }
+            for key, value in photo_counts.items():
+                source_counts[key] += value
+            folder_parts = relative_path.split("/")[:-1]
+            for index in range(1, len(folder_parts) + 1):
+                folder_path = "/".join(folder_parts[:index])
+                folders.setdefault(folder_path, folder_parts[index - 1])
+                counts = folder_counts.setdefault(
+                    folder_path, {key: 0 for key in source_counts}
+                )
+                for key, value in photo_counts.items():
+                    counts[key] += value
+
+        unsupported_paths = db.scalars(
+            select(UnsupportedFile.relative_path).where(
+                UnsupportedFile.location == "library"
+            )
+        ).yield_per(1000)
+        for relative_path in unsupported_paths:
+            folder_parts = relative_path.split("/")[:-1]
+            for index in range(1, len(folder_parts) + 1):
+                folder_path = "/".join(folder_parts[:index])
+                folders.setdefault(folder_path, folder_parts[index - 1])
+
+    summary = {
+        "source_counts": source_counts,
+        "folder_counts": folder_counts,
+        "folders": folders,
+    }
+    set_source_inventory_summary(control_redis, str(source_id), summary)
+    return summary
+
+
 @app.get("/api/library/source", response_model=LibrarySourceInventory)
 def library_source_inventory(
     folder: str = Query(default=""),
@@ -944,158 +1027,169 @@ def library_source_inventory(
         source_status = source.status if source else "not_scanned"
         last_scan_at = source.last_scan_at if source else None
 
-    def stream_rows(statement, *, scalars: bool = False):
-        with SessionLocal() as db:
-            statement = statement.execution_options(yield_per=1000)
-            result = db.scalars(statement) if scalars else db.execute(statement)
-            yield from result
-
     if source_id is None:
-        photos = ()
-        unsupported = ()
-    else:
-        photos = stream_rows(
-            select(
-                Photo.id,
-                Photo.file_path,
-                Photo.processing_status,
-                Photo.file_name,
-                Photo.file_size,
-                Photo.modified_at,
-                Photo.availability,
-                Photo.processing_error,
-                Photo.captured_at,
-                Photo.camera_make,
-                Photo.camera_model,
-                Photo.lens_model,
-                Photo.width,
-                Photo.height,
-                Photo.latitude,
-                Photo.longitude,
-                PhotoFingerprint.sha256,
-                PhotoFingerprint.visual_hash,
-                PhotoFingerprint.visual_color_hash,
-            )
-            .outerjoin(PhotoFingerprint, PhotoFingerprint.photo_id == Photo.id)
-            .where(
-                Photo.source_id == source_id,
-                func.substr(Photo.file_path, 1, len(file_path_prefix))
-                == file_path_prefix,
-            )
-        )
-        unsupported = stream_rows(
-            select(UnsupportedFile).where(
-                UnsupportedFile.location == "library",
-                UnsupportedFile.relative_path.startswith(folder_prefix),
-            ),
-            scalars=True,
-        )
-
-    folders: dict[str, str] = {}
-    folder_counts: dict[str, dict[str, int]] = {}
-    current_counts = {
-        "processing_incomplete": 0,
-        "preview_unavailable": 0,
-        "exact_fingerprint_missing": 0,
-        "visual_fingerprint_missing": 0,
-    }
-    files: list[LibrarySourceFile] = []
-    for row in photos:
-        relative_path = _relative_catalog_path(row.file_path, root)
-        if relative_path is None or not relative_path.startswith(folder_prefix):
-            continue
-        remainder = relative_path[len(folder_prefix) :]
-        preview_available = library_preview_path(
-            settings.preview_root, row.id
-        ).is_file()
-        photo_counts = {
-            "processing_incomplete": int(row.processing_status != "complete"),
-            "preview_unavailable": int(not preview_available),
-            "exact_fingerprint_missing": int(not row.sha256),
-            "visual_fingerprint_missing": int(
-                not row.visual_hash or not row.visual_color_hash
-            ),
+        summary = {
+            "source_counts": {
+                "processing_incomplete": 0,
+                "preview_unavailable": 0,
+                "exact_fingerprint_missing": 0,
+                "visual_fingerprint_missing": 0,
+            },
+            "folder_counts": {},
+            "folders": {},
         }
-        for key, value in photo_counts.items():
-            current_counts[key] += value
-        folder_parts = relative_path.split("/")[:-1]
-        for index in range(1, len(folder_parts) + 1):
-            folder_path = "/".join(folder_parts[:index])
-            if normalized_folder and not _path_is_in_library_scope(
-                folder_path, normalized_folder
-            ):
-                continue
-            counts = folder_counts.setdefault(
-                folder_path,
-                {
-                    "processing_incomplete": 0,
-                    "preview_unavailable": 0,
-                    "exact_fingerprint_missing": 0,
-                    "visual_fingerprint_missing": 0,
-                },
-            )
-            for key, value in photo_counts.items():
-                counts[key] += value
-        if "/" in remainder:
-            name = remainder.split("/", 1)[0]
-            child_path = f"{folder_prefix}{name}".rstrip("/")
-            if not normalized_folder or folder_available:
-                folders[child_path] = name
-            continue
-        if not folder_available:
-            continue
-        files.append(
-            LibrarySourceFile(
-                kind="photo",
-                relative_path=relative_path,
-                file_name=row.file_name,
-                file_size=row.file_size,
-                modified_at=row.modified_at,
-                extension=Path(relative_path).suffix.lower() or None,
-                photo_id=row.id,
-                availability=row.availability,
-                processing_status=row.processing_status,
-                processing_error=row.processing_error,
-                captured_at=row.captured_at,
-                camera_make=row.camera_make,
-                camera_model=row.camera_model,
-                lens_model=row.lens_model,
-                width=row.width,
-                height=row.height,
-                latitude=row.latitude,
-                longitude=row.longitude,
-                preview_available=preview_available,
-                exact_fingerprint_available=bool(row.sha256),
-                visual_fingerprint_available=bool(
-                    row.visual_hash and row.visual_color_hash
-                ),
-            )
+    else:
+        summary = _library_source_summary(source_id, root)
+
+    folders = {
+        folder_path: name
+        for folder_path, name in summary["folders"].items()
+        if folder_available
+        and folder_path.startswith(folder_prefix)
+        and "/" not in folder_path[len(folder_prefix) :]
+    }
+    folder_counts: dict[str, dict[str, int]] = summary["folder_counts"]
+    current_counts = (
+        summary["source_counts"]
+        if not normalized_folder
+        else folder_counts.get(
+            normalized_folder,
+            {
+                "processing_incomplete": 0,
+                "preview_unavailable": 0,
+                "exact_fingerprint_missing": 0,
+                "visual_fingerprint_missing": 0,
+            },
         )
-    for item in unsupported:
-        relative_path = item.relative_path
-        if not relative_path.startswith(folder_prefix):
-            continue
-        remainder = relative_path[len(folder_prefix) :]
-        if "/" in remainder:
-            name = remainder.split("/", 1)[0]
-            child_path = f"{folder_prefix}{name}".rstrip("/")
-            if not normalized_folder or folder_available:
-                folders[child_path] = name
-            continue
-        if not folder_available:
-            continue
-        files.append(
-            LibrarySourceFile(
-                kind="unsupported",
-                relative_path=relative_path,
-                file_name=Path(relative_path).name,
-                file_size=item.file_size,
-                modified_at=datetime.fromtimestamp(
-                    item.modified_ns / 1_000_000_000, timezone.utc
-                ),
-                extension=item.extension,
-            )
+    )
+    files: list[LibrarySourceFile] = []
+    total = 0
+    if source_id is not None and folder_available:
+        photo_relative_path = func.substr(
+            Photo.file_path, len(root.as_posix()) + 2
         )
+        photo_remainder = func.substr(
+            Photo.file_path, len(file_path_prefix) + 1
+        )
+        photo_filters = (
+            Photo.source_id == source_id,
+            func.substr(Photo.file_path, 1, len(file_path_prefix))
+            == file_path_prefix,
+            photo_remainder.not_like("%/%"),
+        )
+        unsupported_remainder = func.substr(
+            UnsupportedFile.relative_path, len(folder_prefix) + 1
+        )
+        unsupported_filters = (
+            UnsupportedFile.location == "library",
+            func.substr(
+                UnsupportedFile.relative_path, 1, len(folder_prefix)
+            )
+            == folder_prefix,
+            unsupported_remainder.not_like("%/%"),
+        )
+        with SessionLocal() as db:
+            total = (
+                db.scalar(select(func.count()).select_from(Photo).where(*photo_filters))
+                or 0
+            ) + (
+                db.scalar(
+                    select(func.count())
+                    .select_from(UnsupportedFile)
+                    .where(*unsupported_filters)
+                )
+                or 0
+            )
+            page_keys = union_all(
+                select(
+                    literal("photo").label("kind"),
+                    Photo.id.label("record_id"),
+                    photo_relative_path.label("relative_path"),
+                ).where(*photo_filters),
+                select(
+                    literal("unsupported").label("kind"),
+                    UnsupportedFile.id.label("record_id"),
+                    UnsupportedFile.relative_path.label("relative_path"),
+                ).where(*unsupported_filters),
+            ).subquery()
+            page = db.execute(
+                select(page_keys.c.kind, page_keys.c.record_id, page_keys.c.relative_path)
+                .order_by(func.lower(page_keys.c.relative_path), page_keys.c.kind)
+                .offset(offset)
+                .limit(limit)
+            ).all()
+            photo_ids = [record_id for kind, record_id, _ in page if kind == "photo"]
+            unsupported_ids = [
+                record_id for kind, record_id, _ in page if kind == "unsupported"
+            ]
+            photos_by_id = {
+                photo.id: (photo, fingerprint)
+                for photo, fingerprint in db.execute(
+                    select(Photo, PhotoFingerprint)
+                    .outerjoin(PhotoFingerprint, PhotoFingerprint.photo_id == Photo.id)
+                    .where(Photo.id.in_(photo_ids))
+                )
+            } if photo_ids else {}
+            unsupported_by_id = {
+                item.id: item
+                for item in db.scalars(
+                    select(UnsupportedFile).where(
+                        UnsupportedFile.id.in_(unsupported_ids)
+                    )
+                )
+            } if unsupported_ids else {}
+
+        for kind, record_id, relative_path in page:
+            if kind == "photo":
+                photo, fingerprint = photos_by_id[record_id]
+                preview_available = library_preview_path(
+                    settings.preview_root, photo.id
+                ).is_file()
+                files.append(
+                    LibrarySourceFile(
+                        kind="photo",
+                        relative_path=relative_path,
+                        file_name=photo.file_name,
+                        file_size=photo.file_size,
+                        modified_at=photo.modified_at,
+                        extension=Path(relative_path).suffix.lower() or None,
+                        photo_id=photo.id,
+                        availability=photo.availability,
+                        processing_status=photo.processing_status,
+                        processing_error=photo.processing_error,
+                        captured_at=photo.captured_at,
+                        camera_make=photo.camera_make,
+                        camera_model=photo.camera_model,
+                        lens_model=photo.lens_model,
+                        width=photo.width,
+                        height=photo.height,
+                        latitude=photo.latitude,
+                        longitude=photo.longitude,
+                        preview_available=preview_available,
+                        exact_fingerprint_available=bool(
+                            fingerprint and fingerprint.sha256
+                        ),
+                        visual_fingerprint_available=bool(
+                            fingerprint
+                            and fingerprint.visual_hash
+                            and fingerprint.visual_color_hash
+                        ),
+                    )
+                )
+            else:
+                item = unsupported_by_id[record_id]
+                files.append(
+                    LibrarySourceFile(
+                        kind="unsupported",
+                        relative_path=relative_path,
+                        file_name=Path(relative_path).name,
+                        file_size=item.file_size,
+                        modified_at=datetime.fromtimestamp(
+                            item.modified_ns / 1_000_000_000, timezone.utc
+                        ),
+                        extension=item.extension,
+                    )
+                )
 
     saved_folder_paths = set(folders)
     folder_is_new = bool(
@@ -1145,7 +1239,6 @@ def library_source_inventory(
         except OSError:
             pass
 
-    files.sort(key=lambda item: (item.relative_path.casefold(), item.kind))
     return LibrarySourceInventory(
         root=str(root),
         source_status=source_status,
@@ -1179,10 +1272,10 @@ def library_source_inventory(
                 folders.items(), key=lambda item: item[1].casefold()
             )
         ],
-        total=len(files),
+        total=total,
         offset=offset,
         limit=limit,
-        files=files[offset : offset + limit],
+        files=files,
     )
 
 
@@ -2315,6 +2408,9 @@ def retry_library_preview_issues() -> PreviewRetryResult:
                 continue
             queued += 1
 
+    if enqueue:
+        invalidate_source_inventory_summary(control_redis)
+
     return PreviewRetryResult(
         queued=queued,
         skipped_unavailable=skipped_unavailable,
@@ -2505,6 +2601,8 @@ def recover_processing_photo_jobs() -> PhotoJobRecoveryResult:
             if scan is not None:
                 scan.jobs_finished += count
         db.commit()
+        if candidate_jobs:
+            invalidate_source_inventory_summary(control_redis)
 
         for job, photo, scan in queued_jobs:
             try:
@@ -2825,6 +2923,7 @@ def rescan_photo(photo_id: UUID) -> ScanResult:
         )
         db.commit()
         db.refresh(scan)
+        invalidate_source_inventory_summary(control_redis)
         try:
             process_photo.apply_async(args=[str(job.id)], task_id=str(job.id))
         except Exception as error:

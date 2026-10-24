@@ -99,7 +99,14 @@ def inbox_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(
         tasks,
         "control_redis",
-        type("IdleControlRedis", (), {"get": lambda self, _key: None})(),
+        type(
+            "IdleControlRedis",
+            (),
+            {
+                "get": lambda self, _key: None,
+                "delete": lambda self, _key: 0,
+            },
+        )(),
     )
     photo_root = tmp_path / "photos"
     inbox_root = tmp_path / "inbox"

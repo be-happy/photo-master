@@ -549,6 +549,9 @@ def test_library_preview_issues_reports_retry_state_and_paginates(
                 return {"task_name": "app.process_photo", "task_id": active_job_id}
             return {}
 
+        def delete(self, _key):
+            return 0
+
     monkeypatch.setattr(main, "control_redis", ActiveTaskRedis())
 
     response = client.get("/api/reports/library/preview-issues?limit=2&offset=0")
@@ -569,6 +572,57 @@ def test_library_preview_issues_reports_retry_state_and_paginates(
         "queued",
         "ready",
     ]
+
+
+def test_photo_rescan_invalidates_source_summary(
+    test_client, monkeypatch, tmp_path
+) -> None:
+    client, test_session = test_client
+    photo_root = tmp_path / "photos"
+    photo_root.mkdir()
+    photo_path = photo_root / "photo.jpg"
+    photo_path.write_bytes(b"original")
+    monkeypatch.setattr(main.settings, "photo_root", photo_root)
+
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        db.add(source)
+        db.flush()
+        photo = Photo(
+            source_id=source.id,
+            file_path=str(photo_path),
+            file_name=photo_path.name,
+            processing_status="failed",
+        )
+        db.add(photo)
+        db.commit()
+        photo_id = photo.id
+
+    invalidations = []
+    monkeypatch.setattr(
+        main,
+        "invalidate_source_inventory_summary",
+        lambda redis: invalidations.append(redis),
+    )
+    class EmptyWorkerRedis:
+        def scan_iter(self, _pattern):
+            return []
+
+        def hgetall(self, _key):
+            return {}
+
+        def get(self, _key):
+            return None
+
+    monkeypatch.setattr(main, "control_redis", EmptyWorkerRedis())
+    monkeypatch.setattr(
+        main.process_photo, "apply_async", lambda *_args, **_kwargs: None
+    )
+
+    response = client.post(f"/api/photos/{photo_id}/rescan")
+
+    assert response.status_code == 202
+    assert invalidations == [main.control_redis]
 
 
 def test_bulk_preview_retry_queues_accessible_issues_and_skips_active_or_missing(
@@ -669,8 +723,17 @@ def test_bulk_preview_retry_queues_accessible_issues_and_skips_active_or_missing
                 return {"task_name": "app.process_photo", "task_id": active_job_id}
             return {}
 
+        def delete(self, _key):
+            return 0
+
     enqueued = []
     monkeypatch.setattr(main, "control_redis", ActiveTaskRedis())
+    invalidations = []
+    monkeypatch.setattr(
+        main,
+        "invalidate_source_inventory_summary",
+        lambda redis: invalidations.append(redis),
+    )
     monkeypatch.setattr(
         main.process_photo,
         "apply_async",
@@ -687,6 +750,7 @@ def test_bulk_preview_retry_queues_accessible_issues_and_skips_active_or_missing
     assert result["enqueue_errors"] == []
     assert len(result["scan_ids"]) == 1
     assert len(enqueued) == 3
+    assert invalidations == [main.control_redis]
     with test_session() as db:
         assert db.get(Photo, failed_id).processing_status == "queued"
         assert db.get(Photo, stuck_id).processing_status == "queued"
@@ -730,6 +794,9 @@ def test_bulk_preview_retry_surfaces_enqueue_errors(
 
         def hgetall(self, _key):
             return {}
+
+        def delete(self, _key):
+            return 0
 
     def fail_enqueue(*_args, **_kwargs):
         raise OSError("broker unavailable")
@@ -880,8 +947,17 @@ def test_recover_processing_jobs_reuses_verified_results_and_queues_incomplete(
                 return {"task_name": "app.process_photo", "task_id": active_job_id}
             return {}
 
+        def delete(self, _key):
+            return 0
+
     enqueued = []
     monkeypatch.setattr(main, "control_redis", ActiveTaskRedis())
+    invalidations = []
+    monkeypatch.setattr(
+        main,
+        "invalidate_source_inventory_summary",
+        lambda redis: invalidations.append(redis),
+    )
     monkeypatch.setattr(
         main.process_photo,
         "apply_async",
@@ -900,6 +976,7 @@ def test_recover_processing_jobs_reuses_verified_results_and_queues_incomplete(
     assert len(result["scan_ids"]) == 1
     assert result["enqueue_errors"] == []
     assert len(enqueued) == 1
+    assert invalidations == [main.control_redis]
 
     with test_session() as db:
         assert [db.get(PhotoJob, job_id).status for job_id in verified_job_ids] == [
@@ -976,6 +1053,9 @@ def test_recover_processing_jobs_reports_enqueue_failures(
 
         def hgetall(self, _key):
             return {}
+
+        def delete(self, _key):
+            return 0
 
     def fail_enqueue(*_args, **_kwargs):
         raise OSError("broker unavailable")

@@ -549,6 +549,133 @@ def test_library_source_inventory_lists_folders_and_saved_file_details(
     assert photo_result["visual_fingerprint_available"] is True
 
 
+def test_source_summary_cache_skips_repeated_catalog_and_preview_checks(
+    exclusion_app, monkeypatch
+) -> None:
+    client, test_session, photo_root = exclusion_app
+    photo_path = photo_root / "album" / "photo.jpg"
+    photo_path.parent.mkdir()
+    photo_path.write_bytes(b"cataloged")
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        db.add(source)
+        db.flush()
+        photo = Photo(
+            source_id=source.id,
+            file_path=str(photo_path),
+            file_name=photo_path.name,
+            processing_status="failed",
+        )
+        db.add(photo)
+        db.commit()
+        photo_id = photo.id
+
+    checked_photo_ids = []
+    original_preview_path = main.library_preview_path
+
+    def track_preview_check(preview_root, checked_photo_id):
+        checked_photo_ids.append(checked_photo_id)
+        return original_preview_path(preview_root, checked_photo_id)
+
+    monkeypatch.setattr(main, "library_preview_path", track_preview_check)
+
+    first_result = client.get("/api/library/source").json()
+    second_result = client.get("/api/library/source").json()
+    assert first_result["counts"] == second_result["counts"]
+    assert first_result["folders"] == second_result["folders"]
+    assert checked_photo_ids == [photo_id]
+
+    main.invalidate_source_inventory_summary(main.control_redis)
+    refreshed_result = client.get("/api/library/source").json()
+
+    assert refreshed_result["counts"] == first_result["counts"]
+    assert checked_photo_ids == [photo_id, photo_id]
+
+
+def test_finalized_library_scan_invalidates_source_summary(
+    exclusion_app, monkeypatch
+) -> None:
+    _, test_session, photo_root = exclusion_app
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        db.add(source)
+        db.flush()
+        scan = Scan(
+            source_id=source.id,
+            status="scanning",
+            traversal_complete=True,
+        )
+        db.add(scan)
+        db.commit()
+        scan_id = scan.id
+
+    invalidations = []
+    monkeypatch.setattr(
+        tasks,
+        "invalidate_source_inventory_summary",
+        lambda redis: invalidations.append(redis),
+    )
+
+    tasks._finalize_library_scan(scan_id)
+
+    with test_session() as db:
+        assert db.get(Scan, scan_id).status == "completed"
+    assert invalidations == [tasks.control_redis]
+
+
+def test_completed_photo_job_invalidates_source_summary(
+    exclusion_app, monkeypatch, tmp_path
+) -> None:
+    _, test_session, photo_root = exclusion_app
+    preview_root = tmp_path / "previews"
+    preview_root.mkdir()
+    monkeypatch.setattr(tasks.settings, "preview_root", preview_root)
+    monkeypatch.setattr(tasks, "_set_active_task_stage", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(tasks, "_update_active_task", lambda *_args, **_kwargs: None)
+    original = photo_root / "photo.jpg"
+    Image.new("RGB", (32, 24), "#74839a").save(original)
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        db.add(source)
+        db.flush()
+        scan = Scan(
+            source_id=source.id,
+            status="queued",
+            jobs_total=1,
+            traversal_complete=True,
+            discovered_files=1,
+        )
+        db.add(scan)
+        db.flush()
+        photo = Photo(
+            source_id=source.id,
+            file_path=str(original),
+            file_name=original.name,
+            processing_status="queued",
+        )
+        db.add(photo)
+        db.flush()
+        job = PhotoJob(scan_id=scan.id, photo_id=photo.id, status="queued")
+        db.add(job)
+        db.commit()
+        job_id = job.id
+        photo_id = photo.id
+
+    invalidations = []
+    monkeypatch.setattr(
+        tasks,
+        "invalidate_source_inventory_summary",
+        lambda redis: invalidations.append(redis),
+    )
+
+    tasks.process_photo.run(str(job_id))
+
+    with test_session() as db:
+        assert db.get(Photo, photo_id).processing_status == "complete"
+        assert db.get(PhotoJob, job_id).status == "complete"
+    assert invalidations == [tasks.control_redis]
+
+
 def test_source_inventory_discovers_empty_folders_and_starts_scoped_scan(
     exclusion_app, monkeypatch
 ) -> None:

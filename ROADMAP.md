@@ -36,6 +36,13 @@ This document tracks completed and planned work. Checked items are complete. See
   - Preserve the normal folder tree and file browsing when the top-level folder is available.
   - When a top-level folder is unavailable, show only its top-level row with the same recursive counts; hide nested folder rows and file details beneath it.
   - Add backend regression coverage for recursive counts and unavailable top-level folders; type-check and production-build the UI. Document the summary behavior.
+- [x] Improve Library Source browsing performance with cached folder summaries:
+  - Cache only folder navigation and recursive summary data; keep file details paged and query only the selected folder's requested page.
+  - Avoid walking every catalog photo and checking every preview path on each Source request. Recompute summaries from catalog and preview state when needed, then serve cached results on subsequent requests.
+  - Invalidate or refresh affected summaries after Library scans, scoped scans, photo reprocessing, and preview retries so counts and availability recover promptly; do not let stale cache data mark originals or catalog photos missing.
+  - Keep cache size bounded and preserve current folder counts, new-folder discovery, pagination, preview/fingerprint availability, source offline behavior, and configured symlink/exclusion boundaries.
+  - Add regression tests for cache hits, invalidation after each update path, unavailable folders, and unchanged counts/details; measure Source response time and memory against the current full-catalog traversal. Update README with the verified caching and refresh behavior.
+  - Validation: the full backend suite passes (130 tests) and the web production image builds. A direct call to the updated endpoint in a one-off API container against the existing catalog measured 20.25 s and 9.78 MiB peak traced Python allocation on a cache miss, versus 66 ms and 1.54 MiB on a cache hit. Cache invalidation after a scan's photo-job batch avoids repeated misses during large scans.
 - [x] Add an Activity/workers view showing worker online state and heartbeat, active photo/job, queue totals, and recent job successes/failures with file paths and error details.
 - [x] Add a Library report view summarizing cataloged metadata without rescanning originals: total photos and bytes, breakdowns by top-level folder (including library-root files), capture year, capture year-month grouped under selectable year tabs, camera, GPS present/missing, and file type; include unknown metadata buckets and byte totals for each breakdown.
 - [x] Refine Library report bucket presentation:
