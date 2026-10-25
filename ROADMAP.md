@@ -39,7 +39,7 @@ This document tracks completed and planned work. Checked items are complete. See
   - Test new supported and unsupported files, already inventoried files, exclusions, symlink boundaries, inaccessible folders, pagination, and unchanged catalog/missing state; update README and validate the web production build.
   - Validation: the full backend suite passes (134 tests), and the web production image builds successfully.
 - [x] Make Source photo status indicators compact and recognizable:
-  - Replace the textual Original, Processing, Preview, Exact fingerprint, and Visual fingerprint status facts on catalog photo cards with a compact icon row.
+  - Replace the textual Original, Processing, Preview, Exact fingerprint, and Visual fingerprint status facts on catalog photo cards with a compact icon row aligned on the same line as the Catalog photo heading.
   - Use inline SVGs without adding an icon dependency: file/check for Original, gear/check for Processing, image for Preview, hash for Exact fingerprint, and aperture/scan for Visual fingerprint.
   - Show available or complete states with the active accent color and missing or incomplete states muted; show processing errors with the existing warning color.
   - Preserve accessible names and tooltips for each indicator, and keep textual status available to assistive technology.

@@ -2351,13 +2351,49 @@ function App() {
                       <article className="source-file-card" key={`${file.kind}:${file.relative_path}`}>
                         <div className="source-file-heading">
                           <div>
-                            <span className={`source-file-kind ${file.kind}`}>
-                              {file.kind === "photo"
-                                ? "Catalog photo"
-                                : file.kind === "unsupported"
-                                  ? "Unsupported file"
-                                  : "New / unscanned"}
-                            </span>
+                            <div className="source-file-title-row">
+                              <span className={`source-file-kind ${file.kind}`}>
+                                {file.kind === "photo"
+                                  ? "Catalog photo"
+                                  : file.kind === "unsupported"
+                                    ? "Unsupported file"
+                                    : "New / unscanned"}
+                              </span>
+                              {file.kind === "photo" && (
+                                <div
+                                  className="source-status-icons"
+                                  role="group"
+                                  aria-label="Photo status"
+                                >
+                                  <SourceStatusIcon
+                                    name="original"
+                                    label={`Original ${file.availability ?? "unknown"}`}
+                                    active={file.availability === "available"}
+                                  />
+                                  <SourceStatusIcon
+                                    name="processing"
+                                    label={`Processing ${file.processing_status?.replaceAll("_", " ") ?? "unknown"}`}
+                                    active={file.processing_status === "complete"}
+                                    error={file.processing_status === "failed" || Boolean(file.processing_error)}
+                                  />
+                                  <SourceStatusIcon
+                                    name="preview"
+                                    label={`Preview ${file.preview_available ? "available" : "missing"}`}
+                                    active={file.preview_available}
+                                  />
+                                  <SourceStatusIcon
+                                    name="exact"
+                                    label={`Exact fingerprint ${file.exact_fingerprint_available ? "saved" : "missing"}`}
+                                    active={file.exact_fingerprint_available}
+                                  />
+                                  <SourceStatusIcon
+                                    name="visual"
+                                    label={`Visual fingerprint ${file.visual_fingerprint_available ? "saved" : "missing"}`}
+                                    active={file.visual_fingerprint_available}
+                                  />
+                                </div>
+                              )}
+                            </div>
                             <code title={file.relative_path}>{file.relative_path}</code>
                           </div>
                           {file.kind === "photo" && file.photo_id && (
@@ -2384,38 +2420,6 @@ function App() {
                         </div>
                         {file.kind === "photo" && (
                           <>
-                            <div
-                              className="source-status-icons"
-                              role="group"
-                              aria-label="Photo status"
-                            >
-                              <SourceStatusIcon
-                                name="original"
-                                label={`Original ${file.availability ?? "unknown"}`}
-                                active={file.availability === "available"}
-                              />
-                              <SourceStatusIcon
-                                name="processing"
-                                label={`Processing ${file.processing_status?.replaceAll("_", " ") ?? "unknown"}`}
-                                active={file.processing_status === "complete"}
-                                error={file.processing_status === "failed" || Boolean(file.processing_error)}
-                              />
-                              <SourceStatusIcon
-                                name="preview"
-                                label={`Preview ${file.preview_available ? "available" : "missing"}`}
-                                active={file.preview_available}
-                              />
-                              <SourceStatusIcon
-                                name="exact"
-                                label={`Exact fingerprint ${file.exact_fingerprint_available ? "saved" : "missing"}`}
-                                active={file.exact_fingerprint_available}
-                              />
-                              <SourceStatusIcon
-                                name="visual"
-                                label={`Visual fingerprint ${file.visual_fingerprint_available ? "saved" : "missing"}`}
-                                active={file.visual_fingerprint_available}
-                              />
-                            </div>
                             <dl className="source-metadata">
                               <div><dt>Captured</dt><dd>{file.captured_at ? new Date(file.captured_at).toLocaleString() : "Not present"}</dd></div>
                               <div><dt>Camera</dt><dd>{[file.camera_make, file.camera_model].filter(Boolean).join(" ") || "Not present"}</dd></div>
