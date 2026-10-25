@@ -108,7 +108,7 @@ type LibraryReport = {
 };
 
 type LibrarySourceFile = {
-  kind: "photo" | "unsupported";
+  kind: "photo" | "unsupported" | "new";
   relative_path: string;
   file_name: string;
   file_size: number;
@@ -2269,10 +2269,16 @@ function App() {
                     their saved catalog counts.
                   </p>
                 )}
+                {sourceInventory.files.some((file) => file.kind === "new") && (
+                  <p className="source-unavailable-note">
+                    New / unscanned files are identified from filesystem metadata only.
+                    Scan this folder to add supported photos and inventory unsupported files.
+                  </p>
+                )}
                 {sourceInventory.folder_available && sourceInventory.files.length === 0 ? (
                   <p className="muted-panel source-empty">
-                    No files are cataloged in this folder yet. Scan this folder to discover
-                    current files and update its inventory.
+                    No files found in this folder. Scan this folder to discover current files
+                    and update its inventory.
                   </p>
                 ) : sourceInventory.folder_available && (
                   <div className="source-file-list">
@@ -2281,7 +2287,11 @@ function App() {
                         <div className="source-file-heading">
                           <div>
                             <span className={`source-file-kind ${file.kind}`}>
-                              {file.kind === "photo" ? "Catalog photo" : "Unsupported file"}
+                              {file.kind === "photo"
+                                ? "Catalog photo"
+                                : file.kind === "unsupported"
+                                  ? "Unsupported file"
+                                  : "New / unscanned"}
                             </span>
                             <code title={file.relative_path}>{file.relative_path}</code>
                           </div>

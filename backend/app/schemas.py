@@ -135,7 +135,7 @@ class LibrarySourceFolder(BaseModel):
 
 
 class LibrarySourceFile(BaseModel):
-    kind: Literal["photo", "unsupported"]
+    kind: Literal["photo", "unsupported", "new"]
     relative_path: str
     file_name: str
     file_size: int

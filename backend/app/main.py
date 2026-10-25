@@ -1062,9 +1062,80 @@ def library_source_inventory(
             },
         )
     )
+    saved_folder_paths = set(folders)
+    folder_is_new = bool(
+        normalized_folder
+        and folder_available
+        and normalized_folder not in saved_folder_paths
+    )
+    discovered_folder_paths: set[str] = set()
+    discovered_file_metadata: dict[str, tuple[int, datetime]] = {}
+    if folder_available:
+        current_path = root.joinpath(*PurePosixPath(normalized_folder).parts)
+        resolved_current = current_path.resolve(strict=True)
+        allowed_roots = (root,) + tuple(
+            Path(configured_root).resolve()
+            for configured_root in (
+                settings.photo_library_symlink_root,
+                settings.photo_library_symlink_root_2,
+            )
+            if configured_root
+        )
+        try:
+            with os.scandir(resolved_current) as entries:
+                for entry in entries:
+                    child_path = f"{folder_prefix}{entry.name}".rstrip("/")
+                    if not is_excluded(child_path, exclusion_patterns):
+                        try:
+                            if entry.is_symlink():
+                                resolved_entry = Path(entry.path).resolve(strict=True)
+                                if not any(
+                                    resolved_entry == allowed
+                                    or allowed in resolved_entry.parents
+                                    for allowed in allowed_roots
+                                ):
+                                    continue
+                                file_stat = resolved_entry.stat()
+                            else:
+                                file_stat = entry.stat(follow_symlinks=False)
+                            if stat.S_ISREG(file_stat.st_mode):
+                                discovered_file_metadata[child_path] = (
+                                    file_stat.st_size,
+                                    datetime.fromtimestamp(
+                                        file_stat.st_mtime, timezone.utc
+                                    ),
+                                )
+                        except (OSError, RuntimeError):
+                            pass
+                    if is_excluded(
+                        child_path, exclusion_patterns, is_directory=True
+                    ):
+                        continue
+                    try:
+                        if not entry.is_dir(follow_symlinks=True):
+                            continue
+                        resolved_child = Path(entry.path).resolve(strict=True)
+                    except (OSError, RuntimeError):
+                        continue
+                    if not any(
+                        resolved_child == allowed or allowed in resolved_child.parents
+                        for allowed in allowed_roots
+                    ):
+                        continue
+                    if entry.is_symlink() and (
+                        resolved_child == resolved_current
+                        or resolved_child in resolved_current.parents
+                    ):
+                        continue
+                    folders.setdefault(child_path, entry.name)
+                    if child_path not in saved_folder_paths:
+                        discovered_folder_paths.add(child_path)
+        except OSError:
+            pass
+
     files: list[LibrarySourceFile] = []
     total = 0
-    if source_id is not None and folder_available:
+    if folder_available:
         photo_relative_path = func.substr(
             Photo.file_path, len(root.as_posix()) + 2
         )
@@ -1089,38 +1160,102 @@ def library_source_inventory(
             unsupported_remainder.not_like("%/%"),
         )
         with SessionLocal() as db:
-            total = (
-                db.scalar(select(func.count()).select_from(Photo).where(*photo_filters))
-                or 0
-            ) + (
-                db.scalar(
-                    select(func.count())
-                    .select_from(UnsupportedFile)
-                    .where(*unsupported_filters)
+            saved_total = 0
+            known_paths: set[str] = set()
+            if source_id is not None:
+                saved_total = (
+                    db.scalar(
+                        select(func.count()).select_from(Photo).where(*photo_filters)
+                    )
+                    or 0
+                ) + (
+                    db.scalar(
+                        select(func.count())
+                        .select_from(UnsupportedFile)
+                        .where(*unsupported_filters)
+                    )
+                    or 0
                 )
-                or 0
+                relative_paths = list(discovered_file_metadata)
+                for start in range(0, len(relative_paths), 400):
+                    path_batch = relative_paths[start : start + 400]
+                    absolute_to_relative = {
+                        root.joinpath(*PurePosixPath(path).parts).as_posix(): path
+                        for path in path_batch
+                    }
+                    known_path_query = union_all(
+                        select(Photo.file_path.label("path")).where(
+                            Photo.source_id == source_id,
+                            Photo.file_path.in_(absolute_to_relative),
+                        ),
+                        select(UnsupportedFile.relative_path.label("path")).where(
+                            UnsupportedFile.location == "library",
+                            UnsupportedFile.relative_path.in_(path_batch),
+                        ),
+                    )
+                    known_paths.update(
+                        absolute_to_relative.get(path, path)
+                        for path in db.scalars(known_path_query)
+                    )
+
+            new_rows = sorted(
+                (
+                    (
+                        "new",
+                        None,
+                        relative_path,
+                        file_size,
+                        modified_at,
+                    )
+                    for relative_path, (file_size, modified_at) in discovered_file_metadata.items()
+                    if relative_path not in known_paths
+                ),
+                key=lambda row: row[2].lower(),
             )
-            page_keys = union_all(
-                select(
-                    literal("photo").label("kind"),
-                    Photo.id.label("record_id"),
-                    photo_relative_path.label("relative_path"),
-                ).where(*photo_filters),
-                select(
-                    literal("unsupported").label("kind"),
-                    UnsupportedFile.id.label("record_id"),
-                    UnsupportedFile.relative_path.label("relative_path"),
-                ).where(*unsupported_filters),
-            ).subquery()
-            page = db.execute(
-                select(page_keys.c.kind, page_keys.c.record_id, page_keys.c.relative_path)
-                .order_by(func.lower(page_keys.c.relative_path), page_keys.c.kind)
-                .offset(offset)
-                .limit(limit)
-            ).all()
-            photo_ids = [record_id for kind, record_id, _ in page if kind == "photo"]
+            total = saved_total + len(new_rows)
+            if offset < len(new_rows):
+                page = new_rows[offset : offset + limit]
+                saved_offset = 0
+                saved_limit = limit - len(page)
+            else:
+                page = []
+                saved_offset = offset - len(new_rows)
+                saved_limit = limit
+
+            if source_id is not None and saved_limit > 0:
+                page_keys = union_all(
+                    select(
+                        literal("photo").label("kind"),
+                        Photo.id.label("record_id"),
+                        photo_relative_path.label("relative_path"),
+                    ).where(*photo_filters),
+                    select(
+                        literal("unsupported").label("kind"),
+                        UnsupportedFile.id.label("record_id"),
+                        UnsupportedFile.relative_path.label("relative_path"),
+                    ).where(*unsupported_filters                    ),
+                ).subquery()
+                saved_page = db.execute(
+                    select(
+                        page_keys.c.kind,
+                        page_keys.c.record_id,
+                        page_keys.c.relative_path,
+                    )
+                    .order_by(
+                        func.lower(page_keys.c.relative_path), page_keys.c.kind
+                    )
+                    .offset(saved_offset)
+                    .limit(saved_limit)
+                ).all()
+                page.extend(
+                    (kind, record_id, relative_path, None, None)
+                    for kind, record_id, relative_path in saved_page
+                )
+            photo_ids = [
+                record_id for kind, record_id, *_ in page if kind == "photo"
+            ]
             unsupported_ids = [
-                record_id for kind, record_id, _ in page if kind == "unsupported"
+                record_id for kind, record_id, *_ in page if kind == "unsupported"
             ]
             photos_by_id = {
                 photo.id: (photo, fingerprint)
@@ -1139,8 +1274,19 @@ def library_source_inventory(
                 )
             } if unsupported_ids else {}
 
-        for kind, record_id, relative_path in page:
-            if kind == "photo":
+        for kind, record_id, relative_path, file_size, modified_at in page:
+            if kind == "new":
+                files.append(
+                    LibrarySourceFile(
+                        kind="new",
+                        relative_path=relative_path,
+                        file_name=Path(relative_path).name,
+                        file_size=file_size,
+                        modified_at=modified_at,
+                        extension=Path(relative_path).suffix.lower() or None,
+                    )
+                )
+            elif kind == "photo":
                 photo, fingerprint = photos_by_id[record_id]
                 preview_available = library_preview_path(
                     settings.preview_root, photo.id
@@ -1190,54 +1336,6 @@ def library_source_inventory(
                         extension=item.extension,
                     )
                 )
-
-    saved_folder_paths = set(folders)
-    folder_is_new = bool(
-        normalized_folder
-        and folder_available
-        and normalized_folder not in saved_folder_paths
-    )
-    discovered_folder_paths: set[str] = set()
-    if folder_available:
-        current_path = root.joinpath(*PurePosixPath(normalized_folder).parts)
-        resolved_current = current_path.resolve(strict=True)
-        allowed_roots = (root,) + tuple(
-            Path(configured_root).resolve()
-            for configured_root in (
-                settings.photo_library_symlink_root,
-                settings.photo_library_symlink_root_2,
-            )
-            if configured_root
-        )
-        try:
-            with os.scandir(resolved_current) as entries:
-                for entry in entries:
-                    child_path = f"{folder_prefix}{entry.name}".rstrip("/")
-                    if is_excluded(
-                        child_path, exclusion_patterns, is_directory=True
-                    ):
-                        continue
-                    try:
-                        if not entry.is_dir(follow_symlinks=True):
-                            continue
-                        resolved_child = Path(entry.path).resolve(strict=True)
-                    except (OSError, RuntimeError):
-                        continue
-                    if not any(
-                        resolved_child == allowed or allowed in resolved_child.parents
-                        for allowed in allowed_roots
-                    ):
-                        continue
-                    if entry.is_symlink() and (
-                        resolved_child == resolved_current
-                        or resolved_child in resolved_current.parents
-                    ):
-                        continue
-                    folders.setdefault(child_path, entry.name)
-                    if child_path not in saved_folder_paths:
-                        discovered_folder_paths.add(child_path)
-        except OSError:
-            pass
 
     return LibrarySourceInventory(
         root=str(root),

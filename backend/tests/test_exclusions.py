@@ -549,6 +549,137 @@ def test_library_source_inventory_lists_folders_and_saved_file_details(
     assert photo_result["visual_fingerprint_available"] is True
 
 
+def test_source_inventory_discovers_new_files_and_paginates_without_catalog_changes(
+    exclusion_app,
+) -> None:
+    client, test_session, photo_root = exclusion_app
+    album = photo_root / "album"
+    album.mkdir()
+    nested = album / "nested"
+    nested.mkdir()
+    saved_photo_paths = [album / "a.jpg", album / "d.jpg"]
+    for path in saved_photo_paths:
+        path.write_bytes(b"saved")
+    (album / "b.png").write_bytes(b"new supported image")
+    (album / "c.mov").write_bytes(b"saved unsupported")
+    (album / "e.bin").write_bytes(b"new unsupported file")
+    (album / "skip.tmp").write_bytes(b"excluded")
+    (nested / "nested.jpg").write_bytes(b"not immediate")
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        db.add(source)
+        db.flush()
+        photos = [
+            Photo(
+                source_id=source.id,
+                file_path=str(path),
+                file_name=path.name,
+                file_size=path.stat().st_size,
+                availability="available",
+            )
+            for path in saved_photo_paths
+        ]
+        db.add_all(photos)
+        db.add(
+            UnsupportedFile(
+                location="library",
+                relative_path="album/c.mov",
+                extension=".mov",
+                file_size=(album / "c.mov").stat().st_size,
+                modified_ns=(album / "c.mov").stat().st_mtime_ns,
+                last_seen_scan_id=uuid4(),
+            )
+        )
+        db.commit()
+        photo_ids = [photo.id for photo in photos]
+
+    assert client.put(
+        "/api/settings/exclusions", json={"patterns": ["*.tmp"]}
+    ).status_code == 200
+
+    pages = [
+        client.get(
+            f"/api/library/source?folder=album&limit=2&offset={offset}"
+        ).json()
+        for offset in (0, 2, 4)
+    ]
+    files = [file for page in pages for file in page["files"]]
+
+    assert [file["relative_path"] for file in files] == [
+        "album/b.png",
+        "album/e.bin",
+        "album/a.jpg",
+        "album/c.mov",
+        "album/d.jpg",
+    ]
+    assert [file["kind"] for file in files] == [
+        "new",
+        "new",
+        "photo",
+        "unsupported",
+        "photo",
+    ]
+    assert pages[0]["total"] == pages[1]["total"] == pages[2]["total"] == 5
+    assert files[0]["file_size"] == len(b"new supported image")
+    assert files[0]["extension"] == ".png"
+    assert files[1]["file_size"] == len(b"new unsupported file")
+    assert files[1]["extension"] == ".bin"
+    with test_session() as db:
+        assert db.query(Photo).count() == 2
+        assert {
+            photo.id: photo.availability for photo in db.query(Photo).all()
+        } == {photo_id: "available" for photo_id in photo_ids}
+        assert {
+            item.relative_path for item in db.query(UnsupportedFile).all()
+        } == {"album/c.mov"}
+        assert db.query(Scan).count() == 0
+
+
+def test_source_inventory_discovers_only_in_root_file_symlinks(
+    exclusion_app, monkeypatch
+) -> None:
+    client, _, photo_root = exclusion_app
+    allowed_external_root = photo_root.parent / "allowed-external"
+    blocked_external_root = photo_root.parent / "blocked-external"
+    allowed_external_root.mkdir()
+    blocked_external_root.mkdir()
+    (allowed_external_root / "allowed.jpg").write_bytes(b"allowed")
+    (blocked_external_root / "blocked.jpg").write_bytes(b"blocked")
+    (photo_root / "allowed-link.jpg").symlink_to(
+        allowed_external_root / "allowed.jpg"
+    )
+    (photo_root / "blocked-link.jpg").symlink_to(
+        blocked_external_root / "blocked.jpg"
+    )
+    monkeypatch.setattr(
+        main.settings, "photo_library_symlink_root", str(allowed_external_root)
+    )
+
+    result = client.get("/api/library/source").json()
+
+    assert [file["relative_path"] for file in result["files"]] == [
+        "allowed-link.jpg"
+    ]
+    assert result["files"][0]["kind"] == "new"
+
+
+def test_source_inventory_discovers_files_before_first_library_scan(
+    exclusion_app,
+) -> None:
+    client, test_session, photo_root = exclusion_app
+    (photo_root / "unscanned.jpg").write_bytes(b"not cataloged")
+
+    result = client.get("/api/library/source").json()
+
+    assert result["total"] == 1
+    assert result["files"][0]["kind"] == "new"
+    assert result["files"][0]["relative_path"] == "unscanned.jpg"
+    with test_session() as db:
+        assert db.query(Source).count() == 0
+        assert db.query(Photo).count() == 0
+        assert db.query(UnsupportedFile).count() == 0
+
+
 def test_source_summary_cache_skips_repeated_catalog_and_preview_checks(
     exclusion_app, monkeypatch
 ) -> None:

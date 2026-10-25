@@ -31,6 +31,13 @@ This document tracks completed and planned work. Checked items are complete. See
   - Preserve source availability, configured-root and symlink boundaries, exclusions, read-only originals, partial-scan behavior, and existing empty-folder confirmation. Do not mark existing catalog entries missing during directory discovery.
   - Present the folder index as compact multi-column navigation above the selected-folder contents on wide screens, including a visible scoped-scan action and status; stack rows responsively on smaller screens and compact folder/file entries to reduce vertical scrolling.
   - Add backend tests for newly discovered, empty, excluded, and unavailable directories and scoped scan behavior; type-check and production-build the UI. Document the discovery and layout behavior.
+- [x] Discover new Library files while browsing Source:
+  - When opening an accessible folder, compare its immediate regular-file entries with saved supported-photo and unsupported-file inventory and visibly identify files not yet inventoried.
+  - Keep discovery metadata-only: do not open file contents, read originals, or modify files; respect configured exclusions and the existing symlink/root safety boundaries.
+  - Keep discovered files distinct from cataloged/inventoried entries and do not mark saved entries missing during browsing; an explicit scoped scan remains responsible for importing supported photos and reconciling inventory.
+  - Preserve pagination and cached folder summaries; ensure new-file discovery is scoped to the selected folder and does not recursively walk descendants.
+  - Test new supported and unsupported files, already inventoried files, exclusions, symlink boundaries, inaccessible folders, pagination, and unchanged catalog/missing state; update README and validate the web production build.
+  - Validation: the full backend suite passes (134 tests), and the web production image builds successfully.
 - [x] Summarize Library source details by folder and handle unavailable top-level folders:
   - For every folder row, show counts of supported catalog photos with incomplete processing, unavailable previews, missing exact fingerprints, and missing visual fingerprints; each count includes photos in the folder and all descendant folders.
   - Preserve the normal folder tree and file browsing when the top-level folder is available.
