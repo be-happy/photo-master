@@ -339,6 +339,11 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
 .source-file-kind.new { color: #a8c4a0; }
 .source-file-heading code { font-size: 10px; }
 .source-file-facts { display: flex; flex-wrap: wrap; gap: 5px 12px; color: var(--muted); font-size: 9px; }
+.source-status-icons { display: flex; align-items: center; gap: 8px; }
+.source-status-icon { display: inline-grid; place-items: center; width: 18px; height: 18px; color: #62655c; }
+.source-status-icon.active { color: var(--accent); }
+.source-status-icon.error { color: #f0aa91; }
+.source-status-icon svg { width: 16px; height: 16px; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
 .source-metadata { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; margin: 0; padding-top: 8px; border-top: 1px solid #30312c; }
 .source-metadata div { display: grid; gap: 3px; min-width: 0; }
 .source-metadata dt { color: #8c9085; font-size: 8px; }

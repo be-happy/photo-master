@@ -131,6 +131,71 @@ type LibrarySourceFile = {
   visual_fingerprint_available: boolean;
 };
 
+type SourceStatusIconName =
+  | "original"
+  | "processing"
+  | "preview"
+  | "exact"
+  | "visual";
+
+function SourceStatusIcon({
+  name,
+  label,
+  active,
+  error = false,
+}: {
+  name: SourceStatusIconName;
+  label: string;
+  active: boolean;
+  error?: boolean;
+}) {
+  return (
+    <span
+      className={`source-status-icon ${active ? "active" : "disabled"} ${error ? "error" : ""}`}
+      role="img"
+      aria-label={label}
+      title={label}
+    >
+      <svg viewBox="0 0 24 24" aria-hidden="true" fill="none">
+        {name === "original" && (
+          <>
+            <path d="M6 3.5h8l4 4v13H6z" />
+            <path d="M14 3.5v4h4M8.5 14l2.2 2.2 4.8-5" />
+          </>
+        )}
+        {name === "processing" && (
+          <>
+            <path d="m10 3-.7 2.2a7.6 7.6 0 0 0-1.6.9l-2.2-.5-1.7 3 1.5 1.7a8 8 0 0 0 0 1.8l-1.5 1.7 1.7 3 2.2-.5a7.6 7.6 0 0 0 1.6.9L10 19h4l.7-2.2a7.6 7.6 0 0 0 1.6-.9l2.2.5 1.7-3-1.5-1.7a8 8 0 0 0 0-1.8l1.5-1.7-1.7-3-2.2.5a7.6 7.6 0 0 0-1.6-.9L14 3z" />
+            {active ? (
+              <path d="m10 11 1.5 1.5 2.5-3" />
+            ) : (
+              <circle cx="12" cy="11" r="2" />
+            )}
+          </>
+        )}
+        {name === "preview" && (
+          <>
+            <rect x="3.5" y="4.5" width="17" height="15" rx="2" />
+            <circle cx="9" cy="9.5" r="1.5" />
+            <path d="m5 17 5-5 3 3 2-2 4 4" />
+          </>
+        )}
+        {name === "exact" && (
+          <>
+            <path d="m9 3-2 18M17 3l-2 18M4 9h16M3 15h16" />
+          </>
+        )}
+        {name === "visual" && (
+          <>
+            <circle cx="12" cy="12" r="8.5" />
+            <path d="m12 3.5 2 6.2 6.5 2.3-6.2 2-2.3 6.5-2-6.2L3.5 12l6.2-2z" />
+          </>
+        )}
+      </svg>
+    </span>
+  );
+}
+
 type LibrarySourceCounts = {
   processing_incomplete: number;
   preview_unavailable: number;
@@ -2316,18 +2381,41 @@ function App() {
                               ? new Date(file.modified_at).toLocaleString()
                               : "not recorded"}
                           </span>
-                          {file.kind === "photo" && (
-                            <>
-                              <span>Original {file.availability ?? "unknown"}</span>
-                              <span>Processing {file.processing_status?.replaceAll("_", " ") ?? "unknown"}</span>
-                              <span>Preview {file.preview_available ? "available" : "missing"}</span>
-                              <span>Exact fingerprint {file.exact_fingerprint_available ? "saved" : "missing"}</span>
-                              <span>Visual fingerprint {file.visual_fingerprint_available ? "saved" : "missing"}</span>
-                            </>
-                          )}
                         </div>
                         {file.kind === "photo" && (
                           <>
+                            <div
+                              className="source-status-icons"
+                              role="group"
+                              aria-label="Photo status"
+                            >
+                              <SourceStatusIcon
+                                name="original"
+                                label={`Original ${file.availability ?? "unknown"}`}
+                                active={file.availability === "available"}
+                              />
+                              <SourceStatusIcon
+                                name="processing"
+                                label={`Processing ${file.processing_status?.replaceAll("_", " ") ?? "unknown"}`}
+                                active={file.processing_status === "complete"}
+                                error={file.processing_status === "failed" || Boolean(file.processing_error)}
+                              />
+                              <SourceStatusIcon
+                                name="preview"
+                                label={`Preview ${file.preview_available ? "available" : "missing"}`}
+                                active={file.preview_available}
+                              />
+                              <SourceStatusIcon
+                                name="exact"
+                                label={`Exact fingerprint ${file.exact_fingerprint_available ? "saved" : "missing"}`}
+                                active={file.exact_fingerprint_available}
+                              />
+                              <SourceStatusIcon
+                                name="visual"
+                                label={`Visual fingerprint ${file.visual_fingerprint_available ? "saved" : "missing"}`}
+                                active={file.visual_fingerprint_available}
+                              />
+                            </div>
                             <dl className="source-metadata">
                               <div><dt>Captured</dt><dd>{file.captured_at ? new Date(file.captured_at).toLocaleString() : "Not present"}</dd></div>
                               <div><dt>Camera</dt><dd>{[file.camera_make, file.camera_model].filter(Boolean).join(" ") || "Not present"}</dd></div>
