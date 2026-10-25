@@ -97,6 +97,13 @@ This document tracks completed and planned work. Checked items are complete. See
   - Include missing catalog photos in visual candidate retrieval only when they already have an original-derived fingerprint; use the managed cached preview for geometric verification without opening Library originals during Inbox matching.
   - Never generate visual or exact fingerprints from previews; exact SHA-256 matching remains based only on original bytes, and visual matches remain manual-review suggestions.
   - Test that a persisted original fingerprint still finds a photo after it becomes missing, that geometric verification uses its cached preview, and that a missing photo without an original-derived fingerprint is not suggested until an explicit Library scan or reprocess backfills it.
+- [x] Show consistent photo details in Inbox previews:
+  - In the Inbox preview/comparison, show available capture date, camera, lens, dimensions, file size, and path for the incoming photo and every exact or possible visual match.
+  - Show the same incoming-photo details when previewing an unmatched image; do not require a match to access its metadata.
+  - Keep details compact beneath each image, preserve existing comparison, review-session, and trash actions, and handle missing metadata without misleading placeholder values.
+  - Do not add GPS collection or alter Inbox metadata extraction; Inbox items do not currently store GPS coordinates.
+  - Verify matched and unmatched preview states, API fields, responsive layout, and the production web build.
+  - Validation: the focused Inbox API test and all 131 backend tests pass; the two web tests pass and the production web UI builds successfully.
 - [ ] Add integration coverage for rescans, inaccessible sources, missing-and-returning originals, empty-scan confirmation, queue recovery, and worker pause behavior.
 - [x] Support Canon CR2 RAW photos in Library and Inbox:
   - Add `.cr2` to the centralized supported-format handling so scans catalog CR2 files instead of only listing them as unsupported.

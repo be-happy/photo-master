@@ -316,6 +316,31 @@ def test_inbox_scan_classifies_exact_unmatched_and_damaged_files(
     assert progress_updates[-1]["inbox_unmatched"] == 3
     assert progress_updates[-1]["inbox_damaged"] == 1
 
+    with test_session() as db:
+        catalog_photo = db.scalar(
+            select(Photo).where(Photo.file_path == str(original))
+        )
+        catalog_photo.captured_at = datetime(2020, 2, 3, 4, 5)
+        catalog_photo.camera_make = "Example Camera"
+        catalog_photo.camera_model = "Model 1"
+        catalog_photo.lens_model = "Example Lens"
+        catalog_photo.width = 320
+        catalog_photo.height = 240
+        for relative_path in ("copy.jpg", "new.jpg"):
+            inbox_item = db.scalar(
+                select(InboxItem).where(
+                    InboxItem.scan_id == scan_id,
+                    InboxItem.relative_path == relative_path,
+                )
+            )
+            inbox_item.captured_at = datetime(2021, 6, 7, 8, 9)
+            inbox_item.camera_make = "Inbox Camera"
+            inbox_item.camera_model = "Inbox Model"
+            inbox_item.lens_model = "Inbox Lens"
+            inbox_item.width = 640
+            inbox_item.height = 480
+        db.commit()
+
     response = client.get("/api/inbox")
     assert response.status_code == 200
     result = {item["file_name"]: item for item in response.json()["items"]}
@@ -323,6 +348,18 @@ def test_inbox_scan_classifies_exact_unmatched_and_damaged_files(
     assert result["rotated-resized.jpg"]["visual_matches"][0]["distance"] <= 3
     assert result["copy.jpg"]["matches"][0]["file_path"] == str(original)
     assert result["copy.CR2"]["matches"][0]["file_path"] == str(original)
+    assert result["copy.jpg"]["captured_at"] == "2021-06-07T08:09:00"
+    assert result["copy.jpg"]["camera_make"] == "Inbox Camera"
+    assert result["copy.jpg"]["lens_model"] == "Inbox Lens"
+    assert result["copy.jpg"]["file_size"] == inbox_copy.stat().st_size
+    assert result["copy.jpg"]["matches"][0]["captured_at"] == "2020-02-03T04:05:00"
+    assert result["copy.jpg"]["matches"][0]["file_size"] == original.stat().st_size
+    assert result["rotated-resized.jpg"]["visual_matches"][0]["photo"]["file_size"] == original.stat().st_size
+    assert result["new.jpg"]["status"] == "unmatched"
+    assert result["new.jpg"]["captured_at"] == "2021-06-07T08:09:00"
+    assert result["new.jpg"]["camera_model"] == "Inbox Model"
+    assert result["new.jpg"]["lens_model"] == "Inbox Lens"
+    assert result["new.jpg"]["file_size"] == (inbox_root / "new.jpg").stat().st_size
     assert response.json()["scan"]["possible_matches"] == 1
     assert result["new.jpg"]["visual_matches"] == []
     assert result["cropped-copy.webp"]["visual_matches"] == []

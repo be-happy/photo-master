@@ -11,6 +11,7 @@ class PhotoResult(BaseModel):
     id: UUID
     file_name: str
     file_path: str
+    file_size: int
     availability: str
     processing_status: str
     processing_error: str | None

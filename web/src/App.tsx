@@ -5,6 +5,7 @@ type Photo = {
   id: string;
   file_name: string;
   file_path: string;
+  file_size: number;
   availability: "available" | "missing";
   processing_status: string;
   processing_error: string | null;
@@ -264,6 +265,17 @@ type InboxItem = {
   visual_matches: { photo: Photo; distance: number }[];
 };
 
+type InboxPreviewDetailsProps = {
+  capturedAt: string | null;
+  cameraMake: string | null;
+  cameraModel: string | null;
+  lensModel: string | null;
+  width: number | null;
+  height: number | null;
+  fileSize: number;
+  path: string;
+};
+
 type InboxReviewStatus = "exact_duplicate" | "possible_match";
 
 type InboxReviewSession = {
@@ -393,6 +405,33 @@ function formatBytes(bytes: number): string {
     units.length - 1,
   );
   return `${(bytes / 1024 ** unitIndex).toFixed(unitIndex === 0 ? 0 : 1)} ${units[unitIndex]}`;
+}
+
+function InboxPreviewDetails({
+  capturedAt,
+  cameraMake,
+  cameraModel,
+  lensModel,
+  width,
+  height,
+  fileSize,
+  path,
+}: InboxPreviewDetailsProps) {
+  const camera = [cameraMake, cameraModel].filter(Boolean).join(" ");
+  return (
+    <dl className="comparison-details">
+      {capturedAt && (
+        <div><dt>Captured</dt><dd>{new Date(capturedAt).toLocaleString()}</dd></div>
+      )}
+      {camera && <div><dt>Camera</dt><dd>{camera}</dd></div>}
+      {lensModel && <div><dt>Lens</dt><dd>{lensModel}</dd></div>}
+      {width !== null && height !== null && (
+        <div><dt>Dimensions</dt><dd>{width} × {height}</dd></div>
+      )}
+      <div><dt>File size</dt><dd>{formatBytes(fileSize)}</dd></div>
+      <div className="comparison-details-path"><dt>Path</dt><dd>{path}</dd></div>
+    </dl>
+  );
 }
 
 function formatElapsed(startedAt: string): string {
@@ -3335,37 +3374,53 @@ function App() {
             )}
             <div className="comparison-grid">
               <figure>
-                <figcaption>Incoming</figcaption>
+                <figcaption>Incoming · {selectedInboxItem.file_name}</figcaption>
                 {selectedInboxItem.thumbnail_available ? (
                   <img src={`/api/inbox/items/${selectedInboxItem.id}/thumbnail`} alt={selectedInboxItem.file_name} />
                 ) : (
                   <div className="comparison-unavailable">No readable preview</div>
                 )}
-                <p>{selectedInboxItem.width && selectedInboxItem.height ? `${selectedInboxItem.width} × ${selectedInboxItem.height}` : "Dimensions unknown"}</p>
-                <p>
-                  {[selectedInboxItem.camera_make, selectedInboxItem.camera_model].filter(Boolean).join(" ") || "Camera metadata unavailable"}
-                </p>
+                <InboxPreviewDetails
+                  capturedAt={selectedInboxItem.captured_at}
+                  cameraMake={selectedInboxItem.camera_make}
+                  cameraModel={selectedInboxItem.camera_model}
+                  lensModel={selectedInboxItem.lens_model}
+                  width={selectedInboxItem.width}
+                  height={selectedInboxItem.height}
+                  fileSize={selectedInboxItem.file_size}
+                  path={selectedInboxItem.relative_path}
+                />
               </figure>
               {selectedInboxItem.matches.map((match) => (
                 <figure key={match.id}>
-                  <figcaption>Exact original</figcaption>
+                  <figcaption>Exact original · {match.file_name}</figcaption>
                   <img src={`/api/photos/${match.id}/thumbnail`} alt={match.file_name} />
-                  <p>{match.file_path}</p>
-                  <p>{match.width && match.height ? `${match.width} × ${match.height}` : "Dimensions unknown"}</p>
-                  <p>
-                    {[match.camera_make, match.camera_model].filter(Boolean).join(" ") || "Camera metadata unavailable"}
-                  </p>
+                  <InboxPreviewDetails
+                    capturedAt={match.captured_at}
+                    cameraMake={match.camera_make}
+                    cameraModel={match.camera_model}
+                    lensModel={match.lens_model}
+                    width={match.width}
+                    height={match.height}
+                    fileSize={match.file_size}
+                    path={match.file_path}
+                  />
                 </figure>
               ))}
               {selectedInboxItem.visual_matches.map(({ photo, distance }) => (
                 <figure key={photo.id}>
-                  <figcaption>Possible visual match · distance {distance}/64</figcaption>
+                  <figcaption>Possible visual match · distance {distance}/64 · {photo.file_name}</figcaption>
                   <img src={`/api/photos/${photo.id}/thumbnail`} alt={photo.file_name} />
-                  <p>{photo.file_path}</p>
-                  <p>{photo.width && photo.height ? `${photo.width} × ${photo.height}` : "Dimensions unknown"}</p>
-                  <p>
-                    {[photo.camera_make, photo.camera_model].filter(Boolean).join(" ") || "Camera metadata unavailable"}
-                  </p>
+                  <InboxPreviewDetails
+                    capturedAt={photo.captured_at}
+                    cameraMake={photo.camera_make}
+                    cameraModel={photo.camera_model}
+                    lensModel={photo.lens_model}
+                    width={photo.width}
+                    height={photo.height}
+                    fileSize={photo.file_size}
+                    path={photo.file_path}
+                  />
                 </figure>
               ))}
               {selectedInboxItem.matches.length === 0 &&
