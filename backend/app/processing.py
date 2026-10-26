@@ -335,18 +335,28 @@ def visual_color_similarity(first: str, second: str) -> float:
     return intersection / total if total else 1.0
 
 
-@lru_cache(maxsize=8192)
-def _visual_hash_values(value: str) -> tuple[int, ...]:
+def visual_hash_values(value: str) -> tuple[int, ...]:
     return tuple(int(fingerprint, 16) for fingerprint in value.split(":"))
 
 
-def visual_hash_distance(first: str, second: str) -> int:
-    first_hashes = _visual_hash_values(first)
-    second_hashes = _visual_hash_values(second)
+@lru_cache(maxsize=8192)
+def _visual_hash_values(value: str) -> tuple[int, ...]:
+    return visual_hash_values(value)
+
+
+def visual_hash_distance_values(
+    first_hashes: tuple[int, ...], second_hashes: tuple[int, ...]
+) -> int:
     return min(
         (left ^ right).bit_count()
         for left in first_hashes
         for right in second_hashes
+    )
+
+
+def visual_hash_distance(first: str, second: str) -> int:
+    return visual_hash_distance_values(
+        _visual_hash_values(first), _visual_hash_values(second)
     )
 
 

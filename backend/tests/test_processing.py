@@ -21,6 +21,8 @@ from app.processing import (
     visual_color_similarity,
     visual_hash_bands,
     visual_hash_distance,
+    visual_hash_distance_values,
+    visual_hash_values,
 )
 
 
@@ -233,6 +235,40 @@ def test_visual_fingerprint_is_rotation_flip_and_resize_tolerant(
         visual_color_fingerprint(original),
         visual_color_fingerprint(transformed_path),
     ) >= 0.95
+
+
+def test_visual_hash_distance_values_matches_string_distance() -> None:
+    first = ":".join(
+        [
+            "0000000000000000",
+            "1111111111111111",
+            "2222222222222222",
+            "3333333333333333",
+            "4444444444444444",
+            "5555555555555555",
+            "6666666666666666",
+            "7777777777777777",
+        ]
+    )
+    second = ":".join(
+        [
+            "0000000000000001",
+            "1111111111111110",
+            "2222222222222220",
+            "3333333333333330",
+            "4444444444444440",
+            "5555555555555550",
+            "6666666666666660",
+            "7777777777777770",
+        ]
+    )
+
+    assert visual_hash_distance_values(
+        visual_hash_values(first), visual_hash_values(second)
+    ) == visual_hash_distance(first, second)
+    assert visual_hash_distance_values(
+        visual_hash_values(first), visual_hash_values("0000000000000000")
+    ) == visual_hash_distance(first, "0000000000000000")
 
 
 def test_color_fingerprint_rejects_color_dissimilar_structural_lookalikes(
