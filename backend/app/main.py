@@ -622,6 +622,29 @@ def _trash_relative_path(action: InboxFileAction) -> str:
     return action.trash_relative_path or action.relative_path
 
 
+def _active_trash_items(db) -> list[tuple[InboxFileAction, InboxItem]]:
+    trash_root = _resolve_directory(settings.trash_root, "Trash")
+    rows = db.execute(
+        select(InboxFileAction, InboxItem)
+        .join(InboxItem, InboxItem.id == InboxFileAction.inbox_item_id)
+        .where(InboxFileAction.status.in_(("trashed", "removed")))
+        .order_by(InboxFileAction.created_at.desc())
+    ).all()
+    active_rows: list[tuple[InboxFileAction, InboxItem]] = []
+    stale_ids: list[UUID] = []
+    for action, item in rows:
+        if action.status == "removed" or not _regular_file_exists(
+            trash_root, _trash_relative_path(action), "Trash"
+        ):
+            stale_ids.append(action.id)
+            continue
+        active_rows.append((action, item))
+    if stale_ids:
+        db.execute(delete(InboxFileAction).where(InboxFileAction.id.in_(stale_ids)))
+        db.commit()
+    return active_rows
+
+
 def _move_inbox_item_file(
     db, item: InboxItem, *, trash_relative_path: str
 ) -> InboxFileAction:
@@ -1549,6 +1572,63 @@ def start_inbox_scan() -> InboxScanResult:
             if active_result.recovery_available:
                 detail += " No queued or active task was found; use the recovery action."
             raise HTTPException(status_code=409, detail=detail)
+        active_file_action = db.scalar(
+            select(InboxFileAction.id)
+            .where(InboxFileAction.status.in_(("moving", "restoring")))
+            .limit(1)
+        )
+        if active_file_action is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "Wait for the active Inbox Trash or restore action to finish "
+                    "before scanning."
+                ),
+            )
+        try:
+            settings.trash_root.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            raise HTTPException(
+                status_code=503,
+                detail=f"Could not inspect Trash folder: {error}",
+            ) from error
+        trash_items = _active_trash_items(db)
+        if trash_items:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Empty Trash before starting a new Inbox scan. "
+                    f"{len(trash_items)} item(s) remain; restore them from the Trash view "
+                    "or remove them from the configured Trash folder, then try again."
+                ),
+            )
+
+        previous_items = db.scalars(select(InboxItem)).all()
+        previous_item_ids = [item.id for item in previous_items]
+        for item_id in previous_item_ids:
+            preview_path = inbox_preview_path(settings.preview_root, item_id)
+            try:
+                preview_path.unlink(missing_ok=True)
+            except OSError as error:
+                raise HTTPException(
+                    status_code=503,
+                    detail=f"Could not clear previous Inbox previews: {error}",
+                ) from error
+        if previous_item_ids:
+            db.execute(
+                delete(InboxMatch).where(
+                    InboxMatch.inbox_item_id.in_(previous_item_ids)
+                )
+            )
+            db.execute(
+                delete(InboxFileAction).where(
+                    InboxFileAction.inbox_item_id.in_(previous_item_ids)
+                )
+            )
+            db.execute(
+                delete(InboxItem).where(InboxItem.id.in_(previous_item_ids))
+            )
+
         scan = InboxScan(status="queued")
         db.add(scan)
         db.flush()
@@ -2008,28 +2088,7 @@ def list_trash(
     offset: int = Query(default=0, ge=0),
 ) -> list[TrashItemResult]:
     with SessionLocal() as db:
-        trash_root = _resolve_directory(settings.trash_root, "Trash")
-
-        rows = db.execute(
-            select(InboxFileAction, InboxItem)
-            .join(InboxItem, InboxItem.id == InboxFileAction.inbox_item_id)
-            .where(InboxFileAction.status.in_(("trashed", "removed")))
-            .order_by(InboxFileAction.created_at.desc())
-        ).all()
-        active_rows: list[tuple[InboxFileAction, InboxItem]] = []
-        stale_ids: list[UUID] = []
-        for action, item in rows:
-            if action.status == "removed" or not _regular_file_exists(
-                trash_root, _trash_relative_path(action), "Trash"
-            ):
-                stale_ids.append(action.id)
-                continue
-            active_rows.append((action, item))
-        if stale_ids:
-            db.execute(
-                delete(InboxFileAction).where(InboxFileAction.id.in_(stale_ids))
-            )
-            db.commit()
+        active_rows = _active_trash_items(db)
         return [
             _trash_result(action, item)
             for action, item in active_rows[offset : offset + limit]

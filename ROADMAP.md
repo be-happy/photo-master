@@ -19,6 +19,14 @@ This document tracks completed and planned work. Checked items are complete. See
 
 ## Near term
 
+- [x] Require an empty Trash before starting a new Inbox scan:
+  - Before every Inbox scan, check the current Trash contents. If any items remain, do not enqueue the scan and clearly ask the user to restore them or clear the configured Trash folder.
+  - Never empty Trash, move Inbox files, or delete originals automatically as part of this check.
+  - Once Trash is empty, remove prior Inbox item records and their dependent match/action records and managed Inbox previews before running the existing scan and matching flow. This ensures files at previously used relative paths are processed as fresh Inbox arrivals.
+  - Do not clear Inbox records while a trash/restore action is in progress or while any restorable Trash item remains.
+  - Add regression coverage for blocking scans with non-empty Trash, preserving files and records while blocked, clearing prior Inbox state only after Trash is empty, and successfully processing files at previously used paths. Update the Inbox UI/API messaging and README, then run focused backend tests and the web build.
+  - Validation: all 64 Inbox backend tests and all 4 web tests pass; the production web image builds successfully.
+
 - [x] Extend Source status filters to selected-folder photos:
   - Keep the existing icon filters for the immediate subfolder list and add separate photo-status icon filters to the selected-folder contents, including leaf folders.
   - Apply the photo filters to catalog photos in the current folder, combining active photo filters with AND.

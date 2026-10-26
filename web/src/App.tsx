@@ -3292,7 +3292,11 @@ function App() {
           <div className="catalog-header">
             <div>
               <h2>Inbox</h2>
-              <p>Only an explicit reviewed action moves an incoming file. Originals are never changed.</p>
+              <p>
+                Only an explicit reviewed action moves an incoming file. Originals are never
+                changed. Restore or clear Trash before each scan; a new scan clears the previous
+                Inbox review.
+              </p>
             </div>
             <div className="scan-state">
               <span>

@@ -985,6 +985,183 @@ def test_inbox_scan_endpoint_prevents_parallel_scans(inbox_client, monkeypatch) 
     assert second.status_code == 409
 
 
+def test_inbox_scan_requires_trash_to_be_empty(inbox_client, monkeypatch) -> None:
+    client, test_session, _, inbox_root = inbox_client
+    trash_root = main.settings.trash_root
+    incoming = inbox_root / "trip" / "copy.jpg"
+    incoming.parent.mkdir()
+    incoming.write_bytes(b"inbox file")
+    trashed = trash_root / "trip" / "copy.jpg"
+    trashed.parent.mkdir(parents=True)
+    trashed.write_bytes(b"trashed file")
+
+    with test_session() as db:
+        scan = InboxScan(status="completed")
+        db.add(scan)
+        db.flush()
+        item = InboxItem(
+            scan_id=scan.id,
+            relative_path="trip/copy.jpg",
+            file_name="copy.jpg",
+            status="exact_duplicate",
+        )
+        db.add(item)
+        db.flush()
+        action = InboxFileAction(
+            inbox_item_id=item.id,
+            relative_path=item.relative_path,
+            trash_relative_path=item.relative_path,
+            status="trashed",
+        )
+        db.add(action)
+        db.commit()
+        scan_id = scan.id
+        item_id = item.id
+        action_id = action.id
+
+    preview = inbox_preview_path(tasks.settings.preview_root, item_id)
+    preview.parent.mkdir(parents=True)
+    preview.write_bytes(b"preview")
+    queued = []
+    monkeypatch.setattr(
+        main.scan_inbox,
+        "apply_async",
+        lambda args: queued.append(args),
+    )
+
+    response = client.post("/api/inbox/scans")
+
+    assert response.status_code == 409
+    assert "Empty Trash" in response.json()["detail"]
+    assert "1 item(s) remain" in response.json()["detail"]
+    assert queued == []
+    assert incoming.read_bytes() == b"inbox file"
+    assert trashed.read_bytes() == b"trashed file"
+    assert preview.read_bytes() == b"preview"
+    with test_session() as db:
+        assert db.get(InboxScan, scan_id).status == "completed"
+        assert db.get(InboxItem, item_id) is not None
+        assert db.get(InboxFileAction, action_id).status == "trashed"
+        assert db.scalar(select(func.count()).select_from(InboxScan)) == 1
+
+
+@pytest.mark.parametrize("action_status", ["moving", "restoring"])
+def test_inbox_scan_waits_for_active_trash_action(
+    inbox_client, monkeypatch, action_status: str
+) -> None:
+    client, test_session, _, _ = inbox_client
+    with test_session() as db:
+        scan = InboxScan(status="completed")
+        db.add(scan)
+        db.flush()
+        item = InboxItem(
+            scan_id=scan.id,
+            relative_path="trip/copy.jpg",
+            file_name="copy.jpg",
+            status="exact_duplicate",
+        )
+        db.add(item)
+        db.flush()
+        action = InboxFileAction(
+            inbox_item_id=item.id,
+            relative_path=item.relative_path,
+            status=action_status,
+        )
+        db.add(action)
+        db.commit()
+        item_id = item.id
+        action_id = action.id
+
+    queued = []
+    monkeypatch.setattr(
+        main.scan_inbox,
+        "apply_async",
+        lambda args: queued.append(args),
+    )
+
+    response = client.post("/api/inbox/scans")
+
+    assert response.status_code == 409
+    assert (
+        "Wait for the active Inbox Trash or restore action"
+        in response.json()["detail"]
+    )
+    assert queued == []
+    with test_session() as db:
+        assert db.get(InboxItem, item_id) is not None
+        assert db.get(InboxFileAction, action_id).status == action_status
+
+
+def test_inbox_scan_clears_previous_records_when_trash_is_empty(
+    inbox_client, monkeypatch
+) -> None:
+    client, test_session, photo_root, inbox_root = inbox_client
+    incoming = inbox_root / "trip" / "copy.jpg"
+    incoming.parent.mkdir()
+    _visual_fixture().save(incoming, format="JPEG", quality=90)
+    original_bytes = incoming.read_bytes()
+
+    with test_session() as db:
+        old_scan = InboxScan(status="completed")
+        source = Source(root_path=str(photo_root))
+        db.add_all([old_scan, source])
+        db.flush()
+        photo = Photo(
+            source_id=source.id,
+            file_path=str(photo_root / "catalog.jpg"),
+            file_name="catalog.jpg",
+            file_size=1,
+            availability="available",
+        )
+        old_item = InboxItem(
+            scan_id=old_scan.id,
+            relative_path="trip/copy.jpg",
+            file_name="copy.jpg",
+            status="exact_duplicate",
+        )
+        db.add_all([photo, old_item])
+        db.flush()
+        action = InboxFileAction(
+            inbox_item_id=old_item.id,
+            relative_path=old_item.relative_path,
+            trash_relative_path=old_item.relative_path,
+            status="trashed",
+        )
+        match = InboxMatch(inbox_item_id=old_item.id, photo_id=photo.id)
+        db.add_all([action, match])
+        db.commit()
+        old_item_id = old_item.id
+        action_id = action.id
+
+    old_preview = inbox_preview_path(tasks.settings.preview_root, old_item_id)
+    old_preview.parent.mkdir(parents=True)
+    old_preview.write_bytes(b"old preview")
+
+    monkeypatch.setattr(
+        main.scan_inbox,
+        "apply_async",
+        lambda args: tasks.scan_inbox.run(*args),
+    )
+
+    response = client.post("/api/inbox/scans")
+
+    assert response.status_code == 202
+    assert incoming.read_bytes() == original_bytes
+    assert not old_preview.exists()
+    inbox_response = client.get("/api/inbox")
+    assert inbox_response.status_code == 200
+    assert inbox_response.json()["scan"]["status"] == "completed"
+    assert len(inbox_response.json()["items"]) == 1
+    assert inbox_response.json()["items"][0]["relative_path"] == "trip/copy.jpg"
+    assert inbox_response.json()["items"][0]["id"] != str(old_item_id)
+    with test_session() as db:
+        assert db.get(InboxItem, old_item_id) is None
+        assert db.get(InboxFileAction, action_id) is None
+        assert db.scalar(
+            select(InboxMatch).where(InboxMatch.inbox_item_id == old_item_id)
+        ) is None
+
+
 def test_inbox_stale_scan_can_be_recovered(inbox_client, monkeypatch) -> None:
     client, test_session, _, _ = inbox_client
     with test_session() as db:
