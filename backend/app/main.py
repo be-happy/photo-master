@@ -2,6 +2,8 @@ from collections import defaultdict
 from contextlib import asynccontextmanager
 from datetime import date, datetime, time, timedelta, timezone
 import errno
+from heapq import merge as merge_sorted
+from itertools import chain
 import os
 from pathlib import Path, PurePosixPath
 import shutil
@@ -1010,6 +1012,18 @@ def library_source_inventory(
     folder: str = Query(default=""),
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
+    processing_incomplete_filter: Literal["all", "present", "missing"] = Query(
+        default="all"
+    ),
+    preview_unavailable_filter: Literal["all", "present", "missing"] = Query(
+        default="all"
+    ),
+    exact_fingerprint_missing_filter: Literal["all", "present", "missing"] = Query(
+        default="all"
+    ),
+    visual_fingerprint_missing_filter: Literal["all", "present", "missing"] = Query(
+        default="all"
+    ),
 ) -> LibrarySourceInventory:
     normalized_folder = _normalized_library_folder(folder)
     root = settings.photo_root.resolve()
@@ -1144,6 +1158,15 @@ def library_source_inventory(
 
     files: list[LibrarySourceFile] = []
     total = 0
+    photo_filters_by_metric = {
+        "processing_incomplete": processing_incomplete_filter,
+        "preview_unavailable": preview_unavailable_filter,
+        "exact_fingerprint_missing": exact_fingerprint_missing_filter,
+        "visual_fingerprint_missing": visual_fingerprint_missing_filter,
+    }
+    photo_filters_active = any(
+        value != "all" for value in photo_filters_by_metric.values()
+    )
     if folder_available:
         photo_relative_path = func.substr(
             Photo.file_path, len(root.as_posix()) + 2
@@ -1171,20 +1194,24 @@ def library_source_inventory(
         with SessionLocal() as db:
             saved_total = 0
             known_paths: set[str] = set()
+            page: list[tuple] = []
             if source_id is not None:
-                saved_total = (
-                    db.scalar(
-                        select(func.count()).select_from(Photo).where(*photo_filters)
+                if not photo_filters_active:
+                    saved_total = (
+                        db.scalar(
+                            select(func.count())
+                            .select_from(Photo)
+                            .where(*photo_filters)
+                        )
+                        or 0
+                    ) + (
+                        db.scalar(
+                            select(func.count())
+                            .select_from(UnsupportedFile)
+                            .where(*unsupported_filters)
+                        )
+                        or 0
                     )
-                    or 0
-                ) + (
-                    db.scalar(
-                        select(func.count())
-                        .select_from(UnsupportedFile)
-                        .where(*unsupported_filters)
-                    )
-                    or 0
-                )
                 relative_paths = list(discovered_file_metadata)
                 for start in range(0, len(relative_paths), 400):
                     path_batch = relative_paths[start : start + 400]
@@ -1221,45 +1248,160 @@ def library_source_inventory(
                 ),
                 key=lambda row: row[2].lower(),
             )
-            total = saved_total + len(new_rows)
-            if offset < len(new_rows):
-                page = new_rows[offset : offset + limit]
-                saved_offset = 0
-                saved_limit = limit - len(page)
-            else:
-                page = []
-                saved_offset = offset - len(new_rows)
-                saved_limit = limit
+            if source_id is not None:
+                if photo_filters_active:
+                    filtered_photo_conditions = list(photo_filters)
+                    if processing_incomplete_filter == "present":
+                        filtered_photo_conditions.append(
+                            Photo.processing_status == "complete"
+                        )
+                    elif processing_incomplete_filter == "missing":
+                        filtered_photo_conditions.append(
+                            Photo.processing_status != "complete"
+                        )
+                    if exact_fingerprint_missing_filter == "present":
+                        filtered_photo_conditions.append(
+                            and_(
+                                PhotoFingerprint.sha256.is_not(None),
+                                PhotoFingerprint.sha256 != "",
+                            )
+                        )
+                    elif exact_fingerprint_missing_filter == "missing":
+                        filtered_photo_conditions.append(
+                            or_(
+                                PhotoFingerprint.sha256.is_(None),
+                                PhotoFingerprint.sha256 == "",
+                            )
+                        )
+                    if visual_fingerprint_missing_filter == "present":
+                        filtered_photo_conditions.append(
+                            and_(
+                                PhotoFingerprint.visual_hash.is_not(None),
+                                PhotoFingerprint.visual_hash != "",
+                                PhotoFingerprint.visual_color_hash.is_not(None),
+                                PhotoFingerprint.visual_color_hash != "",
+                            )
+                        )
+                    elif visual_fingerprint_missing_filter == "missing":
+                        filtered_photo_conditions.append(
+                            or_(
+                                PhotoFingerprint.visual_hash.is_(None),
+                                PhotoFingerprint.visual_hash == "",
+                                PhotoFingerprint.visual_color_hash.is_(None),
+                                PhotoFingerprint.visual_color_hash == "",
+                            )
+                        )
+                    photo_rows = db.execute(
+                        select(
+                            Photo.id,
+                            photo_relative_path,
+                            Photo.processing_status,
+                            PhotoFingerprint.sha256,
+                            PhotoFingerprint.visual_hash,
+                            PhotoFingerprint.visual_color_hash,
+                        )
+                        .outerjoin(
+                            PhotoFingerprint,
+                            PhotoFingerprint.photo_id == Photo.id,
+                        )
+                        .where(*filtered_photo_conditions)
+                        .order_by(func.lower(photo_relative_path), Photo.id)
+                        .execution_options(yield_per=1000)
+                    )
 
-            if source_id is not None and saved_limit > 0:
-                page_keys = union_all(
-                    select(
-                        literal("photo").label("kind"),
-                        Photo.id.label("record_id"),
-                        photo_relative_path.label("relative_path"),
-                    ).where(*photo_filters),
-                    select(
-                        literal("unsupported").label("kind"),
-                        UnsupportedFile.id.label("record_id"),
-                        UnsupportedFile.relative_path.label("relative_path"),
-                    ).where(*unsupported_filters                    ),
-                ).subquery()
-                saved_page = db.execute(
-                    select(
-                        page_keys.c.kind,
-                        page_keys.c.record_id,
-                        page_keys.c.relative_path,
+                    def matching_photo_rows():
+                        for row in photo_rows:
+                            status_present = {
+                                "processing_incomplete": row.processing_status
+                                == "complete",
+                                "preview_unavailable": (
+                                    library_preview_path(
+                                        settings.preview_root, row.id
+                                    ).is_file()
+                                    if preview_unavailable_filter != "all"
+                                    else True
+                                ),
+                                "exact_fingerprint_missing": bool(row.sha256),
+                                "visual_fingerprint_missing": bool(
+                                    row.visual_hash and row.visual_color_hash
+                                ),
+                            }
+                            if all(
+                                selected == "all"
+                                or status_present[key]
+                                == (selected == "present")
+                                for key, selected in photo_filters_by_metric.items()
+                            ):
+                                yield ("photo", row.id, row[1], None, None)
+
+                    unsupported_rows = db.execute(
+                        select(
+                            UnsupportedFile.id,
+                            UnsupportedFile.relative_path,
+                        )
+                        .where(*unsupported_filters)
+                        .order_by(
+                            func.lower(UnsupportedFile.relative_path),
+                            UnsupportedFile.id,
+                        )
+                        .execution_options(yield_per=1000)
                     )
-                    .order_by(
-                        func.lower(page_keys.c.relative_path), page_keys.c.kind
+                    saved_rows = merge_sorted(
+                        matching_photo_rows(),
+                        (
+                            ("unsupported", row.id, row.relative_path, None, None)
+                            for row in unsupported_rows
+                        ),
+                        key=lambda row: row[2].lower(),
                     )
-                    .offset(saved_offset)
-                    .limit(saved_limit)
-                ).all()
-                page.extend(
-                    (kind, record_id, relative_path, None, None)
-                    for kind, record_id, relative_path in saved_page
-                )
+                    filtered_rows = chain(new_rows, saved_rows)
+                    for row_index, row in enumerate(filtered_rows):
+                        total = row_index + 1
+                        if offset <= row_index < offset + limit:
+                            page.append(row)
+                else:
+                    total = saved_total + len(new_rows)
+                    if offset < len(new_rows):
+                        page = new_rows[offset : offset + limit]
+                        saved_offset = 0
+                        saved_limit = limit - len(page)
+                    else:
+                        saved_offset = offset - len(new_rows)
+                        saved_limit = limit
+
+                    if saved_limit > 0:
+                        page_keys = union_all(
+                            select(
+                                literal("photo").label("kind"),
+                                Photo.id.label("record_id"),
+                                photo_relative_path.label("relative_path"),
+                            ).where(*photo_filters),
+                            select(
+                                literal("unsupported").label("kind"),
+                                UnsupportedFile.id.label("record_id"),
+                                UnsupportedFile.relative_path.label("relative_path"),
+                            ).where(*unsupported_filters),
+                        ).subquery()
+                        saved_page = db.execute(
+                            select(
+                                page_keys.c.kind,
+                                page_keys.c.record_id,
+                                page_keys.c.relative_path,
+                            )
+                            .order_by(
+                                func.lower(page_keys.c.relative_path),
+                                page_keys.c.kind,
+                            )
+                            .offset(saved_offset)
+                            .limit(saved_limit)
+                        ).all()
+                        page.extend(
+                            (kind, record_id, relative_path, None, None)
+                            for kind, record_id, relative_path in saved_page
+                        )
+            else:
+                total = len(new_rows)
+                page = new_rows[offset : offset + limit]
             photo_ids = [
                 record_id for kind, record_id, *_ in page if kind == "photo"
             ]

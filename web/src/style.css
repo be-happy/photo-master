@@ -320,6 +320,9 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
 .source-current-folder, .source-file-heading, .source-folder-row, .source-pagination, .source-pagination > div { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .source-current-folder h3 { margin: 0 0 4px; font: 600 14px Manrope, sans-serif; }
 .source-current-folder p { margin: 0; color: var(--muted); font-size: 10px; }
+.source-photo-filters { display: flex; align-items: end; flex-wrap: wrap; gap: 8px 16px; padding: 9px; border: 1px solid var(--line); border-radius: 6px; background: #191a17; }
+.source-photo-filters > strong { align-self: center; color: #d1d4c9; font-size: 9px; }
+.source-photo-filters .source-folder-filter { min-width: 110px; }
 .source-scan-state { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 10px; border: 1px solid #6a5b36; border-radius: 6px; background: #322e20; }
 .source-scan-state > div { display: grid; gap: 5px; min-width: 0; }
 .source-scan-state strong { color: #edcf9a; font-size: 10px; text-transform: capitalize; }

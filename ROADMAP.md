@@ -19,6 +19,14 @@ This document tracks completed and planned work. Checked items are complete. See
 
 ## Near term
 
+- [x] Extend Source status filters to selected-folder photos:
+  - Keep the existing icon filters for the immediate subfolder list and add separate photo-status icon filters to the selected-folder contents, including leaf folders.
+  - Apply the photo filters to catalog photos in the current folder, combining active photo filters with AND.
+  - For individual photos, support `all`, `present`, and `missing`; retain `none` as a folder-only state because an individual catalog photo cannot have no cataloged photos.
+  - Keep unsupported and newly discovered files visible regardless of photo status filters.
+  - Apply photo filters before pagination and calculate totals from filtered catalog photos so pages and result counts stay consistent.
+  - Add frontend/backend coverage for leaf-folder filtering, mixed file kinds, combined filters, and filtered pagination; update README and run focused checks.
+
 - [x] Add status icons and filters to the Library Source folder view:
   - Show compact status icons beside each folder name for processing completeness, preview availability, exact fingerprint availability, and visual fingerprint availability.
   - For each icon, use `none` when the folder subtree has no cataloged photos, `present` when it has cataloged photos and all satisfy that status, and `missing` when one or more cataloged photos do not. Keep the existing recursive counts available in the folder view.

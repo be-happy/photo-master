@@ -25,6 +25,7 @@ export type SourceFolderMetric =
   (typeof sourceFolderMetricDefinitions)[number]["key"];
 export type SourceFolderFilterState = "all" | "none" | "present" | "missing";
 export type SourceFolderStatus = Exclude<SourceFolderFilterState, "all"> | "unknown";
+export type SourcePhotoFilterState = Exclude<SourceFolderFilterState, "none">;
 
 export type SourceFolderStatusCounts = Record<SourceFolderMetric, number> & {
   cataloged_photos: number;
@@ -39,8 +40,16 @@ export type SourceFolderFilters = Record<
   SourceFolderMetric,
   SourceFolderFilterState
 >;
+export type SourcePhotoFilters = Record<SourceFolderMetric, SourcePhotoFilterState>;
 
 export const defaultSourceFolderFilters: SourceFolderFilters = {
+  processing_incomplete: "all",
+  preview_unavailable: "all",
+  exact_fingerprint_missing: "all",
+  visual_fingerprint_missing: "all",
+};
+
+export const defaultSourcePhotoFilters: SourcePhotoFilters = {
   processing_incomplete: "all",
   preview_unavailable: "all",
   exact_fingerprint_missing: "all",

@@ -2,12 +2,14 @@ import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import { buildCameraReportTree, type CameraReportNode } from "./cameraReport";
 import {
   defaultSourceFolderFilters,
+  defaultSourcePhotoFilters,
   filterSourceFolders,
   sourceFolderMetricDefinitions,
   sourceFolderStatus,
   type SourceFolderFilterState,
   type SourceFolderMetric,
   type SourceFolderStatus,
+  type SourcePhotoFilters,
 } from "./sourceFolders";
 
 type Photo = {
@@ -847,6 +849,8 @@ function App() {
   const [sourceInventory, setSourceInventory] = useState<LibrarySourceInventory | null>(null);
   const [sourceFolder, setSourceFolder] = useState("");
   const [sourceFolderFilters, setSourceFolderFilters] = useState(defaultSourceFolderFilters);
+  const [sourcePhotoFilters, setSourcePhotoFilters] =
+    useState<SourcePhotoFilters>(defaultSourcePhotoFilters);
   const [sourceOffset, setSourceOffset] = useState(0);
   const [sourceReload, setSourceReload] = useState(0);
   const [sourceLoading, setSourceLoading] = useState(false);
@@ -1025,6 +1029,9 @@ function App() {
         limit: "100",
         offset: String(sourceOffset),
       });
+      for (const [key, value] of Object.entries(sourcePhotoFilters)) {
+        params.set(`${key}_filter`, value);
+      }
       try {
         const result = await api<LibrarySourceInventory>(
           `/library/source?${params.toString()}`,
@@ -1051,7 +1058,7 @@ function App() {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [activeView, sourceFolder, sourceOffset, sourceReload]);
+  }, [activeView, sourceFolder, sourceOffset, sourceReload, sourcePhotoFilters]);
 
   async function showUnsupportedFiles(
     selection: { location: "library" | "inbox"; extension: string | null },
@@ -1782,6 +1789,9 @@ function App() {
   const sourceFolderFiltersActive = sourceFolderMetricDefinitions.some(
     ({ key }) => sourceFolderFilters[key] !== "all",
   );
+  const sourcePhotoFiltersActive = sourceFolderMetricDefinitions.some(
+    ({ key }) => sourcePhotoFilters[key] !== "all",
+  );
 
   return (
     <main className={`shell ${activeView === "source" ? "source-shell" : ""}`}>
@@ -2440,6 +2450,66 @@ function App() {
               </div>
             )}
 
+            {sourceInventory?.folder_available && (
+              <div className="source-photo-filters" aria-label="Filter catalog photos">
+                <strong>Filter catalog photos</strong>
+                {sourceFolderMetricDefinitions.map(({ key, label, icon }) => (
+                  <div
+                    className="source-folder-filter"
+                    key={key}
+                    role="group"
+                    aria-label={`${label} photo status filter`}
+                  >
+                    <span>{label}</span>
+                    <div className="source-folder-filter-options">
+                      {(["all", "present", "missing"] as const).map((state) => {
+                        const selected = sourcePhotoFilters[key] === state;
+                        const stateLabel = state === "all" ? "All states" : state;
+                        return (
+                          <button
+                            className={`source-folder-filter-option ${selected ? "selected" : ""}`}
+                            type="button"
+                            key={state}
+                            aria-label={`${label} photos: ${stateLabel}`}
+                            aria-pressed={selected}
+                            title={`${label} photos: ${stateLabel}`}
+                            onClick={() => {
+                              setSourcePhotoFilters((current) => ({
+                                ...current,
+                                [key]: state,
+                              }));
+                              setSourceOffset(0);
+                            }}
+                          >
+                            <SourceStatusIcon
+                              name={icon}
+                              label=""
+                              active={state === "present"}
+                              error={state === "missing"}
+                              state={state === "all" ? undefined : state}
+                              decorative
+                            />
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ))}
+                {sourcePhotoFiltersActive && (
+                  <button
+                    className="text-button source-folder-filter-clear"
+                    type="button"
+                    onClick={() => {
+                      setSourcePhotoFilters(defaultSourcePhotoFilters);
+                      setSourceOffset(0);
+                    }}
+                  >
+                    Clear photo filters
+                  </button>
+                )}
+              </div>
+            )}
+
             {sourceLoading ? (
               <p className="muted-panel">Loading folder contents…</p>
             ) : !sourceInventory ? (
@@ -2465,8 +2535,9 @@ function App() {
                 )}
                 {sourceInventory.folder_available && sourceInventory.files.length === 0 ? (
                   <p className="muted-panel source-empty">
-                    No files found in this folder. Scan this folder to discover current files
-                    and update its inventory.
+                    {sourcePhotoFiltersActive
+                      ? "No catalog photos match these filters."
+                      : "No files found in this folder. Scan this folder to discover current files and update its inventory."}
                   </p>
                 ) : sourceInventory.folder_available && (
                   <div className="source-file-list">

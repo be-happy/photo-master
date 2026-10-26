@@ -607,6 +607,97 @@ def test_source_inventory_marks_reported_nested_folder_counts_known(
     }
 
 
+def test_source_inventory_filters_catalog_photos_before_pagination(
+    exclusion_app,
+) -> None:
+    client, test_session, photo_root = exclusion_app
+    folder = photo_root / "album"
+    folder.mkdir()
+    ready_path = folder / "ready.jpg"
+    missing_path = folder / "missing.jpg"
+    ready_path.write_bytes(b"ready")
+    missing_path.write_bytes(b"missing")
+    (folder / "00-new.jpg").write_bytes(b"new")
+    unsupported_path = folder / "zzz-clip.mov"
+    unsupported_path.write_bytes(b"unsupported")
+
+    with test_session() as db:
+        source = Source(root_path=str(photo_root), status="online")
+        db.add(source)
+        db.flush()
+        ready = Photo(
+            source_id=source.id,
+            file_path=str(ready_path),
+            file_name=ready_path.name,
+            processing_status="complete",
+        )
+        missing = Photo(
+            source_id=source.id,
+            file_path=str(missing_path),
+            file_name=missing_path.name,
+            processing_status="failed",
+        )
+        db.add_all([ready, missing])
+        db.flush()
+        ready_preview = library_preview_path(tasks.settings.preview_root, ready.id)
+        ready_preview.parent.mkdir(parents=True, exist_ok=True)
+        ready_preview.write_bytes(b"preview")
+        ready.thumbnail_path = str(ready_preview)
+        db.add(
+            PhotoFingerprint(
+                photo_id=ready.id,
+                file_size=ready_path.stat().st_size,
+                modified_ns=ready_path.stat().st_mtime_ns,
+                sha256="a" * 64,
+                visual_hash="0" * 16,
+                visual_color_hash="b" * 48,
+            )
+        )
+        db.add(
+            UnsupportedFile(
+                location="library",
+                relative_path="album/zzz-clip.mov",
+                extension=".mov",
+                file_size=unsupported_path.stat().st_size,
+                modified_ns=unsupported_path.stat().st_mtime_ns,
+                last_seen_scan_id=uuid4(),
+            )
+        )
+        db.commit()
+
+    params = (
+        "folder=album&limit=1&processing_incomplete_filter=missing"
+        "&preview_unavailable_filter=missing"
+        "&exact_fingerprint_missing_filter=missing"
+        "&visual_fingerprint_missing_filter=missing"
+    )
+    pages = [
+        client.get(f"/api/library/source?{params}&offset={offset}").json()
+        for offset in (0, 1, 2)
+    ]
+    assert [page["total"] for page in pages] == [3, 3, 3]
+    assert [page["files"][0]["kind"] for page in pages] == [
+        "new",
+        "photo",
+        "unsupported",
+    ]
+    assert pages[1]["files"][0]["file_name"] == "missing.jpg"
+    assert pages[2]["files"][0]["file_name"] == "zzz-clip.mov"
+
+    no_matching_photos = client.get(
+        "/api/library/source?folder=album&processing_incomplete_filter=present"
+        "&preview_unavailable_filter=missing"
+    ).json()
+    assert no_matching_photos["total"] == 2
+    assert [file["kind"] for file in no_matching_photos["files"]] == [
+        "new",
+        "unsupported",
+    ]
+    assert client.get(
+        "/api/library/source?folder=album&preview_unavailable_filter=none"
+    ).status_code == 422
+
+
 def test_source_inventory_discovers_new_files_and_paginates_without_catalog_changes(
     exclusion_app,
 ) -> None:
