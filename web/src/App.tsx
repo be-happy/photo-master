@@ -3,7 +3,6 @@ import { buildCameraReportTree, type CameraReportNode } from "./cameraReport";
 import {
   defaultSourceFolderFilters,
   filterSourceFolders,
-  isSourceFolderFilterState,
   sourceFolderMetricDefinitions,
   sourceFolderStatus,
   type SourceFolderFilterState,
@@ -154,12 +153,14 @@ function SourceStatusIcon({
   active,
   error = false,
   state,
+  decorative = false,
 }: {
   name: SourceStatusIconName;
   label: string;
   active: boolean;
   error?: boolean;
   state?: SourceFolderStatus;
+  decorative?: boolean;
 }) {
   const statusClass = state
     ? state === "present"
@@ -171,9 +172,10 @@ function SourceStatusIcon({
   return (
     <span
       className={`source-status-icon ${statusClass} ${state ? `state-${state}` : ""}`}
-      role="img"
-      aria-label={label}
-      title={label}
+      aria-hidden={decorative ? true : undefined}
+      role={decorative ? undefined : "img"}
+      aria-label={decorative ? undefined : label}
+      title={decorative ? undefined : label}
     >
       {state === "unknown" ? (
         <span aria-hidden="true">?</span>
@@ -2242,27 +2244,47 @@ function App() {
                 </div>
                 {sourceInventory && sourceInventory.folders.length > 0 && (
                   <div className="source-folder-filters" aria-label="Filter folders by status">
-                    {sourceFolderMetricDefinitions.map(({ key, label }) => (
-                      <label className="source-folder-filter" key={key}>
+                    {sourceFolderMetricDefinitions.map(({ key, label, icon }) => (
+                      <div
+                        className="source-folder-filter"
+                        key={key}
+                        role="group"
+                        aria-label={`${label} folder status filter`}
+                      >
                         <span>{label}</span>
-                        <select
-                          aria-label={`${label} folder status filter`}
-                          value={sourceFolderFilters[key]}
-                          onChange={(event) => {
-                            const value = event.currentTarget.value;
-                            if (!isSourceFolderFilterState(value)) return;
-                            setSourceFolderFilters((current) => ({
-                              ...current,
-                              [key]: value,
-                            }));
-                          }}
-                        >
-                          <option value="all">All</option>
-                          <option value="none">None</option>
-                          <option value="present">Present</option>
-                          <option value="missing">Missing</option>
-                        </select>
-                      </label>
+                        <div className="source-folder-filter-options">
+                          {(["all", "none", "present", "missing"] as const).map((state) => {
+                            const selected = sourceFolderFilters[key] === state;
+                            const stateLabel =
+                              state === "all" ? "All states" : state;
+                            return (
+                              <button
+                                className={`source-folder-filter-option ${selected ? "selected" : ""}`}
+                                type="button"
+                                key={state}
+                                aria-label={`${label}: ${stateLabel}`}
+                                aria-pressed={selected}
+                                title={`${label}: ${stateLabel}`}
+                                onClick={() =>
+                                  setSourceFolderFilters((current) => ({
+                                    ...current,
+                                    [key]: state,
+                                  }))
+                                }
+                              >
+                                <SourceStatusIcon
+                                  name={icon}
+                                  label=""
+                                  active={state === "present"}
+                                  error={state === "missing"}
+                                  state={state === "all" ? undefined : state}
+                                  decorative
+                                />
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
                     ))}
                     {sourceFolderFiltersActive && (
                       <button

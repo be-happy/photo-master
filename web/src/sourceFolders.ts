@@ -47,17 +47,6 @@ export const defaultSourceFolderFilters: SourceFolderFilters = {
   visual_fingerprint_missing: "all",
 };
 
-export function isSourceFolderFilterState(
-  value: string,
-): value is SourceFolderFilterState {
-  return (
-    value === "all" ||
-    value === "none" ||
-    value === "present" ||
-    value === "missing"
-  );
-}
-
 export function sourceFolderStatus(
   folder: SourceFolderStatusRecord,
   metric: SourceFolderMetric,
