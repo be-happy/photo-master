@@ -120,6 +120,7 @@ class LibraryReport(BaseModel):
 
 
 class LibrarySourceCounts(BaseModel):
+    cataloged_photos: int = 0
     processing_incomplete: int = 0
     preview_unavailable: int = 0
     exact_fingerprint_missing: int = 0
@@ -131,6 +132,7 @@ class LibrarySourceFolder(BaseModel):
     relative_path: str
     available: bool
     is_new: bool = False
+    counts_known: bool = False
     counts: LibrarySourceCounts
 
 
@@ -165,6 +167,7 @@ class LibrarySourceInventory(BaseModel):
     folder: str
     folder_available: bool
     folder_is_new: bool = False
+    counts_known: bool = False
     counts: LibrarySourceCounts
     folders: list[LibrarySourceFolder]
     total: int

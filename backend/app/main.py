@@ -932,6 +932,7 @@ def _library_source_summary(source_id: UUID, root: Path) -> dict:
     folder_counts: dict[str, dict[str, int]] = {}
     folders: dict[str, str] = {}
     source_counts = {
+        "cataloged_photos": 0,
         "processing_incomplete": 0,
         "preview_unavailable": 0,
         "exact_fingerprint_missing": 0,
@@ -970,6 +971,7 @@ def _library_source_summary(source_id: UUID, root: Path) -> dict:
                     not row.visual_hash or not row.visual_color_hash
                 ),
             }
+            source_counts["cataloged_photos"] += 1
             for key, value in photo_counts.items():
                 source_counts[key] += value
             folder_parts = relative_path.split("/")[:-1]
@@ -979,6 +981,7 @@ def _library_source_summary(source_id: UUID, root: Path) -> dict:
                 counts = folder_counts.setdefault(
                     folder_path, {key: 0 for key in source_counts}
                 )
+                counts["cataloged_photos"] += 1
                 for key, value in photo_counts.items():
                     counts[key] += value
 
@@ -1030,6 +1033,7 @@ def library_source_inventory(
     if source_id is None:
         summary = {
             "source_counts": {
+                "cataloged_photos": 0,
                 "processing_incomplete": 0,
                 "preview_unavailable": 0,
                 "exact_fingerprint_missing": 0,
@@ -1055,6 +1059,7 @@ def library_source_inventory(
         else folder_counts.get(
             normalized_folder,
             {
+                "cataloged_photos": 0,
                 "processing_incomplete": 0,
                 "preview_unavailable": 0,
                 "exact_fingerprint_missing": 0,
@@ -1062,7 +1067,11 @@ def library_source_inventory(
             },
         )
     )
-    saved_folder_paths = set(folders)
+    saved_folder_paths = set(summary["folders"])
+    counts_known = bool(
+        source_id is not None
+        and (not normalized_folder or normalized_folder in saved_folder_paths)
+    )
     folder_is_new = bool(
         normalized_folder
         and folder_available
@@ -1344,6 +1353,7 @@ def library_source_inventory(
         folder=normalized_folder,
         folder_available=folder_available,
         folder_is_new=folder_is_new,
+        counts_known=counts_known,
         counts=LibrarySourceCounts(**current_counts),
         folders=[
             LibrarySourceFolder(
@@ -1354,10 +1364,12 @@ def library_source_inventory(
                     and _library_folder_is_accessible(root, relative_path)
                 ),
                 is_new=relative_path in discovered_folder_paths,
+                counts_known=relative_path in saved_folder_paths,
                 counts=LibrarySourceCounts(
                     **folder_counts.get(
                         relative_path,
                         {
+                            "cataloged_photos": 0,
                             "processing_incomplete": 0,
                             "preview_unavailable": 0,
                             "exact_fingerprint_missing": 0,

@@ -306,6 +306,10 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
 .source-folder-nav-heading { display: flex; align-items: center; justify-content: space-between; margin-bottom: 9px; color: var(--muted); }
 .source-folder-nav-heading h3 { margin: 0; color: #d1d4c9; font: 600 11px Manrope, sans-serif; }
 .source-folder-nav-heading span { font-size: 9px; }
+.source-folder-filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 7px; margin-bottom: 10px; }
+.source-folder-filter { display: grid; gap: 3px; min-width: 0; color: var(--muted); font-size: 8px; }
+.source-folder-filter select { min-width: 0; padding: 5px 7px; border: 1px solid var(--line); border-radius: 4px; background: #191a17; color: #d1d4c9; font: inherit; font-size: 9px; }
+.source-folder-filter-clear { justify-self: start; align-self: end; margin: 0; font-size: 9px; }
 .source-folder-detail { display: grid; gap: 12px; min-width: 0; }
 .source-current-folder, .source-file-heading, .source-folder-row, .source-pagination, .source-pagination > div { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .source-current-folder h3 { margin: 0 0 4px; font: 600 14px Manrope, sans-serif; }
@@ -320,10 +324,16 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
 .source-folder-row { display: grid; gap: 6px; padding: 8px 0; border-bottom: 1px solid #30312c; }
 .source-folder-row-main { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 6px; }
 .source-folder-title { display: grid; gap: 4px; min-width: 0; }
+.source-folder-title-line { display: flex; align-items: center; gap: 5px; min-width: 0; }
 .source-folder-link { display: flex; align-items: center; gap: 9px; min-width: 0; padding: 0; border: 0; color: #d1d4c9; background: transparent; text-align: left; }
+.source-folder-link strong { min-width: 0; }
 .source-folder-link span { color: var(--accent); }
-.source-folder-link strong { overflow: hidden; font-size: 10px; font-weight: 500; text-overflow: ellipsis; }
+.source-folder-link strong { overflow: hidden; font-size: 10px; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
 .source-folder-name { color: #edcf9a; font-size: 10px; font-weight: 500; overflow-wrap: anywhere; }
+.source-folder-status-icons { display: flex; flex: 0 0 auto; align-items: center; gap: 1px; }
+.source-folder-status-icons .source-status-icon { width: 15px; height: 15px; }
+.source-folder-status-icons .source-status-icon svg { width: 13px; height: 13px; }
+.source-folder-status-icons .state-unknown { color: #a3a597; font-size: 11px; font-weight: 700; }
 .source-folder-unavailable { margin-left: auto; color: #e2bd77; font-size: 9px; }
 .source-folder-new { color: var(--accent); font-size: 8px; font-weight: 600; }
 .source-folder-row.new { border-bottom-color: #49533a; }
@@ -387,6 +397,7 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
   .unsupported-file-pagination { align-items: flex-start; flex-direction: column; }
  .source-current-folder, .source-file-heading, .source-scan-state { align-items: flex-start; flex-direction: column; }
  .source-folder-row-main { grid-template-columns: minmax(0, 1fr); }
+ .source-folder-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
  .source-scan-folder { justify-self: start; }
  .source-folder-unavailable { margin-left: 0; }
  .source-metadata { grid-template-columns: repeat(2, minmax(0, 1fr)); }

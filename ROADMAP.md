@@ -19,6 +19,13 @@ This document tracks completed and planned work. Checked items are complete. See
 
 ## Near term
 
+- [x] Add status icons and filters to the Library Source folder view:
+  - Show compact status icons beside each folder name for processing completeness, preview availability, exact fingerprint availability, and visual fingerprint availability.
+  - For each icon, use `none` when the folder subtree has no cataloged photos, `present` when it has cataloged photos and all satisfy that status, and `missing` when one or more cataloged photos do not. Keep the existing recursive counts available in the folder view.
+  - Let users filter the folder list by each status and state; combine active filters with AND. Do not change the contents or pagination of the selected folder.
+  - Keep counts and icon states unknown (`?`) when there is no saved inventory to establish them; do not treat unknown as `none`. Show zero for known folders with no cataloged photos.
+  - Add regression coverage for all three icon states, combined filters, recursive folder summaries, and unknown versus known-empty folders, including a nested path such as `2005/2005.08.27`. Preserve new-folder discovery, unavailable-source behavior, read-only originals, and cache invalidation. Update README and run the focused frontend/backend checks.
+
 - [x] Add a browsable Library source inventory with targeted rescans:
   - Browse the configured Library source by folder with paged entries for supported catalog photos and inventoried unsupported files; show stored file facts, availability/processing state, errors, preview/fingerprint presence, and extracted photo metadata.
   - For a supported catalog photo, allow an explicit per-file reprocess that reads the original and refreshes its metadata, preview, and fingerprints without modifying the source file.

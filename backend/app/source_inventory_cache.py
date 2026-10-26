@@ -7,7 +7,7 @@ from redis.exceptions import RedisError
 
 logger = logging.getLogger(__name__)
 
-_CACHE_KEY = "library:source-inventory:summary:v1"
+_CACHE_KEY = "library:source-inventory:summary:v2"
 _CACHE_TTL_SECONDS = 120
 _MAX_CACHE_BYTES = 4 * 1024 * 1024
 

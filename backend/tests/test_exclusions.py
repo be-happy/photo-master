@@ -497,7 +497,9 @@ def test_library_source_inventory_lists_folders_and_saved_file_details(
             "relative_path": "album",
             "available": True,
             "is_new": False,
+            "counts_known": True,
             "counts": {
+                "cataloged_photos": 2,
                 "processing_incomplete": 1,
                 "preview_unavailable": 1,
                 "exact_fingerprint_missing": 1,
@@ -513,7 +515,10 @@ def test_library_source_inventory_lists_folders_and_saved_file_details(
     assert result["offset"] == 0
     assert result["limit"] == 1
     assert result["folder_available"] is True
+    assert result["folder_is_new"] is False
+    assert result["counts_known"] is True
     assert result["counts"] == {
+        "cataloged_photos": 2,
         "processing_incomplete": 1,
         "preview_unavailable": 1,
         "exact_fingerprint_missing": 1,
@@ -525,7 +530,9 @@ def test_library_source_inventory_lists_folders_and_saved_file_details(
             "relative_path": "album/nested",
             "available": True,
             "is_new": False,
+            "counts_known": True,
             "counts": {
+                "cataloged_photos": 1,
                 "processing_incomplete": 1,
                 "preview_unavailable": 1,
                 "exact_fingerprint_missing": 1,
@@ -547,6 +554,57 @@ def test_library_source_inventory_lists_folders_and_saved_file_details(
     assert photo_result["preview_available"] is True
     assert photo_result["exact_fingerprint_available"] is True
     assert photo_result["visual_fingerprint_available"] is True
+
+
+def test_source_inventory_marks_reported_nested_folder_counts_known(
+    exclusion_app,
+) -> None:
+    client, test_session, photo_root = exclusion_app
+    photo_path = photo_root / "2005" / "2005.08.27" / "photo.jpg"
+    photo_path.parent.mkdir(parents=True)
+    Image.new("RGB", (32, 24), "#74839a").save(photo_path)
+    with test_session() as db:
+        source = Source(root_path=str(photo_root), status="online")
+        db.add(source)
+        db.flush()
+        photo = Photo(
+            source_id=source.id,
+            file_path=str(photo_path),
+            file_name=photo_path.name,
+            file_size=photo_path.stat().st_size,
+            availability="available",
+            processing_status="complete",
+        )
+        db.add(photo)
+        db.flush()
+        preview_path = library_preview_path(tasks.settings.preview_root, photo.id)
+        preview_path.parent.mkdir(parents=True, exist_ok=True)
+        preview_path.write_bytes(b"preview")
+        photo.thumbnail_path = str(preview_path)
+        db.add(
+            PhotoFingerprint(
+                photo_id=photo.id,
+                file_size=photo_path.stat().st_size,
+                modified_ns=photo_path.stat().st_mtime_ns,
+                sha256="a" * 64,
+                visual_hash="0" * 16,
+                visual_color_hash="b" * 48,
+            )
+        )
+        db.commit()
+
+    result = client.get(
+        "/api/library/source?folder=2005/2005.08.27"
+    ).json()
+    assert result["folder_is_new"] is False
+    assert result["counts_known"] is True
+    assert result["counts"] == {
+        "cataloged_photos": 1,
+        "processing_incomplete": 0,
+        "preview_unavailable": 0,
+        "exact_fingerprint_missing": 0,
+        "visual_fingerprint_missing": 0,
+    }
 
 
 def test_source_inventory_discovers_new_files_and_paginates_without_catalog_changes(
@@ -810,7 +868,7 @@ def test_completed_photo_job_invalidates_source_summary(
 def test_source_inventory_discovers_empty_folders_and_starts_scoped_scan(
     exclusion_app, monkeypatch
 ) -> None:
-    client, _, photo_root = exclusion_app
+    client, test_session, photo_root = exclusion_app
     empty_folder = photo_root / "empty-folder"
     empty_folder.mkdir()
     parent_folder = photo_root / "new-parent"
@@ -822,34 +880,61 @@ def test_source_inventory_discovers_empty_folders_and_starts_scoped_scan(
     (photo_root / "unconfigured-link").symlink_to(
         external_root, target_is_directory=True
     )
+    known_empty_folder = photo_root / "known-empty"
+    known_empty_folder.mkdir()
+    unsupported_path = known_empty_folder / "clip.mov"
+    unsupported_path.write_bytes(b"unsupported")
+    with test_session() as db:
+        source = Source(root_path=str(photo_root), status="online")
+        db.add(source)
+        db.flush()
+        db.add(
+            UnsupportedFile(
+                location="library",
+                relative_path="known-empty/clip.mov",
+                extension=".mov",
+                file_size=unsupported_path.stat().st_size,
+                modified_ns=unsupported_path.stat().st_mtime_ns,
+                last_seen_scan_id=uuid4(),
+            )
+        )
+        db.commit()
     assert client.put(
         "/api/settings/exclusions", json={"patterns": ["excluded-folder"]}
     ).status_code == 200
 
     root_result = client.get("/api/library/source").json()
     folders = {folder["relative_path"]: folder for folder in root_result["folders"]}
-    assert set(folders) == {"empty-folder", "new-parent"}
+    assert set(folders) == {"empty-folder", "known-empty", "new-parent"}
     assert folders["empty-folder"]["is_new"] is True
     assert folders["empty-folder"]["available"] is True
+    assert folders["empty-folder"]["counts_known"] is False
     assert folders["empty-folder"]["counts"] == {
+        "cataloged_photos": 0,
         "processing_incomplete": 0,
         "preview_unavailable": 0,
         "exact_fingerprint_missing": 0,
         "visual_fingerprint_missing": 0,
     }
     assert folders["new-parent"]["is_new"] is True
+    assert folders["known-empty"]["is_new"] is False
+    assert folders["known-empty"]["counts_known"] is True
+    assert folders["known-empty"]["counts"]["cataloged_photos"] == 0
 
     nested_result = client.get(
         "/api/library/source?folder=new-parent"
     ).json()
     assert nested_result["folder_is_new"] is True
+    assert nested_result["counts_known"] is False
     assert nested_result["folders"] == [
         {
             "name": "nested-empty",
             "relative_path": "new-parent/nested-empty",
             "available": True,
             "is_new": True,
+            "counts_known": False,
             "counts": {
+                "cataloged_photos": 0,
                 "processing_incomplete": 0,
                 "preview_unavailable": 0,
                 "exact_fingerprint_missing": 0,
@@ -906,7 +991,9 @@ def test_unavailable_library_folder_collapses_to_top_level_counts(
             "relative_path": "album",
             "available": False,
             "is_new": False,
+            "counts_known": True,
             "counts": {
+                "cataloged_photos": 1,
                 "processing_incomplete": 1,
                 "preview_unavailable": 1,
                 "exact_fingerprint_missing": 1,

@@ -1,0 +1,65 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  defaultSourceFolderFilters,
+  filterSourceFolders,
+  sourceFolderStatus,
+  type SourceFolderStatusCounts,
+} from "../src/sourceFolders.ts";
+
+function folder(
+  name: string,
+  counts: Partial<SourceFolderStatusCounts> = {},
+  countsKnown = true,
+) {
+  return {
+    name,
+    counts_known: countsKnown,
+    counts: {
+      cataloged_photos: 2,
+      processing_incomplete: 0,
+      preview_unavailable: 0,
+      exact_fingerprint_missing: 0,
+      visual_fingerprint_missing: 0,
+      ...counts,
+    },
+  };
+}
+
+test("classifies empty, present, missing, and unknown folder states", () => {
+  const empty = folder("empty", { cataloged_photos: 0 });
+  const complete = folder("complete");
+  const incomplete = folder("incomplete", { visual_fingerprint_missing: 1 });
+  const unknown = folder("unknown", {}, false);
+
+  assert.equal(sourceFolderStatus(empty, "visual_fingerprint_missing"), "none");
+  assert.equal(sourceFolderStatus(complete, "preview_unavailable"), "present");
+  assert.equal(sourceFolderStatus(incomplete, "visual_fingerprint_missing"), "missing");
+  assert.equal(sourceFolderStatus(unknown, "processing_incomplete"), "unknown");
+});
+
+test("combines selected folder status filters and leaves unknown folders out", () => {
+  const folders = [
+    folder("healthy"),
+    folder("needs-preview", { preview_unavailable: 1 }),
+    folder("needs-fingerprint", { visual_fingerprint_missing: 1 }),
+    folder("empty", { cataloged_photos: 0 }),
+    folder("unknown", {}, false),
+  ];
+
+  assert.deepEqual(
+    filterSourceFolders(folders, {
+      ...defaultSourceFolderFilters,
+      preview_unavailable: "missing",
+      visual_fingerprint_missing: "present",
+    }).map(({ name }) => name),
+    ["needs-preview"],
+  );
+  assert.deepEqual(
+    filterSourceFolders(folders, {
+      ...defaultSourceFolderFilters,
+      visual_fingerprint_missing: "none",
+    }).map(({ name }) => name),
+    ["empty"],
+  );
+});

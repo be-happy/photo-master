@@ -1,5 +1,15 @@
 import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import { buildCameraReportTree, type CameraReportNode } from "./cameraReport";
+import {
+  defaultSourceFolderFilters,
+  filterSourceFolders,
+  isSourceFolderFilterState,
+  sourceFolderMetricDefinitions,
+  sourceFolderStatus,
+  type SourceFolderFilterState,
+  type SourceFolderMetric,
+  type SourceFolderStatus,
+} from "./sourceFolders";
 
 type Photo = {
   id: string;
@@ -143,20 +153,32 @@ function SourceStatusIcon({
   label,
   active,
   error = false,
+  state,
 }: {
   name: SourceStatusIconName;
   label: string;
   active: boolean;
   error?: boolean;
+  state?: SourceFolderStatus;
 }) {
+  const statusClass = state
+    ? state === "present"
+      ? "active"
+      : state === "missing"
+        ? "error"
+        : "disabled"
+    : `${active ? "active" : "disabled"} ${error ? "error" : ""}`;
   return (
     <span
-      className={`source-status-icon ${active ? "active" : "disabled"} ${error ? "error" : ""}`}
+      className={`source-status-icon ${statusClass} ${state ? `state-${state}` : ""}`}
       role="img"
       aria-label={label}
       title={label}
     >
-      <svg viewBox="0 0 24 24" aria-hidden="true" fill="none">
+      {state === "unknown" ? (
+        <span aria-hidden="true">?</span>
+      ) : (
+        <svg viewBox="0 0 24 24" aria-hidden="true" fill="none">
         {name === "original" && (
           <>
             <path d="M6 3.5h8l4 4v13H6z" />
@@ -191,12 +213,14 @@ function SourceStatusIcon({
             <path d="m12 3.5 2 6.2 6.5 2.3-6.2 2-2.3 6.5-2-6.2L3.5 12l6.2-2z" />
           </>
         )}
-      </svg>
+        </svg>
+      )}
     </span>
   );
 }
 
 type LibrarySourceCounts = {
+  cataloged_photos: number;
   processing_incomplete: number;
   preview_unavailable: number;
   exact_fingerprint_missing: number;
@@ -208,6 +232,7 @@ type LibrarySourceFolder = {
   relative_path: string;
   available: boolean;
   is_new: boolean;
+  counts_known: boolean;
   counts: LibrarySourceCounts;
 };
 
@@ -218,6 +243,7 @@ type LibrarySourceInventory = {
   folder: string;
   folder_available: boolean;
   folder_is_new: boolean;
+  counts_known: boolean;
   counts: LibrarySourceCounts;
   folders: LibrarySourceFolder[];
   total: number;
@@ -676,12 +702,13 @@ function CameraReportTable({
 
 function LibrarySourceCountsView({
   counts,
-  unknown = false,
+  known = true,
 }: {
   counts: LibrarySourceCounts;
-  unknown?: boolean;
+  known?: boolean;
 }) {
   const countItems = [
+    ["Catalog photos", counts.cataloged_photos],
     ["Processing incomplete", counts.processing_incomplete],
     ["Preview unavailable", counts.preview_unavailable],
     ["Exact fingerprint missing", counts.exact_fingerprint_missing],
@@ -691,7 +718,7 @@ function LibrarySourceCountsView({
     <div className="source-folder-counts">
       {countItems.map(([label, count]) => (
         <span key={label}>
-          {label}: <strong>{unknown ? "?" : count.toLocaleString()}</strong>
+          {label}: <strong>{known ? count.toLocaleString() : "?"}</strong>
         </span>
       ))}
     </div>
@@ -817,6 +844,7 @@ function App() {
   const [report, setReport] = useState<LibraryReport | null>(null);
   const [sourceInventory, setSourceInventory] = useState<LibrarySourceInventory | null>(null);
   const [sourceFolder, setSourceFolder] = useState("");
+  const [sourceFolderFilters, setSourceFolderFilters] = useState(defaultSourceFolderFilters);
   const [sourceOffset, setSourceOffset] = useState(0);
   const [sourceReload, setSourceReload] = useState(0);
   const [sourceLoading, setSourceLoading] = useState(false);
@@ -1746,6 +1774,12 @@ function App() {
   const currentFolderScan = scans.find(
     (scan) => scan.scope_path === (sourceFolder || null),
   );
+  const visibleSourceFolders = sourceInventory
+    ? filterSourceFolders(sourceInventory.folders, sourceFolderFilters)
+    : [];
+  const sourceFolderFiltersActive = sourceFolderMetricDefinitions.some(
+    ({ key }) => sourceFolderFilters[key] !== "all",
+  );
 
   return (
     <main className={`shell ${activeView === "source" ? "source-shell" : ""}`}>
@@ -2200,38 +2234,105 @@ function App() {
               <aside className="source-folder-nav" aria-label="Subfolders">
                 <div className="source-folder-nav-heading">
                   <h3>Folders</h3>
-                  <span>{sourceInventory?.folders.length ?? 0}</span>
+                  <span>
+                    {sourceFolderFiltersActive && sourceInventory
+                      ? `${visibleSourceFolders.length} / ${sourceInventory.folders.length}`
+                      : sourceInventory?.folders.length ?? 0}
+                  </span>
                 </div>
+                {sourceInventory && sourceInventory.folders.length > 0 && (
+                  <div className="source-folder-filters" aria-label="Filter folders by status">
+                    {sourceFolderMetricDefinitions.map(({ key, label }) => (
+                      <label className="source-folder-filter" key={key}>
+                        <span>{label}</span>
+                        <select
+                          aria-label={`${label} folder status filter`}
+                          value={sourceFolderFilters[key]}
+                          onChange={(event) => {
+                            const value = event.currentTarget.value;
+                            if (!isSourceFolderFilterState(value)) return;
+                            setSourceFolderFilters((current) => ({
+                              ...current,
+                              [key]: value,
+                            }));
+                          }}
+                        >
+                          <option value="all">All</option>
+                          <option value="none">None</option>
+                          <option value="present">Present</option>
+                          <option value="missing">Missing</option>
+                        </select>
+                      </label>
+                    ))}
+                    {sourceFolderFiltersActive && (
+                      <button
+                        className="text-button source-folder-filter-clear"
+                        type="button"
+                        onClick={() => setSourceFolderFilters(defaultSourceFolderFilters)}
+                      >
+                        Clear filters
+                      </button>
+                    )}
+                  </div>
+                )}
                 {sourceLoading ? (
                   <p className="muted-panel">Loading folders…</p>
                 ) : !sourceInventory ? (
                   <p className="muted-panel">Folder list unavailable.</p>
                 ) : sourceInventory.folders.length === 0 ? (
                   <p className="muted-panel">No subfolders.</p>
+                ) : visibleSourceFolders.length === 0 ? (
+                  <p className="muted-panel">No folders match these status filters.</p>
                 ) : (
                   <div className="source-folder-list">
-                    {sourceInventory.folders.map((folder) => (
+                    {visibleSourceFolders.map((folder) => (
                       <div
                         className={`source-folder-row ${folder.available ? "" : "unavailable"} ${folder.is_new ? "new" : ""}`}
                         key={folder.relative_path}
                       >
                         <div className="source-folder-row-main">
                           <div className="source-folder-title">
-                            {folder.available ? (
-                              <button
-                                className="source-folder-link"
-                                type="button"
-                                onClick={() => {
-                                  setSourceFolder(folder.relative_path);
-                                  setSourceOffset(0);
-                                }}
+                            <div className="source-folder-title-line">
+                              {folder.available ? (
+                                <button
+                                  className="source-folder-link"
+                                  type="button"
+                                  onClick={() => {
+                                    setSourceFolder(folder.relative_path);
+                                    setSourceOffset(0);
+                                  }}
+                                >
+                                  <span aria-hidden="true">▸</span>
+                                  <strong>{folder.name}</strong>
+                                </button>
+                              ) : (
+                                <strong className="source-folder-name">{folder.name}</strong>
+                              )}
+                              <div
+                                className="source-folder-status-icons"
+                                role="group"
+                                aria-label={`${folder.name} folder status`}
                               >
-                                <span aria-hidden="true">▸</span>
-                                <strong>{folder.name}</strong>
-                              </button>
-                            ) : (
-                              <strong className="source-folder-name">{folder.name}</strong>
-                            )}
+                                {sourceFolderMetricDefinitions.map((metric) => {
+                                  const status = sourceFolderStatus(folder, metric.key);
+                                  const missingCount = folder.counts[metric.key];
+                                  const detail =
+                                    status === "missing"
+                                      ? `${missingCount} cataloged photo${missingCount === 1 ? "" : "s"}`
+                                      : status;
+                                  return (
+                                    <SourceStatusIcon
+                                      key={metric.key}
+                                      name={metric.icon}
+                                      active={status === "present"}
+                                      error={status === "missing"}
+                                      state={status}
+                                      label={`${metric.label}: ${detail}`}
+                                    />
+                                  );
+                                })}
+                              </div>
+                            </div>
                             {folder.is_new && <span className="source-folder-new">New / unknown</span>}
                             {!folder.available && <span className="source-folder-unavailable">Unavailable</span>}
                           </div>
@@ -2248,7 +2349,7 @@ function App() {
                         </div>
                         <LibrarySourceCountsView
                           counts={folder.counts}
-                          unknown={folder.is_new}
+                          known={folder.counts_known}
                         />
                       </div>
                     ))}
@@ -2267,7 +2368,7 @@ function App() {
                 {sourceInventory && (
                   <LibrarySourceCountsView
                     counts={sourceInventory.counts}
-                    unknown={sourceInventory.folder_is_new}
+                    known={sourceInventory.counts_known}
                   />
                 )}
               </div>
