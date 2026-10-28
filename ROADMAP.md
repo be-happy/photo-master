@@ -19,6 +19,15 @@ This document tracks completed and planned work. Checked items are complete. See
 
 ## Near term
 
+- [x] Keep top navigation controls consistent across pages:
+  - Keep the shared header in normal document flow; do not make it sticky or fixed.
+  - Give every page-navigation tab the same width and stable position across views. Show changing item counts in compact badges that do not resize tabs.
+  - Replace the separate worker-status indicator and pause/resume button with one toggle control in a consistent header position. Clearly show whether processing is enabled or paused and the action the control will take.
+  - Remove the page-specific scan button from the top header; retain scan actions within the relevant page content.
+  - On narrow screens, preserve tab widths and allow horizontal scrolling instead of compressing or wrapping labels.
+  - Update README guidance as appropriate; verify responsive behavior, run web tests, and build the production UI.
+  - Validation: all 4 web tests pass and the production web image builds. Browser checks confirm identical navigation positions and widths across all views, fixed-width horizontally scrollable tabs on mobile, and no page-wide horizontal overflow.
+
 - [x] Require an empty Trash before starting a new Inbox scan:
   - Before every Inbox scan, check the current Trash contents. If any items remain, do not enqueue the scan and clearly ask the user to restore them or clear the configured Trash folder.
   - Never empty Trash, move Inbox files, or delete originals automatically as part of this check.

@@ -1800,97 +1800,92 @@ function App() {
           <span className="brand-mark">P</span>
           <span>Photo Master</span>
         </a>
-        <div className="top-actions">
-          <button
-            className={`button quiet view-tab ${activeView === "library" ? "active" : ""}`}
-            onClick={() => setActiveView("library")}
-          >
-            Library
-          </button>
-          <button
-            className={`button quiet view-tab ${activeView === "source" ? "active" : ""}`}
-            onClick={() => {
-              setSourceFolder("");
-              setSourceOffset(0);
-              setActiveView("source");
-            }}
-          >
-            Source
-          </button>
-          <button
-            className={`button quiet view-tab ${activeView === "inbox" ? "active" : ""}`}
-            onClick={() => setActiveView("inbox")}
-          >
-            Inbox{inbox.scan?.total_items ? ` · ${inbox.scan.total_items}` : ""}
-          </button>
-          <button
-            className={`button quiet view-tab ${activeView === "trash" ? "active" : ""}`}
-            onClick={() => setActiveView("trash")}
-          >
-            Trash{trash.length ? ` · ${trash.length}` : ""}
-          </button>
-          <button
-            className={`button quiet view-tab ${activeView === "activity" ? "active" : ""}`}
-            onClick={() => setActiveView("activity")}
-          >
-            Activity
-          </button>
-          <button
-            className={`button quiet view-tab ${activeView === "report" ? "active" : ""}`}
-            onClick={() => setActiveView("report")}
-          >
-            Report
-          </button>
-          <button
-            className={`button quiet view-tab ${activeView === "preview-issues" ? "active" : ""}`}
-            onClick={() => setActiveView("preview-issues")}
-          >
-            Preview issues{previewIssues?.total ? ` · ${previewIssues.total}` : ""}
-          </button>
-          <button
-            className={`button quiet view-tab ${exclusionsOpen ? "active" : ""}`}
-            onClick={() => {
-              if (!exclusionsOpen) setExclusionDraft(exclusionPatterns.join("\n"));
-              setExclusionsOpen(!exclusionsOpen);
-            }}
-          >
-            Exclusions{exclusionPatterns.length ? ` · ${exclusionPatterns.length}` : ""}
-          </button>
-          <span className={`worker-indicator ${workers.paused ? "paused" : ""}`}>
-            <span className="status-dot" />
-            {workers.paused ? "Workers paused" : "Processing enabled"}
-          </span>
-          <button className="button quiet" onClick={toggleWorkers} disabled={busy}>
-            {workers.paused ? "Resume workers" : "Pause workers"}
-          </button>
-          {activeView === "library" ? (
-            <button className="button primary" onClick={startScan} disabled={busy}>
-              <span aria-hidden="true">＋</span> Scan library
-            </button>
-          ) : activeView === "source" ? (
+        <div className="topbar-controls">
+          <nav className="page-navigation" aria-label="Main navigation">
             <button
-              className="button primary"
-              onClick={() => void startFolderScan()}
-              disabled={busy || !sourceInventory || sourceInventory.source_status === "offline"}
+              className={`button quiet view-tab ${activeView === "library" ? "active" : ""}`}
+              onClick={() => setActiveView("library")}
             >
-              <span aria-hidden="true">＋</span> Scan this folder
+              Library
             </button>
-          ) : activeView === "inbox" ? (
             <button
-              className="button primary"
-              onClick={() => inbox.scan?.recovery_available
-                ? void recoverInboxScan()
-                : void startInboxScan()}
-              disabled={
-                busy ||
-                ((inbox.scan?.status === "queued" || inbox.scan?.status === "scanning") &&
-                  !inbox.scan.recovery_available)
-              }
+              className={`button quiet view-tab ${activeView === "source" ? "active" : ""}`}
+              onClick={() => {
+                setSourceFolder("");
+                setSourceOffset(0);
+                setActiveView("source");
+              }}
             >
-              <span aria-hidden="true">＋</span>
-              {inbox.scan?.recovery_available ? "Recover Inbox scan" : "Scan inbox"}
+              Source
             </button>
-          ) : null}
+            <button
+              className={`button quiet view-tab ${activeView === "inbox" ? "active" : ""}`}
+              onClick={() => setActiveView("inbox")}
+            >
+              Inbox
+              {inbox.scan?.total_items ? (
+                <span className="nav-count">{inbox.scan.total_items}</span>
+              ) : null}
+            </button>
+            <button
+              className={`button quiet view-tab ${activeView === "trash" ? "active" : ""}`}
+              onClick={() => setActiveView("trash")}
+            >
+              Trash
+              {trash.length ? <span className="nav-count">{trash.length}</span> : null}
+            </button>
+            <button
+              className={`button quiet view-tab ${activeView === "activity" ? "active" : ""}`}
+              onClick={() => setActiveView("activity")}
+            >
+              Activity
+            </button>
+            <button
+              className={`button quiet view-tab ${activeView === "report" ? "active" : ""}`}
+              onClick={() => setActiveView("report")}
+            >
+              Report
+            </button>
+            <button
+              className={`button quiet view-tab ${activeView === "preview-issues" ? "active" : ""}`}
+              onClick={() => setActiveView("preview-issues")}
+            >
+              Preview issues
+              {previewIssues?.total ? (
+                <span className="nav-count">{previewIssues.total}</span>
+              ) : null}
+            </button>
+            <button
+              className={`button quiet view-tab ${exclusionsOpen ? "active" : ""}`}
+              onClick={() => {
+                if (!exclusionsOpen) setExclusionDraft(exclusionPatterns.join("\n"));
+                setExclusionsOpen(!exclusionsOpen);
+              }}
+            >
+              Exclusions
+              {exclusionPatterns.length ? (
+                <span className="nav-count">{exclusionPatterns.length}</span>
+              ) : null}
+            </button>
+          </nav>
+          <button
+            className={`button worker-toggle ${workers.paused ? "paused" : ""}`}
+            onClick={toggleWorkers}
+            disabled={busy}
+            aria-label={
+              workers.paused
+                ? "Workers paused. Resume processing."
+                : "Processing enabled. Pause workers."
+            }
+          >
+            <span className="worker-toggle-state">
+              <span className="status-dot" />
+              {workers.paused ? "Paused" : "Processing enabled"}
+            </span>
+            <span className="worker-toggle-action">
+              {workers.paused ? "Resume" : "Pause"}
+            </span>
+          </button>
         </div>
       </header>
 
@@ -3179,31 +3174,36 @@ function App() {
               <h2>Library</h2>
               <p>Previews stay available when an original is offline.</p>
             </div>
-            <div className="scan-state">
-              <span>
-                {scans[0]
-                  ? `Scan ${scans[0].status.replaceAll("_", " ")} · ${scans[0].items_finished}/${scans[0].items_total} file items · ${scans[0].jobs_finished}/${scans[0].jobs_total} photo jobs`
-                  : "No scans yet"}
-              </span>
-              {scans[0]?.task_state === "queued" && <span>Scan task queued; waiting for a worker.</span>}
-              {scans[0]?.task_state === "active" && (
-                <>
-                  <span>{scans[0].active_stage ?? "Library scan active"}</span>
-                  {scans[0].library_files_discovered !== null && (
-                    <span>
-                      {scans[0].library_files_discovered.toLocaleString()} photos discovered ·{" "}
-                      {(scans[0].items_total ?? 0).toLocaleString()} file items queued ·{" "}
-                      {(scans[0].library_jobs_queued ?? 0).toLocaleString()} photo jobs queued
-                    </span>
-                  )}
-                  {scans[0].current_path && <span title={scans[0].current_path}>{scans[0].current_path}</span>}
-                </>
-              )}
-              {(scans[0]?.task_state === "not_reported" ||
-                scans[0]?.task_state === "stale_queue") && (
-                <span>No queued or active worker task is reporting this scan.</span>
-              )}
-              <span>{library ? `Source ${library.status.replaceAll("_", " ")}` : "Checking source…"}</span>
+            <div className="catalog-header-actions">
+              <div className="scan-state">
+                <span>
+                  {scans[0]
+                    ? `Scan ${scans[0].status.replaceAll("_", " ")} · ${scans[0].items_finished}/${scans[0].items_total} file items · ${scans[0].jobs_finished}/${scans[0].jobs_total} photo jobs`
+                    : "No scans yet"}
+                </span>
+                {scans[0]?.task_state === "queued" && <span>Scan task queued; waiting for a worker.</span>}
+                {scans[0]?.task_state === "active" && (
+                  <>
+                    <span>{scans[0].active_stage ?? "Library scan active"}</span>
+                    {scans[0].library_files_discovered !== null && (
+                      <span>
+                        {scans[0].library_files_discovered.toLocaleString()} photos discovered ·{" "}
+                        {(scans[0].items_total ?? 0).toLocaleString()} file items queued ·{" "}
+                        {(scans[0].library_jobs_queued ?? 0).toLocaleString()} photo jobs queued
+                      </span>
+                    )}
+                    {scans[0].current_path && <span title={scans[0].current_path}>{scans[0].current_path}</span>}
+                  </>
+                )}
+                {(scans[0]?.task_state === "not_reported" ||
+                  scans[0]?.task_state === "stale_queue") && (
+                  <span>No queued or active worker task is reporting this scan.</span>
+                )}
+                <span>{library ? `Source ${library.status.replaceAll("_", " ")}` : "Checking source…"}</span>
+              </div>
+              <button className="button primary" onClick={startScan} disabled={busy}>
+                <span aria-hidden="true">＋</span> Scan library
+              </button>
             </div>
           </div>
 
@@ -3298,67 +3298,85 @@ function App() {
                 Inbox review.
               </p>
             </div>
-            <div className="scan-state">
-              <span>
-                {inbox.scan
-                  ? `Scan ${inbox.scan.status.replaceAll("_", " ")}`
-                  : "Inbox has not been scanned"}
-              </span>
-              {inbox.scan && (
-                <span className="inbox-scan-counts">
-                  {inbox.scan.exact_matches > 0 ? (
-                    <button
-                      className="scan-count-button"
-                      type="button"
-                      disabled={busy}
-                      onClick={() => void startInboxReview("exact_duplicate")}
-                    >
-                      {inbox.scan.exact_matches} exact
-                    </button>
-                  ) : (
-                    <span>{inbox.scan.exact_matches} exact</span>
-                  )}
-                  {" · "}
-                  {inbox.scan.possible_matches > 0 ? (
-                    <button
-                      className="scan-count-button"
-                      type="button"
-                      disabled={busy}
-                      onClick={() => void startInboxReview("possible_match")}
-                    >
-                      {inbox.scan.possible_matches} possible
-                    </button>
-                  ) : (
-                    <span>{inbox.scan.possible_matches} possible</span>
-                  )}
-                  {" · "}
-                  {inbox.scan.unmatched > 0 ? (
-                    <button
-                      className="scan-count-button"
-                      type="button"
-                      disabled={busy}
-                      onClick={() => filterInboxItems("unmatched")}
-                    >
-                      {inbox.scan.unmatched} unmatched
-                    </button>
-                  ) : (
-                    <span>{inbox.scan.unmatched} unmatched</span>
-                  )}
-                  {" · "}
-                  {inbox.scan.damaged > 0 ? (
-                    <button
-                      className="scan-count-button"
-                      type="button"
-                      disabled={busy}
-                      onClick={() => filterInboxItems("damaged")}
-                    >
-                      {inbox.scan.damaged} damaged
-                    </button>
-                  ) : (
-                    <span>{inbox.scan.damaged} damaged</span>
-                  )}
+            <div className="catalog-header-actions">
+              <div className="scan-state">
+                <span>
+                  {inbox.scan
+                    ? `Scan ${inbox.scan.status.replaceAll("_", " ")}`
+                    : "Inbox has not been scanned"}
                 </span>
-              )}
+                {inbox.scan && (
+                  <span className="inbox-scan-counts">
+                    {inbox.scan.exact_matches > 0 ? (
+                      <button
+                        className="scan-count-button"
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void startInboxReview("exact_duplicate")}
+                      >
+                        {inbox.scan.exact_matches} exact
+                      </button>
+                    ) : (
+                      <span>{inbox.scan.exact_matches} exact</span>
+                    )}
+                    {" · "}
+                    {inbox.scan.possible_matches > 0 ? (
+                      <button
+                        className="scan-count-button"
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void startInboxReview("possible_match")}
+                      >
+                        {inbox.scan.possible_matches} possible
+                      </button>
+                    ) : (
+                      <span>{inbox.scan.possible_matches} possible</span>
+                    )}
+                    {" · "}
+                    {inbox.scan.unmatched > 0 ? (
+                      <button
+                        className="scan-count-button"
+                        type="button"
+                        disabled={busy}
+                        onClick={() => filterInboxItems("unmatched")}
+                      >
+                        {inbox.scan.unmatched} unmatched
+                      </button>
+                    ) : (
+                      <span>{inbox.scan.unmatched} unmatched</span>
+                    )}
+                    {" · "}
+                    {inbox.scan.damaged > 0 ? (
+                      <button
+                        className="scan-count-button"
+                        type="button"
+                        disabled={busy}
+                        onClick={() => filterInboxItems("damaged")}
+                      >
+                        {inbox.scan.damaged} damaged
+                      </button>
+                    ) : (
+                      <span>{inbox.scan.damaged} damaged</span>
+                    )}
+                  </span>
+                )}
+              </div>
+              <button
+                className="button primary"
+                onClick={() =>
+                  inbox.scan?.recovery_available
+                    ? void recoverInboxScan()
+                    : void startInboxScan()
+                }
+                disabled={
+                  busy ||
+                  ((inbox.scan?.status === "queued" || inbox.scan?.status === "scanning") &&
+                    !inbox.scan.recovery_available)
+                }
+              >
+                <span aria-hidden="true">＋</span>
+                {inbox.scan?.recovery_available ? "Recover Inbox scan" : "Scan inbox"}
+              </button>
             </div>
           </div>
           {(inboxFilterStatus || (inbox.scan?.damaged ?? 0) > 0) && (
