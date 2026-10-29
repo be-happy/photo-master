@@ -2997,6 +2997,139 @@ def test_bulk_damaged_inbox_trash_preserves_paths_and_continues_after_failures(
         ) is None
 
 
+def test_bulk_exact_inbox_trash_moves_all_session_items(inbox_client) -> None:
+    client, test_session, photo_root, inbox_root = inbox_client
+    library_original = photo_root / "library-original.jpg"
+    library_original.write_bytes(b"library original")
+    moved_files = {
+        "first/copy.jpg": b"first exact copy",
+        "second/copy.jpg": b"second exact copy",
+    }
+    item_ids = []
+    with test_session() as db:
+        scan = InboxScan(status="completed")
+        db.add(scan)
+        db.flush()
+        for relative_path, contents in moved_files.items():
+            path = inbox_root / relative_path
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(contents)
+            file_stat = path.stat()
+            item = InboxItem(
+                scan_id=scan.id,
+                relative_path=relative_path,
+                file_name=path.name,
+                file_size=file_stat.st_size,
+                modified_ns=file_stat.st_mtime_ns,
+                status="exact_duplicate",
+            )
+            db.add(item)
+            db.flush()
+            item_ids.append(str(item.id))
+        scan_id = scan.id
+        db.commit()
+
+    response = client.post(
+        f"/api/inbox/scans/{scan_id}/exact/trash",
+        json={"item_ids": item_ids},
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {"moved": 2, "failed": []}
+    for relative_path, contents in moved_files.items():
+        assert not (inbox_root / relative_path).exists()
+        assert (main.settings.trash_root / relative_path).read_bytes() == contents
+    assert library_original.read_bytes() == b"library original"
+    assert len(client.get("/api/trash").json()) == 2
+
+
+def test_bulk_exact_inbox_trash_scopes_items_and_reports_partial_failures(
+    inbox_client,
+) -> None:
+    client, test_session, _, inbox_root = inbox_client
+    contents_by_path = {
+        "move.jpg": b"exact copy",
+        "collision.jpg": b"unchanged collision source",
+        "changed.jpg": b"scanned contents",
+        "possible.jpg": b"possible match",
+        "other-scan.jpg": b"other scan",
+    }
+    with test_session() as db:
+        scan = InboxScan(status="completed")
+        other_scan = InboxScan(status="completed")
+        db.add_all([scan, other_scan])
+        db.flush()
+        items = {}
+        for relative_path, contents in contents_by_path.items():
+            path = inbox_root / relative_path
+            path.write_bytes(contents)
+            file_stat = path.stat()
+            item = InboxItem(
+                scan_id=other_scan.id if relative_path == "other-scan.jpg" else scan.id,
+                relative_path=relative_path,
+                file_name=path.name,
+                file_size=file_stat.st_size,
+                modified_ns=file_stat.st_mtime_ns,
+                status=(
+                    "possible_match"
+                    if relative_path == "possible.jpg"
+                    else "exact_duplicate"
+                ),
+            )
+            db.add(item)
+            db.flush()
+            items[relative_path] = item.id
+        scan_id = scan.id
+        db.commit()
+
+    collision = main.settings.trash_root / "collision.jpg"
+    collision.parent.mkdir(parents=True, exist_ok=True)
+    collision.write_bytes(b"preserve existing trash file")
+    (inbox_root / "changed.jpg").write_bytes(b"changed after scan")
+    item_ids = [
+        str(items[path])
+        for path in (
+            "move.jpg",
+            "collision.jpg",
+            "changed.jpg",
+            "possible.jpg",
+            "other-scan.jpg",
+        )
+    ]
+
+    response = client.post(
+        f"/api/inbox/scans/{scan_id}/exact/trash",
+        json={"item_ids": item_ids + [item_ids[0]]},
+    )
+
+    assert response.status_code == 200
+    result = response.json()
+    assert result["moved"] == 1
+    assert {failure["relative_path"] for failure in result["failed"]} == {
+        "collision.jpg",
+        "changed.jpg",
+        "possible.jpg",
+        "other-scan.jpg",
+    }
+    assert "already exists" in next(
+        failure["error"]
+        for failure in result["failed"]
+        if failure["relative_path"] == "collision.jpg"
+    )
+    assert "changed after it was scanned" in next(
+        failure["error"]
+        for failure in result["failed"]
+        if failure["relative_path"] == "changed.jpg"
+    )
+    assert not (inbox_root / "move.jpg").exists()
+    assert (inbox_root / "collision.jpg").read_bytes() == contents_by_path["collision.jpg"]
+    assert (inbox_root / "changed.jpg").read_bytes() == b"changed after scan"
+    assert (inbox_root / "possible.jpg").read_bytes() == contents_by_path["possible.jpg"]
+    assert (inbox_root / "other-scan.jpg").read_bytes() == contents_by_path["other-scan.jpg"]
+    assert collision.read_bytes() == b"preserve existing trash file"
+    assert (main.settings.trash_root / "move.jpg").read_bytes() == contents_by_path["move.jpg"]
+
+
 def test_trash_rejects_unmatched_inbox_files_and_path_traversal(inbox_client) -> None:
     client, test_session, _, inbox_root = inbox_client
     outside = inbox_root.parent / "outside.jpg"

@@ -319,6 +319,21 @@ class DamagedTrashResult(BaseModel):
     results: list[DamagedTrashFileResult]
 
 
+class InboxExactTrashFailure(BaseModel):
+    inbox_item_id: UUID
+    relative_path: str
+    error: str
+
+
+class InboxExactTrashRequest(BaseModel):
+    item_ids: list[UUID]
+
+
+class InboxExactTrashResult(BaseModel):
+    moved: int
+    failed: list[InboxExactTrashFailure]
+
+
 class InboxResult(BaseModel):
     scan: InboxScanResult | None
     items: list[InboxItemResult]

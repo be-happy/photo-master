@@ -48,6 +48,9 @@ from app.schemas import (
     DamagedTrashResult,
     ExclusionPatternSettings,
     ExclusionPatterns,
+    InboxExactTrashFailure,
+    InboxExactTrashRequest,
+    InboxExactTrashResult,
     InboxItemResult,
     InboxMatchRetryBatchResult,
     InboxMatchRetryResult,
@@ -2034,6 +2037,61 @@ def move_inbox_item_to_trash(item_id: UUID) -> TrashItemResult:
             db, item, trash_relative_path=item.relative_path
         )
         return _trash_result(action, item)
+
+
+@app.post(
+    "/api/inbox/scans/{scan_id}/exact/trash",
+    response_model=InboxExactTrashResult,
+)
+def move_exact_inbox_items_to_trash(
+    scan_id: UUID, request: InboxExactTrashRequest
+) -> InboxExactTrashResult:
+    with SessionLocal() as db:
+        moved = 0
+        failures: list[InboxExactTrashFailure] = []
+        seen_ids: set[UUID] = set()
+        for item_id in request.item_ids:
+            if item_id in seen_ids:
+                continue
+            seen_ids.add(item_id)
+            item = db.scalar(
+                select(InboxItem)
+                .where(InboxItem.id == item_id)
+                .with_for_update()
+            )
+            if item is None:
+                failures.append(
+                    InboxExactTrashFailure(
+                        inbox_item_id=item_id,
+                        relative_path=str(item_id),
+                        error="Inbox item no longer exists",
+                    )
+                )
+                continue
+            if item.scan_id != scan_id or item.status != "exact_duplicate":
+                failures.append(
+                    InboxExactTrashFailure(
+                        inbox_item_id=item.id,
+                        relative_path=item.relative_path,
+                        error="Item is not an exact match in this Inbox scan",
+                    )
+                )
+                continue
+            try:
+                _move_inbox_item_file(
+                    db, item, trash_relative_path=item.relative_path
+                )
+            except HTTPException as error:
+                failures.append(
+                    InboxExactTrashFailure(
+                        inbox_item_id=item.id,
+                        relative_path=item.relative_path,
+                        error=str(error.detail),
+                    )
+                )
+            else:
+                moved += 1
+        return InboxExactTrashResult(moved=moved, failed=failures)
 
 
 @app.post(

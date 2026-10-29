@@ -199,6 +199,12 @@ This document tracks completed and planned work. Checked items are complete. See
   - Provide **Skip** to advance without changing the file or database record, and **Stop** to exit while leaving unreviewed candidates untouched.
   - Keep individual comparisons from the Inbox grid and the existing explicit Move to Trash action; after a successful trash action, continue to the next session candidate.
   - Support pagination so the session covers all candidates represented by the count, and verify both categories and session actions.
+- [x] Add a bulk Trash action to exact-match comparison sessions:
+  - Show **Move all exact to Trash** beside **Skip** and **Stop** only during an exact-match session; limit it to the exact candidates loaded in that session, excluding possible matches and any results discovered later.
+  - Confirm the move before acting and state that Inbox files will move while Library originals remain untouched.
+  - Reuse the existing per-item Trash validation and continue after individual failures such as missing/changed files or destination collisions.
+  - Report moved and failed counts with enough per-file detail to identify failures; refresh Inbox and Trash state and close the session after the batch finishes.
+  - Test exact-session scope, confirmation cancellation, complete and partial success, failure details, session cleanup, and unchanged Library originals. Update README and run focused backend/web tests and the production web build.
 - [x] Make Inbox result counts actionable whenever they are nonzero:
   - Enable Exact and Possible comparison sessions as soon as matching items exist, including while a scan is queued, running, or has failed; sessions review the candidates found so far.
   - Make Unmatched and Damaged counts filter the Inbox grid to matching items, with a clear way to return to all items.

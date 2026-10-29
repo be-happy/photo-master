@@ -476,6 +476,15 @@ type DamagedTrashResult = {
   }[];
 };
 
+type InboxExactTrashResult = {
+  moved: number;
+  failed: {
+    inbox_item_id: string;
+    relative_path: string;
+    error: string;
+  }[];
+};
+
 type ExclusionSettings = {
   patterns: string[];
 };
@@ -824,6 +833,7 @@ function App() {
   const [inboxOffset, setInboxOffset] = useState(0);
   const [trash, setTrash] = useState<TrashItem[]>([]);
   const [damagedTrashReport, setDamagedTrashReport] = useState<DamagedTrashResult | null>(null);
+  const [exactTrashReport, setExactTrashReport] = useState<InboxExactTrashResult | null>(null);
   const [restoreNotice, setRestoreNotice] = useState("");
   const [activeView, setActiveView] = useState<
     "library" | "source" | "inbox" | "trash" | "activity" | "report" | "preview-issues"
@@ -1480,6 +1490,7 @@ function App() {
     const scan = inbox.scan;
     if (!scan || inboxStatusCount(scan, status) === 0) return;
 
+    setExactTrashReport(null);
     setActiveView("inbox");
     setInboxFilterStatus(null);
     setInboxOffset(0);
@@ -1658,6 +1669,41 @@ function App() {
       }
     } catch (error) {
       setNotice(error instanceof Error ? error.message : "Could not move the inbox file to Trash.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function moveAllExactInboxItemsToTrash() {
+    const session = inboxReviewSession;
+    if (!session || session.status !== "exact_duplicate" || busy) return;
+    const count = session.items.length;
+    if (
+      !window.confirm(
+        `Move all ${count.toLocaleString()} exact-match Inbox files loaded in this session to Trash? Library originals will not be changed.`,
+      )
+    ) {
+      return;
+    }
+    setBusy(true);
+    setExactTrashReport(null);
+    try {
+      const result = await api<InboxExactTrashResult>(
+        `/inbox/scans/${session.scanId}/exact/trash`,
+        {
+          method: "POST",
+          body: JSON.stringify({ item_ids: session.items.map((item) => item.id) }),
+        },
+      );
+      setExactTrashReport(result);
+      await refresh(false);
+      setInboxReviewSession(null);
+      setSelectedInboxItem(null);
+      setNotice(
+        `Moved ${result.moved.toLocaleString()} exact-match ${result.moved === 1 ? "file" : "files"} to Trash; ${result.failed.length.toLocaleString()} failed. Library originals were not changed.`,
+      );
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "Could not move exact matches to Trash.");
     } finally {
       setBusy(false);
     }
@@ -2012,6 +2058,21 @@ function App() {
                 {item.status === "trashed"
                   ? ` → Trash/${item.trash_relative_path}`
                   : ` · not moved: ${item.error ?? "unknown error"}`}
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+      {exactTrashReport && exactTrashReport.failed.length > 0 && (
+        <details className="damaged-trash-report" open>
+          <summary>
+            Exact-match move results: {exactTrashReport.moved.toLocaleString()} moved,{" "}
+            {exactTrashReport.failed.length.toLocaleString()} failed
+          </summary>
+          <ul>
+            {exactTrashReport.failed.map((item) => (
+              <li key={item.inbox_item_id}>
+                <code>{item.relative_path}</code> · not moved: {item.error}
               </li>
             ))}
           </ul>
@@ -3671,6 +3732,16 @@ function App() {
                   {inboxReviewSession.status === "exact_duplicate" ? "Exact matches" : "Possible matches"}
                 </span>
                 <div>
+                  {inboxReviewSession.status === "exact_duplicate" && (
+                    <button
+                      className="button primary"
+                      type="button"
+                      onClick={() => void moveAllExactInboxItemsToTrash()}
+                      disabled={busy}
+                    >
+                      Move all exact to Trash
+                    </button>
+                  )}
                   <button
                     className="button quiet"
                     type="button"
