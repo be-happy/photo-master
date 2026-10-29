@@ -2013,7 +2013,7 @@ function App() {
               onClick={() => setActiveView("trash")}
             >
               Trash
-              {trash.length ? <span className="nav-count">{trash.length}</span> : null}
+              {trashTotal ? <span className="nav-count">{trashTotal}</span> : null}
             </button>
             <button
               className={`button quiet view-tab ${activeView === "activity" ? "active" : ""}`}
@@ -2125,7 +2125,7 @@ function App() {
                 ? photos.length
                 : activeView === "inbox"
                   ? inbox.scan?.total_items ?? 0
-                  : trash.length}
+                  : trashTotal}
             </strong>
             <span>
               {activeView === "library"
