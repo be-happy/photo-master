@@ -1,0 +1,45 @@
+from sqlalchemy import create_engine, inspect, text
+
+from app.db import ensure_video_metadata_columns
+
+
+def test_video_metadata_migration_preserves_existing_rows_and_is_idempotent() -> None:
+    engine = create_engine("sqlite://")
+    try:
+        with engine.begin() as connection:
+            connection.execute(text("CREATE TABLE photos (id INTEGER PRIMARY KEY)"))
+            connection.execute(text("CREATE TABLE inbox_items (id INTEGER PRIMARY KEY)"))
+            connection.execute(text("INSERT INTO photos (id) VALUES (7)"))
+            connection.execute(text("INSERT INTO inbox_items (id) VALUES (11)"))
+
+        ensure_video_metadata_columns(engine)
+        ensure_video_metadata_columns(engine)
+
+        expected_columns = {
+            "id",
+            "is_video",
+            "video_duration_seconds",
+            "video_codec",
+            "video_frame_count",
+        }
+        assert {
+            column["name"] for column in inspect(engine).get_columns("photos")
+        } == expected_columns
+        assert {
+            column["name"] for column in inspect(engine).get_columns("inbox_items")
+        } == expected_columns
+        with engine.connect() as connection:
+            assert connection.execute(
+                text(
+                    "SELECT id, is_video, video_duration_seconds, video_codec, "
+                    "video_frame_count FROM photos"
+                )
+            ).one() == (7, 0, None, None, 0)
+            assert connection.execute(
+                text(
+                    "SELECT id, is_video, video_duration_seconds, video_codec, "
+                    "video_frame_count FROM inbox_items"
+                )
+            ).one() == (11, 0, None, None, 0)
+    finally:
+        engine.dispose()

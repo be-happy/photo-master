@@ -23,6 +23,22 @@ def inbox_preview_path(root: Path, item_id: UUID) -> Path:
     return root / "inbox" / item_id_text[:2] / f"{item_id_text}.jpg"
 
 
+def storyboard_preview_path(root: Path, photo_id: UUID, frame_index: int) -> Path:
+    photo_id_text = str(photo_id)
+    if frame_index == 0:
+        return library_preview_path(root, photo_id)
+    return root / photo_id_text[:2] / f"{photo_id_text}-frame-{frame_index}.jpg"
+
+
+def inbox_storyboard_preview_path(
+    root: Path, item_id: UUID, frame_index: int
+) -> Path:
+    item_id_text = str(item_id)
+    if frame_index == 0:
+        return inbox_preview_path(root, item_id)
+    return root / "inbox" / item_id_text[:2] / f"{item_id_text}-frame-{frame_index}.jpg"
+
+
 def _path_exists(path: Path) -> bool:
     try:
         path.lstat()

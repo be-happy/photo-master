@@ -17,6 +17,10 @@ type Photo = {
   file_name: string;
   file_path: string;
   file_size: number;
+  is_video: boolean;
+  video_duration_seconds: number | null;
+  video_codec: string | null;
+  video_frame_count: number;
   availability: "available" | "missing";
   processing_status: string;
   processing_error: string | null;
@@ -125,6 +129,10 @@ type LibrarySourceFile = {
   file_size: number;
   modified_at: string | null;
   extension: string | null;
+  is_video: boolean;
+  video_duration_seconds: number | null;
+  video_codec: string | null;
+  video_frame_count: number;
   photo_id: string | null;
   availability: string | null;
   processing_status: string | null;
@@ -340,6 +348,10 @@ type InboxItem = {
   relative_path: string;
   file_name: string;
   file_size: number;
+  is_video: boolean;
+  video_duration_seconds: number | null;
+  video_codec: string | null;
+  video_frame_count: number;
   status:
     | "exact_duplicate"
     | "possible_match"
@@ -369,6 +381,11 @@ type InboxPreviewDetailsProps = {
   height: number | null;
   fileSize: number;
   path: string;
+  isVideo: boolean;
+  videoDuration: number | null;
+  videoCodec: string | null;
+  videoFrameCount: number;
+  storyboardEndpoint: string;
 };
 
 type InboxReviewStatus = "exact_duplicate" | "possible_match";
@@ -427,7 +444,7 @@ function inboxItemStatusLabel(status: InboxItem["status"]): string {
     case "possible_match":
       return "possible visual match";
     case "processing":
-      return "analyzing image";
+      return "analyzing media";
     case "matching":
       return "waiting for Library match";
     case "match_failed":
@@ -435,6 +452,17 @@ function inboxItemStatusLabel(status: InboxItem["status"]): string {
     default:
       return status.replaceAll("_", " ");
   }
+}
+
+function formatDuration(seconds: number | null): string {
+  if (seconds === null || !Number.isFinite(seconds)) return "Duration unavailable";
+  const totalSeconds = Math.floor(seconds);
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const remainingSeconds = totalSeconds % 60;
+  return hours > 0
+    ? `${hours}:${String(minutes).padStart(2, "0")}:${String(remainingSeconds).padStart(2, "0")}`
+    : `${minutes}:${String(remainingSeconds).padStart(2, "0")}`;
 }
 
 const INBOX_PAGE_SIZE = 200;
@@ -520,6 +548,11 @@ function InboxPreviewDetails({
   height,
   fileSize,
   path,
+  isVideo,
+  videoDuration,
+  videoCodec,
+  videoFrameCount,
+  storyboardEndpoint,
 }: InboxPreviewDetailsProps) {
   const camera = [cameraMake, cameraModel].filter(Boolean).join(" ");
   return (
@@ -531,6 +564,29 @@ function InboxPreviewDetails({
       {lensModel && <div><dt>Lens</dt><dd>{lensModel}</dd></div>}
       {width !== null && height !== null && (
         <div><dt>Dimensions</dt><dd>{width} × {height}</dd></div>
+      )}
+      {isVideo && (
+        <>
+          <div><dt>Duration</dt><dd>{formatDuration(videoDuration)}</dd></div>
+          {videoCodec && <div><dt>Video codec</dt><dd>{videoCodec}</dd></div>}
+          {videoFrameCount > 0 && (
+            <div className="comparison-details-path">
+              <dt>Storyboard</dt>
+              <dd>
+                <div className="video-storyboard">
+                  {Array.from({ length: videoFrameCount }, (_, index) => (
+                    <img
+                      key={index}
+                      src={`${storyboardEndpoint}/${index}`}
+                      alt={`Video frame ${index + 1}`}
+                      loading="lazy"
+                    />
+                  ))}
+                </div>
+              </dd>
+            </div>
+          )}
+        </>
       )}
       <div><dt>File size</dt><dd>{formatBytes(fileSize)}</dd></div>
       <div className="comparison-details-path"><dt>Path</dt><dd>{path}</dd></div>
@@ -2636,11 +2692,13 @@ function App() {
                                     label={`Exact fingerprint ${file.exact_fingerprint_available ? "saved" : "missing"}`}
                                     active={file.exact_fingerprint_available}
                                   />
-                                  <SourceStatusIcon
-                                    name="visual"
-                                    label={`Visual fingerprint ${file.visual_fingerprint_available ? "saved" : "missing"}`}
-                                    active={file.visual_fingerprint_available}
-                                  />
+                                  {!file.is_video && (
+                                    <SourceStatusIcon
+                                      name="visual"
+                                      label={`Visual fingerprint ${file.visual_fingerprint_available ? "saved" : "missing"}`}
+                                      active={file.visual_fingerprint_available}
+                                    />
+                                  )}
                                 </div>
                               )}
                             </div>
@@ -3341,6 +3399,12 @@ function App() {
                         ? new Date(photo.captured_at).toLocaleDateString()
                         : photo.camera_model ?? photo.availability}
                     </span>
+                    {photo.is_video && (
+                      <span>
+                        Video · {formatDuration(photo.video_duration_seconds)}
+                        {photo.video_codec ? ` · ${photo.video_codec}` : ""}
+                      </span>
+                    )}
                   </div>
                 </article>
               ))}
@@ -3541,7 +3605,9 @@ function App() {
                     {item.thumbnail_available ? (
                       <img src={`/api/inbox/items/${item.id}/thumbnail`} alt="" loading="lazy" />
                     ) : (
-                      <span className="damaged-placeholder">Image unreadable</span>
+                      <span className="damaged-placeholder">
+                        {item.is_video ? "Video preview unavailable" : "Image unreadable"}
+                      </span>
                     )}
                     <span className={`inbox-badge ${item.status}`}>
                       {inboxItemStatusLabel(item.status)}
@@ -3550,7 +3616,9 @@ function App() {
                   <div className="photo-info">
                     <strong title={item.relative_path}>{item.relative_path}</strong>
                     <span>
-                      {item.matches.length > 0
+                      {item.is_video && item.video_duration_seconds !== null
+                        ? `Video · ${formatDuration(item.video_duration_seconds)}${item.video_codec ? ` · ${item.video_codec}` : ""}`
+                        : item.matches.length > 0
                         ? `${item.matches.length} byte-identical original${item.matches.length === 1 ? "" : "s"}`
                         : item.visual_matches.length > 0
                           ? `${item.visual_matches.length} possible visual match${item.visual_matches.length === 1 ? "" : "es"}`
@@ -3661,6 +3729,28 @@ function App() {
               <p>{selectedPhoto.file_path}</p>
               {selectedPhoto.processing_error && (
                 <p className="job-error-detail">{selectedPhoto.processing_error}</p>
+              )}
+              {selectedPhoto.is_video && (
+                <>
+                  <p className="video-metadata">
+                    Video · {formatDuration(selectedPhoto.video_duration_seconds)}
+                    {selectedPhoto.video_codec ? ` · ${selectedPhoto.video_codec}` : ""}
+                  </p>
+                  {selectedPhoto.video_frame_count > 0 && (
+                    <div className="video-storyboard">
+                      {Array.from(
+                        { length: selectedPhoto.video_frame_count },
+                        (_, index) => (
+                          <img
+                            key={index}
+                            src={`/api/photos/${selectedPhoto.id}/storyboard/${index}`}
+                            alt={`Video frame ${index + 1}`}
+                          />
+                        ),
+                      )}
+                    </div>
+                  )}
+                </>
               )}
               <div className="detail-row">
                 <span>{selectedPhoto.captured_at ? new Date(selectedPhoto.captured_at).toLocaleString() : "Date unknown"}</span>
@@ -3778,6 +3868,11 @@ function App() {
                   height={selectedInboxItem.height}
                   fileSize={selectedInboxItem.file_size}
                   path={selectedInboxItem.relative_path}
+                  isVideo={selectedInboxItem.is_video}
+                  videoDuration={selectedInboxItem.video_duration_seconds}
+                  videoCodec={selectedInboxItem.video_codec}
+                  videoFrameCount={selectedInboxItem.video_frame_count}
+                  storyboardEndpoint={`/api/inbox/items/${selectedInboxItem.id}/storyboard`}
                 />
               </figure>
               {selectedInboxItem.matches.map((match) => (
@@ -3793,6 +3888,11 @@ function App() {
                     height={match.height}
                     fileSize={match.file_size}
                     path={match.file_path}
+                    isVideo={match.is_video}
+                    videoDuration={match.video_duration_seconds}
+                    videoCodec={match.video_codec}
+                    videoFrameCount={match.video_frame_count}
+                    storyboardEndpoint={`/api/photos/${match.id}/storyboard`}
                   />
                 </figure>
               ))}
@@ -3809,13 +3909,20 @@ function App() {
                     height={photo.height}
                     fileSize={photo.file_size}
                     path={photo.file_path}
+                    isVideo={photo.is_video}
+                    videoDuration={photo.video_duration_seconds}
+                    videoCodec={photo.video_codec}
+                    videoFrameCount={photo.video_frame_count}
+                    storyboardEndpoint={`/api/photos/${photo.id}/storyboard`}
                   />
                 </figure>
               ))}
               {selectedInboxItem.matches.length === 0 &&
                 selectedInboxItem.visual_matches.length === 0 &&
                 !selectedInboxItem.thumbnail_available && (
-                  <p className="muted-panel">This image could not be decoded, so no visual comparison is available.</p>
+                  <p className="muted-panel">
+                    This {selectedInboxItem.is_video ? "video" : "image"} could not be decoded, so no preview is available.
+                  </p>
                 )}
             </div>
             {selectedInboxItem.status === "exact_duplicate" ||

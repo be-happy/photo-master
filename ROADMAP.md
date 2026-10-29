@@ -288,6 +288,14 @@ This document tracks completed and planned work. Checked items are complete. See
   - Keep the Inbox “Awaiting match” outcome count distinct, preserve responsive Activity layout, and make the category labels understandable without requiring knowledge of internal `ScanItem` records.
   - Add API regression coverage proving the categories do not overlap or omit active work, completed scans are excluded, and the existing combined counters are preserved; validate the production web UI build.
   - Validation: 131 backend tests and 2 web tests pass; the production web UI builds successfully.
+- [x] Add video metadata and storyboard previews using a dedicated processing container:
+  - Support `.mov`, `.mp4`, `.avi`, `.mpg`, `.wmv`, and `.m4v` in Library and Inbox processing while retaining unsupported-file inventory behavior for other extensions.
+  - Build a dedicated video-worker image from the backend with FFmpeg/ffprobe installed only in that image. Route video jobs to a separate Celery queue and dedicated worker capacity, starting with concurrency one; keep the API and existing photo-worker images free of FFmpeg.
+  - Read source video files only, and write generated previews to managed cache storage. Extract duration, dimensions, codec, and available date/camera metadata, and generate a small storyboard of representative frame thumbnails (initially three frames per clip).
+  - Add the required catalog fields/schema migration and API/UI support to identify videos and show their metadata and storyboard previews. Do not add in-app playback or use video frames for photo visual matching. Keep exact duplicate detection based on the original video bytes.
+  - Make decode failures and unavailable codecs visible as processing issues without deleting catalog records or changing originals. Preserve pause/resume and durable task progress; prevent long video tasks from consuming photo-worker capacity.
+  - Test supported-extension classification, metadata and frame extraction, corrupt/unreadable inputs, exact duplicate behavior, dedicated-queue routing and pause/retry behavior, Inbox handling, and read-only preservation of originals. Update README and run focused backend tests, web tests, and the production build.
+  - Validation: full backend suite, web tests and production build, Compose configuration, and the dedicated video-worker image build pass. An FFmpeg end-to-end decode generated a three-frame storyboard successfully; Library Source treats visual fingerprints as not applicable to video files.
 - [ ] Refine scan progress, search and preview details, error reporting, and responsive layout based on use.
 
 ## Before regular use

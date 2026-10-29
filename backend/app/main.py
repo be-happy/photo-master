@@ -37,7 +37,13 @@ from app.models import (
     UnsupportedFile,
     utc_now,
 )
-from app.previews import inbox_preview_path, library_preview_path, migrate_flat_previews
+from app.previews import (
+    inbox_preview_path,
+    inbox_storyboard_preview_path,
+    library_preview_path,
+    migrate_flat_previews,
+    storyboard_preview_path,
+)
 from app.source_inventory_cache import (
     get_source_inventory_summary,
     invalidate_source_inventory_summary,
@@ -82,6 +88,7 @@ from app.schemas import (
 from app.tasks import (
     WORKER_QUEUES,
     celery_app,
+    enqueue_photo_job,
     process_photo,
     process_inbox_match,
     INBOX_MATCH_PRIORITY,
@@ -973,6 +980,7 @@ def _library_source_summary(source_id: UUID, root: Path) -> dict:
                 Photo.id,
                 Photo.file_path,
                 Photo.processing_status,
+                Photo.is_video,
                 PhotoFingerprint.sha256,
                 PhotoFingerprint.visual_hash,
                 PhotoFingerprint.visual_color_hash,
@@ -996,7 +1004,8 @@ def _library_source_summary(source_id: UUID, root: Path) -> dict:
                 "preview_unavailable": int(not preview_available),
                 "exact_fingerprint_missing": int(not row.sha256),
                 "visual_fingerprint_missing": int(
-                    not row.visual_hash or not row.visual_color_hash
+                    not row.is_video
+                    and (not row.visual_hash or not row.visual_color_hash)
                 ),
             }
             source_counts["cataloged_photos"] += 1
@@ -1301,20 +1310,26 @@ def library_source_inventory(
                         )
                     if visual_fingerprint_missing_filter == "present":
                         filtered_photo_conditions.append(
-                            and_(
-                                PhotoFingerprint.visual_hash.is_not(None),
-                                PhotoFingerprint.visual_hash != "",
-                                PhotoFingerprint.visual_color_hash.is_not(None),
-                                PhotoFingerprint.visual_color_hash != "",
+                            or_(
+                                Photo.is_video.is_(True),
+                                and_(
+                                    PhotoFingerprint.visual_hash.is_not(None),
+                                    PhotoFingerprint.visual_hash != "",
+                                    PhotoFingerprint.visual_color_hash.is_not(None),
+                                    PhotoFingerprint.visual_color_hash != "",
+                                ),
                             )
                         )
                     elif visual_fingerprint_missing_filter == "missing":
                         filtered_photo_conditions.append(
-                            or_(
-                                PhotoFingerprint.visual_hash.is_(None),
-                                PhotoFingerprint.visual_hash == "",
-                                PhotoFingerprint.visual_color_hash.is_(None),
-                                PhotoFingerprint.visual_color_hash == "",
+                            and_(
+                                Photo.is_video.is_(False),
+                                or_(
+                                    PhotoFingerprint.visual_hash.is_(None),
+                                    PhotoFingerprint.visual_hash == "",
+                                    PhotoFingerprint.visual_color_hash.is_(None),
+                                    PhotoFingerprint.visual_color_hash == "",
+                                ),
                             )
                         )
                     photo_rows = db.execute(
@@ -1322,6 +1337,7 @@ def library_source_inventory(
                             Photo.id,
                             photo_relative_path,
                             Photo.processing_status,
+                            Photo.is_video,
                             PhotoFingerprint.sha256,
                             PhotoFingerprint.visual_hash,
                             PhotoFingerprint.visual_color_hash,
@@ -1349,7 +1365,8 @@ def library_source_inventory(
                                 ),
                                 "exact_fingerprint_missing": bool(row.sha256),
                                 "visual_fingerprint_missing": bool(
-                                    row.visual_hash and row.visual_color_hash
+                                    row.is_video
+                                    or (row.visual_hash and row.visual_color_hash)
                                 ),
                             }
                             if all(
@@ -1474,6 +1491,10 @@ def library_source_inventory(
                         relative_path=relative_path,
                         file_name=photo.file_name,
                         file_size=photo.file_size,
+                        is_video=photo.is_video,
+                        video_duration_seconds=photo.video_duration_seconds,
+                        video_codec=photo.video_codec,
+                        video_frame_count=photo.video_frame_count,
                         modified_at=photo.modified_at,
                         extension=Path(relative_path).suffix.lower() or None,
                         photo_id=photo.id,
@@ -1801,6 +1822,10 @@ def inbox_items(
                     relative_path=item.relative_path,
                     file_name=item.file_name,
                     file_size=item.file_size,
+                    is_video=item.is_video,
+                    video_duration_seconds=item.video_duration_seconds,
+                    video_codec=item.video_codec,
+                    video_frame_count=item.video_frame_count,
                     status=item.status,
                     error=truncate_error_message(item.error),
                     thumbnail_available=bool(
@@ -2220,6 +2245,25 @@ def inbox_thumbnail(item_id: UUID) -> FileResponse:
     path = inbox_preview_path(settings.preview_root, item_id)
     if not path.is_file():
         raise HTTPException(status_code=404, detail="Inbox preview is not available")
+    return FileResponse(path, media_type="image/jpeg")
+
+
+@app.get("/api/inbox/items/{item_id}/storyboard/{frame_index}")
+def inbox_storyboard_frame(item_id: UUID, frame_index: int) -> FileResponse:
+    with SessionLocal() as db:
+        item = db.get(InboxItem, item_id)
+        if (
+            item is None
+            or not item.is_video
+            or frame_index < 0
+            or frame_index >= item.video_frame_count
+        ):
+            raise HTTPException(status_code=404, detail="Video storyboard frame not found")
+    path = inbox_storyboard_preview_path(
+        settings.preview_root, item_id, frame_index
+    )
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Video storyboard frame not found")
     return FileResponse(path, media_type="image/jpeg")
 
 
@@ -2781,7 +2825,7 @@ def retry_library_preview_issues() -> PreviewRetryResult:
         scan_ids = [scan.id for scan in scans_by_source.values()]
         for job, photo, scan in enqueue:
             try:
-                process_photo.apply_async(args=[str(job.id)], task_id=str(job.id))
+                enqueue_photo_job(job, photo)
             except Exception as error:
                 job.status = "failed"
                 job.error = str(error)
@@ -3008,7 +3052,7 @@ def recover_processing_photo_jobs() -> PhotoJobRecoveryResult:
 
         for job, photo, scan in queued_jobs:
             try:
-                process_photo.apply_async(args=[str(job.id)], task_id=str(job.id))
+                enqueue_photo_job(job, photo)
                 queued_count += 1
             except Exception as error:
                 job.status = "failed"
@@ -3327,7 +3371,7 @@ def rescan_photo(photo_id: UUID) -> ScanResult:
         db.refresh(scan)
         invalidate_source_inventory_summary(control_redis)
         try:
-            process_photo.apply_async(args=[str(job.id)], task_id=str(job.id))
+            enqueue_photo_job(job, photo)
         except Exception as error:
             job.status = "failed"
             job.error = str(error)
@@ -3355,4 +3399,21 @@ def photo_thumbnail(photo_id: UUID) -> FileResponse:
     path = library_preview_path(settings.preview_root, photo_id)
     if not path.is_file():
         raise HTTPException(status_code=404, detail="Preview is not available")
+    return FileResponse(path, media_type="image/jpeg")
+
+
+@app.get("/api/photos/{photo_id}/storyboard/{frame_index}")
+def photo_storyboard_frame(photo_id: UUID, frame_index: int) -> FileResponse:
+    with SessionLocal() as db:
+        photo = db.get(Photo, photo_id)
+        if (
+            photo is None
+            or not photo.is_video
+            or frame_index < 0
+            or frame_index >= photo.video_frame_count
+        ):
+            raise HTTPException(status_code=404, detail="Video storyboard frame not found")
+    path = storyboard_preview_path(settings.preview_root, photo_id, frame_index)
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Video storyboard frame not found")
     return FileResponse(path, media_type="image/jpeg")

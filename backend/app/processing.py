@@ -1,3 +1,5 @@
+import json
+import subprocess
 from datetime import datetime
 from functools import lru_cache
 from io import BytesIO
@@ -12,7 +14,9 @@ from pillow_heif import register_heif_opener
 
 register_heif_opener()
 
-SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".heic", ".cr2"}
+VIDEO_EXTENSIONS = {".mov", ".mp4", ".avi", ".mpg", ".wmv", ".m4v"}
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".heic", ".cr2"}
+SUPPORTED_EXTENSIONS = IMAGE_EXTENSIONS | VIDEO_EXTENSIONS
 _HASH_SIZE = 64
 _HASH_BANDS = 4
 _HASH_BAND_BITS = _HASH_SIZE // _HASH_BANDS
@@ -286,6 +290,132 @@ def create_thumbnail(source: Path, destination: Path, size: tuple[int, int] = (6
         _save_thumbnail(image, destination, size)
     finally:
         image.close()
+
+
+def is_video_path(path: Path) -> bool:
+    return path.suffix.lower() in VIDEO_EXTENSIONS
+
+
+def analyze_video(
+    source: Path,
+    thumbnail_destination: Path,
+    storyboard_destinations: list[Path],
+) -> dict[str, Any]:
+    probe = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration:format_tags=creation_time,make,model:stream=codec_name,codec_type,width,height:stream_tags=creation_time,make,model",
+            "-of",
+            "json",
+            str(source),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    probe_data = json.loads(probe.stdout)
+    streams = probe_data.get("streams", [])
+    video_stream = next(
+        (stream for stream in streams if stream.get("codec_type") == "video"), None
+    )
+    if video_stream is None:
+        raise ValueError("Video file has no video stream")
+    format_data = probe_data.get("format", {})
+    tags = {**format_data.get("tags", {}), **video_stream.get("tags", {})}
+    duration = _optional_float(format_data.get("duration"))
+    capture_time = _video_capture_time(tags.get("creation_time"))
+    metadata = {
+        "width": video_stream.get("width"),
+        "height": video_stream.get("height"),
+        "captured_at": capture_time,
+        "camera_make": _metadata_text(tags.get("make")),
+        "camera_model": _metadata_text(tags.get("model")),
+        "lens_model": None,
+        "latitude": None,
+        "longitude": None,
+        "video_duration_seconds": duration,
+        "video_codec": _metadata_text(video_stream.get("codec_name")),
+        "video_frame_count": len(storyboard_destinations),
+    }
+
+    thumbnail_destination.parent.mkdir(parents=True, exist_ok=True)
+    frame_times = _storyboard_times(duration, len(storyboard_destinations))
+    generated: list[Path] = []
+    try:
+        for frame_time, destination in zip(frame_times, storyboard_destinations):
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run(
+                [
+                    "ffmpeg",
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-threads",
+                    "1",
+                    "-ss",
+                    f"{frame_time:.3f}",
+                    "-i",
+                    str(source),
+                    "-map",
+                    "0:v:0",
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    "scale=640:640:force_original_aspect_ratio=decrease",
+                    "-q:v",
+                    "3",
+                    "-y",
+                    str(destination),
+                ],
+                check=True,
+                capture_output=True,
+                timeout=120,
+            )
+            if not destination.is_file() or destination.stat().st_size == 0:
+                raise ValueError(f"Could not extract video preview frame at {frame_time:.3f}s")
+            generated.append(destination)
+        if not generated:
+            raise ValueError("No video preview frames could be extracted")
+        if generated[0] != thumbnail_destination:
+            generated[0].replace(thumbnail_destination)
+        metadata["video_frame_count"] = len(generated)
+        return metadata
+    except Exception:
+        for destination in (*generated, *storyboard_destinations):
+            destination.unlink(missing_ok=True)
+        thumbnail_destination.unlink(missing_ok=True)
+        raise
+
+
+def _optional_float(value: Any) -> float | None:
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed >= 0 else None
+
+
+def _video_capture_time(value: Any) -> datetime | None:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).replace(
+            tzinfo=None
+        )
+    except ValueError:
+        return None
+
+
+def _storyboard_times(duration: float | None, count: int) -> list[float]:
+    if count <= 0:
+        return []
+    if duration is None or duration <= 0:
+        return [0.0] * count
+    return [duration * fraction for fraction in (0.1, 0.5, 0.9)[:count]]
 
 
 def visual_fingerprint(path: Path) -> str:

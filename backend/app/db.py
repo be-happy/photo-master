@@ -28,6 +28,7 @@ def init_db() -> None:
     ensure_scan_warning_column(engine)
     ensure_scan_pipeline_columns(engine)
     ensure_scan_scope_column(engine)
+    ensure_video_metadata_columns(engine)
 
 
 def ensure_photo_processing_error_column(bind: Engine) -> None:
@@ -116,3 +117,31 @@ def ensure_scan_scope_column(bind: Engine) -> None:
     if "scope_path" not in columns:
         with bind.begin() as connection:
             connection.execute(text("ALTER TABLE scans ADD COLUMN scope_path VARCHAR(4096)"))
+
+
+def ensure_video_metadata_columns(bind: Engine) -> None:
+    columns_to_add = {
+        "photos": (
+            ("is_video", "BOOLEAN NOT NULL DEFAULT FALSE"),
+            ("video_duration_seconds", "FLOAT"),
+            ("video_codec", "VARCHAR(100)"),
+            ("video_frame_count", "INTEGER NOT NULL DEFAULT 0"),
+        ),
+        "inbox_items": (
+            ("is_video", "BOOLEAN NOT NULL DEFAULT FALSE"),
+            ("video_duration_seconds", "FLOAT"),
+            ("video_codec", "VARCHAR(100)"),
+            ("video_frame_count", "INTEGER NOT NULL DEFAULT 0"),
+        ),
+    }
+    for table_name, additions in columns_to_add.items():
+        columns = {column["name"] for column in inspect(bind).get_columns(table_name)}
+        for column_name, column_type in additions:
+            if column_name not in columns:
+                with bind.begin() as connection:
+                    connection.execute(
+                        text(
+                            f"ALTER TABLE {table_name} ADD COLUMN "
+                            f"{column_name} {column_type}"
+                        )
+                    )

@@ -58,10 +58,17 @@ from app.models import (
     utc_now,
 )
 from app.previews import inbox_preview_path, library_preview_path
+from app.previews import (
+    inbox_storyboard_preview_path,
+    storyboard_preview_path,
+)
 from app.source_inventory_cache import invalidate_source_inventory_summary
 from app.processing import (
+    VIDEO_EXTENSIONS,
     SUPPORTED_EXTENSIONS,
+    analyze_video,
     analyze_photo,
+    is_video_path,
     visual_analysis_fingerprints,
     visual_hash_bands,
     visual_hash_distance_values,
@@ -74,10 +81,14 @@ from app.visual_matching import images_are_geometric_matches
 WORKER_QUEUE = "celery"
 TRAVERSAL_QUEUE = "traversal"
 MATCHING_QUEUE = "matching"
+VIDEO_QUEUE = "video"
+DEDICATED_WORKER_QUEUES = (VIDEO_QUEUE,)
+ALL_WORKER_QUEUES = (TRAVERSAL_QUEUE, WORKER_QUEUE, MATCHING_QUEUE, VIDEO_QUEUE)
+WORKER_QUEUES = ALL_WORKER_QUEUES
+VIDEO_FRAME_COUNT = 3
 LEGACY_PROCESSING_QUEUE = "legacy-processing-hold"
 LEGACY_MATCHING_HOLD_QUEUE = "legacy-matching-hold"
 LEGACY_MATCHING_ITEMS_HOLD_QUEUE = "legacy-matching-items-hold"
-WORKER_QUEUES = (TRAVERSAL_QUEUE, WORKER_QUEUE, MATCHING_QUEUE)
 TRAVERSAL_PRIORITY = 1
 PROCESSING_PRIORITY = 5
 INBOX_MATCH_PRIORITY = PROCESSING_PRIORITY
@@ -94,9 +105,7 @@ celery_app.conf.update(
     worker_prefetch_multiplier=1,
     task_default_queue=WORKER_QUEUE,
     task_default_priority=PROCESSING_PRIORITY,
-    task_queues=tuple(
-        Queue(queue, routing_key=queue) for queue in WORKER_QUEUES
-    ),
+    task_queues=tuple(Queue(queue, routing_key=queue) for queue in ALL_WORKER_QUEUES),
     task_routes={
         "app.scan_library": {
             "queue": TRAVERSAL_QUEUE,
@@ -142,11 +151,17 @@ def worker_queues_for_hostname(hostname: str) -> tuple[str, ...]:
         queues = tuple(json.loads(assignment))
         if queues:
             return queues
+    if control_redis.get(_worker_role_key(hostname)) == "video":
+        return DEDICATED_WORKER_QUEUES
     return (WORKER_QUEUE,)
 
 
 def _worker_assignment_key(hostname: str) -> str:
     return f"workers:queues:{hostname}"
+
+
+def _worker_role_key(hostname: str) -> str:
+    return f"workers:role:{hostname}"
 
 
 def _reserved_task_key(hostname: str, task_id: str) -> str:
@@ -622,7 +637,11 @@ def rebalance_worker_queues() -> None:
         logger.exception("Could not acquire worker scheduler lock")
         return
     try:
-        hostnames = _live_worker_hostnames()
+        hostnames = [
+            hostname
+            for hostname in _live_worker_hostnames()
+            if control_redis.get(_worker_role_key(hostname)) != "video"
+        ]
         traversal_pending, matching_pending, processing_pending = (
             _pending_work_counts()
         )
@@ -757,8 +776,17 @@ def _start_worker_heartbeat(sender, **_: object) -> None:
     hostname = sender.hostname
     if hostname in _worker_heartbeat_threads:
         return
-    queues = (WORKER_QUEUE,)
+    is_video_worker = os.getenv("WORKER_ROLE") == "video"
+    queues = DEDICATED_WORKER_QUEUES if is_video_worker else (WORKER_QUEUE,)
     try:
+        control_redis.hset(
+            _worker_key(hostname, "heartbeat"),
+            "role",
+            "video" if is_video_worker else "photo",
+        )
+        control_redis.set(
+            _worker_role_key(hostname), "video" if is_video_worker else "photo"
+        )
         if _workers_are_paused():
             for queue in queues:
                 sender.app.control.cancel_consumer(queue, destination=[hostname])
@@ -774,9 +802,15 @@ def _start_worker_heartbeat(sender, **_: object) -> None:
         heartbeat_key = _worker_key(hostname, "heartbeat")
         while not stop_event.is_set():
             try:
-                control_redis.hset(heartbeat_key, "heartbeat_at", utc_now().isoformat())
+                control_redis.hset(
+                    heartbeat_key,
+                    mapping={
+                        "heartbeat_at": utc_now().isoformat(),
+                        "role": "video" if is_video_worker else "photo",
+                    },
+                )
                 control_redis.expire(heartbeat_key, 7 * 24 * 60 * 60)
-                if not _workers_are_paused():
+                if not _workers_are_paused() and not is_video_worker:
                     rebalance_worker_queues()
             except Exception:
                 logger.exception("Could not publish heartbeat for worker %s", hostname)
@@ -794,6 +828,7 @@ def _stop_worker_heartbeat(sender, **_: object) -> None:
         control_redis.delete(_worker_key(hostname, "heartbeat"))
         control_redis.delete(_worker_key(hostname, "active"))
         control_redis.delete(_worker_assignment_key(hostname))
+        control_redis.delete(_worker_role_key(hostname))
         for key in control_redis.scan_iter(
             f"{_worker_key(hostname, 'active')}:*"
         ):
@@ -902,6 +937,13 @@ def _sha256_file(path: Path) -> str:
         for chunk in iter(lambda: file.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def enqueue_photo_job(job: PhotoJob, photo: Photo) -> None:
+    options = {"queue": VIDEO_QUEUE} if photo.is_video else {}
+    process_photo.apply_async(
+        args=[str(job.id)], task_id=str(job.id), **options
+    )
 
 
 def _index_visual_fingerprint(
@@ -1314,6 +1356,12 @@ def _queue_scan_item(
         task_options = {}
         if scan_type == "inbox" and item_kind == "match":
             task_options["priority"] = INBOX_MATCH_PRIORITY
+        elif (
+            scan_type == "inbox"
+            and item_kind == "file"
+            and Path(file_path).suffix.lower() in VIDEO_EXTENSIONS
+        ):
+            task_options["queue"] = VIDEO_QUEUE
         task.apply_async(
             args=[str(item.id), str(scan_id)],
             task_id=str(item.id),
@@ -1952,6 +2000,7 @@ def process_library_item(self, item_id: str, scan_id: str) -> None:
                 db.commit()
             else:
                 modified_at = datetime.fromtimestamp(file_stat.st_mtime, timezone.utc)
+                is_video = is_video_path(resolved)
                 photo = db.scalar(
                     select(Photo).where(
                         Photo.source_id == scan.source_id,
@@ -1978,16 +2027,32 @@ def process_library_item(self, item_id: str, scan_id: str) -> None:
                     fingerprint is None
                     or fingerprint.file_size != file_stat.st_size
                     or fingerprint.modified_ns != file_stat.st_mtime_ns
-                    or fingerprint.visual_hash is None
-                    or fingerprint.visual_color_hash is None
-                    or fingerprint.visual_region_hashes is None
-                    or not has_visual_index
+                    or (
+                        not is_video
+                        and (
+                            fingerprint.visual_hash is None
+                            or fingerprint.visual_color_hash is None
+                            or fingerprint.visual_region_hashes is None
+                            or not has_visual_index
+                        )
+                    )
+                )
+                video_previews_missing = is_video and (
+                    photo.video_frame_count != VIDEO_FRAME_COUNT
+                    or any(
+                        not storyboard_preview_path(
+                            settings.preview_root, photo.id, frame_index
+                        ).is_file()
+                        for frame_index in range(VIDEO_FRAME_COUNT)
+                    )
                 )
                 changed = (
                     is_new
+                    or photo.is_video != is_video
                     or photo.file_size != file_stat.st_size
                     or photo.modified_at != modified_at
                     or fingerprint_stale
+                    or video_previews_missing
                     or not photo.thumbnail_path
                     or not library_preview_path(
                         settings.preview_root, photo.id
@@ -1996,6 +2061,7 @@ def process_library_item(self, item_id: str, scan_id: str) -> None:
                 photo.file_name = path.name
                 photo.file_size = file_stat.st_size
                 photo.modified_at = modified_at
+                photo.is_video = is_video
                 photo.availability = "available"
                 photo.last_seen_scan_id = scan_id
                 if changed:
@@ -2024,9 +2090,7 @@ def process_library_item(self, item_id: str, scan_id: str) -> None:
                             library_jobs_queued=jobs_total,
                         )
                         try:
-                            process_photo.apply_async(
-                                args=[str(job.id)], task_id=str(job.id)
-                            )
+                            enqueue_photo_job(job, photo)
                         except Exception as error:
                             with SessionLocal() as failed_db:
                                 failed_job = failed_db.get(PhotoJob, job.id)
@@ -2250,6 +2314,7 @@ def process_inbox_item(self, item_id: str, scan_id_text: str) -> None:
                 )
                 db.commit()
             else:
+                is_video = is_video_path(resolved_path)
                 inbox_item = db.scalar(
                     select(InboxItem).where(InboxItem.relative_path == relative_path)
                 )
@@ -2263,6 +2328,10 @@ def process_inbox_item(self, item_id: str, scan_id_text: str) -> None:
                     db.flush()
                 inbox_item.scan_id = scan_id
                 inbox_item.file_name = path.name
+                inbox_item.is_video = is_video
+                inbox_item.video_duration_seconds = None
+                inbox_item.video_codec = None
+                inbox_item.video_frame_count = 0
                 inbox_item.error = None
                 inbox_item.sha256 = None
                 inbox_item.visual_hash = None
@@ -2275,19 +2344,31 @@ def process_inbox_item(self, item_id: str, scan_id_text: str) -> None:
                 thumbnail_path = inbox_preview_path(
                     settings.preview_root, inbox_item.id
                 )
+                storyboard_paths = [
+                    inbox_storyboard_preview_path(
+                        settings.preview_root, inbox_item.id, frame_index
+                    )
+                    for frame_index in range(VIDEO_FRAME_COUNT)
+                ]
                 try:
                     inbox_item.file_size = file_stat.st_size
                     inbox_item.modified_ns = file_stat.st_mtime_ns
                     inbox_item.sha256 = _sha256_file(resolved_path)
-                    (
-                        metadata,
-                        inbox_item.visual_hash,
-                        inbox_item.visual_color_hash,
-                        region_hashes,
-                    ) = analyze_photo(
-                        resolved_path, thumbnail_path
-                    )
-                    inbox_item.visual_region_hashes = json.dumps(region_hashes)
+                    if is_video:
+                        metadata = analyze_video(
+                            resolved_path, thumbnail_path, storyboard_paths
+                        )
+                        inbox_item.visual_hash = None
+                        inbox_item.visual_color_hash = None
+                        inbox_item.visual_region_hashes = None
+                    else:
+                        (
+                            metadata,
+                            inbox_item.visual_hash,
+                            inbox_item.visual_color_hash,
+                            region_hashes,
+                        ) = analyze_photo(resolved_path, thumbnail_path)
+                        inbox_item.visual_region_hashes = json.dumps(region_hashes)
                     final_stat = resolved_path.stat()
                     if (final_stat.st_size, final_stat.st_mtime_ns) != (
                         file_stat.st_size,
@@ -2300,8 +2381,8 @@ def process_inbox_item(self, item_id: str, scan_id_text: str) -> None:
                     inbox_item.status = "matching"
                     inbox_item.error = None
                 except Exception as error:
-                    if thumbnail_path.exists():
-                        thumbnail_path.unlink()
+                    for preview_path in storyboard_paths:
+                        preview_path.unlink(missing_ok=True)
                     inbox_item.thumbnail_path = None
                     inbox_item.visual_hash = None
                     inbox_item.visual_color_hash = None
@@ -2520,18 +2601,33 @@ def process_photo(self, job_id: str) -> None:
         photo_id = photo.id
         photo_path = Path(photo.file_path)
         thumbnail_path = library_preview_path(settings.preview_root, photo.id)
+        is_video = photo.is_video
+        storyboard_paths = [
+            storyboard_preview_path(settings.preview_root, photo.id, frame_index)
+            for frame_index in range(VIDEO_FRAME_COUNT)
+        ]
 
     try:
         initial_stat = photo_path.stat()
-        _set_active_task_stage(job_id, self, "Reading metadata and generating preview")
-        (
-            metadata,
-            visual_hash,
-            visual_color_hash,
-            region_hashes,
-        ) = analyze_photo(
-            photo_path, thumbnail_path
+        _set_active_task_stage(
+            job_id,
+            self,
+            "Reading video metadata and generating storyboard"
+            if is_video
+            else "Reading metadata and generating preview",
         )
+        if is_video:
+            metadata = analyze_video(photo_path, thumbnail_path, storyboard_paths)
+            visual_hash = None
+            visual_color_hash = None
+            region_hashes: list[str] = []
+        else:
+            (
+                metadata,
+                visual_hash,
+                visual_color_hash,
+                region_hashes,
+            ) = analyze_photo(photo_path, thumbnail_path)
         sha256 = _sha256_file(photo_path)
         final_stat = photo_path.stat()
         if (initial_stat.st_size, initial_stat.st_mtime_ns) != (
@@ -2551,6 +2647,9 @@ def process_photo(self, job_id: str) -> None:
             if photo:
                 photo.processing_status = "failed"
                 photo.processing_error = str(error)
+            if is_video:
+                for preview_path in storyboard_paths:
+                    preview_path.unlink(missing_ok=True)
             progress = db.execute(
                 update(Scan)
                 .where(Scan.id == scan_id)
@@ -2583,6 +2682,10 @@ def process_photo(self, job_id: str) -> None:
         for key, value in metadata.items():
             setattr(photo, key, value)
         photo.file_size = final_stat.st_size
+        photo.is_video = is_video
+        photo.video_duration_seconds = metadata["video_duration_seconds"] if is_video else None
+        photo.video_codec = metadata["video_codec"] if is_video else None
+        photo.video_frame_count = metadata["video_frame_count"] if is_video else 0
         photo.modified_at = datetime.fromtimestamp(final_stat.st_mtime, timezone.utc)
         photo.availability = "available"
         fingerprint = db.get(PhotoFingerprint, photo_id)
@@ -2594,7 +2697,9 @@ def process_photo(self, job_id: str) -> None:
                 sha256=sha256,
                 visual_hash=visual_hash,
                 visual_color_hash=visual_color_hash,
-                visual_region_hashes=json.dumps(region_hashes),
+                visual_region_hashes=(
+                    None if is_video else json.dumps(region_hashes)
+                ),
             )
             db.add(fingerprint)
         else:
@@ -2603,8 +2708,13 @@ def process_photo(self, job_id: str) -> None:
             fingerprint.sha256 = sha256
             fingerprint.visual_hash = visual_hash
             fingerprint.visual_color_hash = visual_color_hash
-            fingerprint.visual_region_hashes = json.dumps(region_hashes)
-        _index_visual_fingerprint(db, photo_id, visual_hash, region_hashes)
+            fingerprint.visual_region_hashes = (
+                None if is_video else json.dumps(region_hashes)
+            )
+        if is_video:
+            db.execute(delete(PhotoVisualBucket).where(PhotoVisualBucket.photo_id == photo_id))
+        else:
+            _index_visual_fingerprint(db, photo_id, visual_hash, region_hashes)
         photo.thumbnail_path = str(thumbnail_path)
         photo.processing_status = "complete"
         photo.processing_error = None

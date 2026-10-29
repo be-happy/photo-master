@@ -237,12 +237,12 @@ def test_library_scan_tracks_unsupported_files_and_reconciles_complete_scan(
     exclusion_app, monkeypatch
 ) -> None:
     client, test_session, photo_root = exclusion_app
-    (photo_root / "clip.MOV").write_bytes(b"video bytes")
-    (photo_root / "second.mov").write_bytes(b"second video")
+    (photo_root / "clip.XYZ").write_bytes(b"unsupported bytes")
+    (photo_root / "second.xyz").write_bytes(b"second unsupported")
     (photo_root / "README").write_bytes(b"extensionless bytes")
     excluded_directory = photo_root / "archive"
     excluded_directory.mkdir()
-    (excluded_directory / "kept.avi").write_bytes(b"excluded video")
+    (excluded_directory / "kept.mkv").write_bytes(b"excluded file")
     monkeypatch.setattr(tasks.process_photo, "apply_async", lambda *args, **kwargs: None)
     monkeypatch.setattr(tasks, "_update_active_task", lambda *args, **kwargs: None)
 
@@ -264,16 +264,16 @@ def test_library_scan_tracks_unsupported_files_and_reconciles_complete_scan(
             [
                 UnsupportedFile(
                     location="library",
-                    relative_path="gone.avi",
-                    extension=".avi",
+                    relative_path="gone.xyz",
+                    extension=".xyz",
                     file_size=20,
                     modified_ns=0,
                     last_seen_scan_id=uuid4(),
                 ),
                 UnsupportedFile(
                     location="library",
-                    relative_path="archive/kept.avi",
-                    extension=".avi",
+                    relative_path="archive/kept.mkv",
+                    extension=".mkv",
                     file_size=14,
                     modified_ns=0,
                     last_seen_scan_id=uuid4(),
@@ -292,16 +292,16 @@ def test_library_scan_tracks_unsupported_files_and_reconciles_complete_scan(
             for record in db.query(UnsupportedFile).all()
         }
         assert set(records) == {
-            "clip.MOV",
-            "second.mov",
+            "clip.XYZ",
+            "second.xyz",
             "README",
-            "archive/kept.avi",
+            "archive/kept.mkv",
         }
-        assert records["clip.MOV"].extension == ".mov"
-        assert records["clip.MOV"].file_size == len(b"video bytes")
+        assert records["clip.XYZ"].extension == ".xyz"
+        assert records["clip.XYZ"].file_size == len(b"unsupported bytes")
         assert records["README"].extension is None
         assert records["README"].file_size == len(b"extensionless bytes")
-        assert records["archive/kept.avi"].last_seen_scan_id == scan_id
+        assert records["archive/kept.mkv"].last_seen_scan_id == scan_id
 
     response = client.get("/api/unsupported-files")
     assert response.status_code == 200
@@ -309,20 +309,20 @@ def test_library_scan_tracks_unsupported_files_and_reconciles_complete_scan(
         (bucket["location"], bucket["extension"]): bucket
         for bucket in response.json()["buckets"]
     }
-    assert buckets[("library", ".mov")]["files"] == 2
-    assert buckets[("library", ".mov")]["bytes"] == len(b"video bytessecond video")
+    assert buckets[("library", ".xyz")]["files"] == 2
+    assert buckets[("library", ".xyz")]["bytes"] == len(b"unsupported bytessecond unsupported")
     assert buckets[("library", None)]["files"] == 1
     paths = client.get(
-        "/api/unsupported-files?location=library&extension=.mov"
+        "/api/unsupported-files?location=library&extension=.xyz"
     ).json()
     assert paths["total"] == 2
-    assert paths["items"][0]["relative_path"] == "clip.MOV"
-    assert paths["items"][0]["file_size"] == len(b"video bytes")
+    assert paths["items"][0]["relative_path"] == "clip.XYZ"
+    assert paths["items"][0]["file_size"] == len(b"unsupported bytes")
     next_page = client.get(
-        "/api/unsupported-files?location=library&extension=.mov&limit=1&offset=1"
+        "/api/unsupported-files?location=library&extension=.xyz&limit=1&offset=1"
     ).json()
     assert next_page["total"] == 2
-    assert next_page["items"][0]["relative_path"] == "second.mov"
+    assert next_page["items"][0]["relative_path"] == "second.xyz"
 
 
 def test_incomplete_library_scan_does_not_reconcile_unsupported_files(
@@ -563,6 +563,8 @@ def test_source_inventory_marks_reported_nested_folder_counts_known(
     photo_path = photo_root / "2005" / "2005.08.27" / "photo.jpg"
     photo_path.parent.mkdir(parents=True)
     Image.new("RGB", (32, 24), "#74839a").save(photo_path)
+    video_path = photo_path.parent / "clip.mp4"
+    video_path.write_bytes(b"video")
     with test_session() as db:
         source = Source(root_path=str(photo_root), status="online")
         db.add(source)
@@ -591,6 +593,31 @@ def test_source_inventory_marks_reported_nested_folder_counts_known(
                 visual_color_hash="b" * 48,
             )
         )
+        video = Photo(
+            source_id=source.id,
+            file_path=str(video_path),
+            file_name=video_path.name,
+            file_size=video_path.stat().st_size,
+            availability="available",
+            processing_status="complete",
+            is_video=True,
+        )
+        db.add(video)
+        db.flush()
+        video_preview_path = library_preview_path(
+            tasks.settings.preview_root, video.id
+        )
+        video_preview_path.parent.mkdir(parents=True, exist_ok=True)
+        video_preview_path.write_bytes(b"preview")
+        video.thumbnail_path = str(video_preview_path)
+        db.add(
+            PhotoFingerprint(
+                photo_id=video.id,
+                file_size=video_path.stat().st_size,
+                modified_ns=video_path.stat().st_mtime_ns,
+                sha256="c" * 64,
+            )
+        )
         db.commit()
 
     result = client.get(
@@ -599,12 +626,27 @@ def test_source_inventory_marks_reported_nested_folder_counts_known(
     assert result["folder_is_new"] is False
     assert result["counts_known"] is True
     assert result["counts"] == {
-        "cataloged_photos": 1,
+        "cataloged_photos": 2,
         "processing_incomplete": 0,
         "preview_unavailable": 0,
         "exact_fingerprint_missing": 0,
         "visual_fingerprint_missing": 0,
     }
+    video_filter_missing = client.get(
+        "/api/library/source?folder=2005/2005.08.27"
+        "&visual_fingerprint_missing_filter=missing"
+    ).json()
+    assert video_filter_missing["total"] == 0
+    video_filter_present = client.get(
+        "/api/library/source?folder=2005/2005.08.27"
+        "&visual_fingerprint_missing_filter=present"
+    ).json()
+    video_file = next(
+        file for file in video_filter_present["files"]
+        if file["file_name"] == "clip.mp4"
+    )
+    assert video_file["is_video"] is True
+    assert video_file["visual_fingerprint_available"] is False
 
 
 def test_source_inventory_filters_catalog_photos_before_pagination(
@@ -1606,7 +1648,7 @@ def test_empty_external_bind_path_is_partial_and_preserves_external_records(
     linked_path = photo_root / "external"
     linked_path.symlink_to(external_root, target_is_directory=True)
     Image.new("RGB", (20, 20), color="red").save(photo_root / "reachable.jpg")
-    (photo_root / "reachable.mov").write_bytes(b"reachable video")
+    (photo_root / "reachable.xyz").write_bytes(b"reachable unsupported")
     monkeypatch.setattr(tasks.settings, "photo_library_symlink_root", str(external_root))
     monkeypatch.setattr(
         tasks.settings, "preview_root", photo_root.parent / "previews"
@@ -1674,7 +1716,7 @@ def test_empty_external_bind_path_is_partial_and_preserves_external_records(
             record.relative_path
             for record in db.query(UnsupportedFile).all()
         }
-        assert inventory_paths == {"external/old.mov", "reachable.mov"}
+        assert inventory_paths == {"external/old.mov", "reachable.xyz"}
 
     assert len(queued_jobs) == 1
     tasks.process_photo.run(queued_jobs[0])

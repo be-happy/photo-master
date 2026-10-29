@@ -1,3 +1,4 @@
+import json
 from datetime import datetime
 from io import BytesIO
 from pathlib import Path
@@ -87,7 +88,116 @@ def test_supported_extensions_cover_mvp_formats() -> None:
         ".webp",
         ".heic",
         ".cr2",
+        ".mov",
+        ".mp4",
+        ".avi",
+        ".mpg",
+        ".wmv",
+        ".m4v",
     }
+
+
+def test_analyze_video_extracts_metadata_and_three_representative_frames(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "clip.mov"
+    source.write_bytes(b"read-only video bytes")
+    frame_paths = [tmp_path / f"frame-{index}.jpg" for index in range(3)]
+    calls = []
+
+    def fake_run(arguments, **_kwargs):
+        calls.append(arguments)
+        if arguments[0] == "ffprobe":
+            return SimpleNamespace(
+                stdout=json.dumps(
+                    {
+                        "format": {
+                            "duration": "90.5",
+                            "tags": {
+                                "creation_time": "2024-01-02T03:04:05Z",
+                                "make": "Camera Co",
+                            },
+                        },
+                        "streams": [
+                            {
+                                "codec_type": "video",
+                                "codec_name": "h264",
+                                "width": 1920,
+                                "height": 1080,
+                                "tags": {"model": "Model X"},
+                            }
+                        ],
+                    }
+                )
+            )
+        Path(arguments[-1]).write_bytes(b"jpeg frame")
+        return SimpleNamespace(stdout="")
+
+    monkeypatch.setattr(processing.subprocess, "run", fake_run)
+
+    metadata = processing.analyze_video(source, frame_paths[0], frame_paths)
+
+    assert metadata == {
+        "width": 1920,
+        "height": 1080,
+        "captured_at": datetime(2024, 1, 2, 3, 4, 5),
+        "camera_make": "Camera Co",
+        "camera_model": "Model X",
+        "lens_model": None,
+        "latitude": None,
+        "longitude": None,
+        "video_duration_seconds": 90.5,
+        "video_codec": "h264",
+        "video_frame_count": 3,
+    }
+    assert all(path.read_bytes() == b"jpeg frame" for path in frame_paths)
+    assert [call[call.index("-ss") + 1] for call in calls[1:]] == [
+        "9.050",
+        "45.250",
+        "81.450",
+    ]
+    assert source.read_bytes() == b"read-only video bytes"
+
+
+def test_analyze_video_removes_partial_storyboard_on_decode_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "broken.mp4"
+    source.write_bytes(b"broken video")
+    frame_paths = [tmp_path / f"frame-{index}.jpg" for index in range(3)]
+    ffmpeg_calls = 0
+
+    def fake_run(arguments, **_kwargs):
+        nonlocal ffmpeg_calls
+        if arguments[0] == "ffprobe":
+            return SimpleNamespace(
+                stdout=json.dumps(
+                    {
+                        "format": {"duration": "12"},
+                        "streams": [
+                            {
+                                "codec_type": "video",
+                                "codec_name": "mpeg4",
+                                "width": 320,
+                                "height": 240,
+                            }
+                        ],
+                    }
+                )
+            )
+        ffmpeg_calls += 1
+        if ffmpeg_calls == 2:
+            raise RuntimeError("frame decode failed")
+        Path(arguments[-1]).write_bytes(b"partial frame")
+        return SimpleNamespace(stdout="")
+
+    monkeypatch.setattr(processing.subprocess, "run", fake_run)
+
+    with pytest.raises(RuntimeError, match="frame decode failed"):
+        processing.analyze_video(source, frame_paths[0], frame_paths)
+
+    assert all(not path.exists() for path in frame_paths)
+    assert source.read_bytes() == b"broken video"
 
 
 def test_analyze_cr2_uses_embedded_jpeg_and_reads_metadata(

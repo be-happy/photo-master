@@ -17,3 +17,9 @@ CMD ["python", "-m", "pytest", "-q"]
 
 FROM base AS runtime
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+
+FROM runtime AS video-runtime
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ffmpeg \
+    && rm -rf /var/lib/apt/lists/*
+CMD ["celery", "-A", "app.tasks.celery_app", "worker", "--loglevel=INFO", "--hostname=video@%h", "--concurrency=1", "--queues=video"]

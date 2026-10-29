@@ -82,6 +82,10 @@ class Photo(Base):
     processing_status: Mapped[str] = mapped_column(String(20), default="queued")
     processing_error: Mapped[str | None] = mapped_column(Text)
     thumbnail_path: Mapped[str | None] = mapped_column(String(4096))
+    is_video: Mapped[bool] = mapped_column(Boolean, default=False)
+    video_duration_seconds: Mapped[float | None]
+    video_codec: Mapped[str | None] = mapped_column(String(100))
+    video_frame_count: Mapped[int] = mapped_column(Integer, default=0)
     captured_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=False), index=True)
     camera_make: Mapped[str | None] = mapped_column(String(255))
     camera_model: Mapped[str | None] = mapped_column(String(255), index=True)
@@ -216,6 +220,10 @@ class InboxItem(Base):
     status: Mapped[str] = mapped_column(String(24), default="unmatched", index=True)
     error: Mapped[str | None] = mapped_column(Text)
     thumbnail_path: Mapped[str | None] = mapped_column(String(4096))
+    is_video: Mapped[bool] = mapped_column(Boolean, default=False)
+    video_duration_seconds: Mapped[float | None]
+    video_codec: Mapped[str | None] = mapped_column(String(100))
+    video_frame_count: Mapped[int] = mapped_column(Integer, default=0)
     captured_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=False))
     camera_make: Mapped[str | None] = mapped_column(String(255))
     camera_model: Mapped[str | None] = mapped_column(String(255))

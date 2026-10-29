@@ -51,6 +51,28 @@ def _visual_fixture(color: str = "#ddd8c8") -> Image.Image:
     return image
 
 
+def _mock_video_analysis(monkeypatch: pytest.MonkeyPatch) -> None:
+    def analyze(_source, _thumbnail_path, frame_paths):
+        for frame_path in frame_paths:
+            frame_path.parent.mkdir(parents=True, exist_ok=True)
+            _visual_fixture().save(frame_path, format="JPEG")
+        return {
+            "width": 640,
+            "height": 480,
+            "captured_at": datetime(2024, 1, 2, 3, 4, 5),
+            "camera_make": "Test Camera",
+            "camera_model": "Video One",
+            "lens_model": None,
+            "latitude": None,
+            "longitude": None,
+            "video_duration_seconds": 18.5,
+            "video_codec": "h264",
+            "video_frame_count": len(frame_paths),
+        }
+
+    monkeypatch.setattr(tasks, "analyze_video", analyze)
+
+
 @pytest.fixture
 def inbox_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     engine = create_engine(
@@ -65,7 +87,7 @@ def inbox_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(
         tasks.process_inbox_item,
         "apply_async",
-        lambda args, task_id=None: tasks.process_inbox_item.run(*args),
+        lambda args, task_id=None, **_kwargs: tasks.process_inbox_item.run(*args),
     )
     monkeypatch.setattr(
         tasks.process_inbox_match,
@@ -80,7 +102,7 @@ def inbox_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(
         tasks.process_photo,
         "apply_async",
-        lambda args, task_id=None: None,
+        lambda args, task_id=None, **_kwargs: None,
     )
     monkeypatch.setattr(main, "init_db", lambda: None)
     monkeypatch.setattr(
@@ -882,9 +904,9 @@ def test_inbox_match_enqueue_failure_is_visible_on_item(inbox_client, monkeypatc
 
 def test_inbox_scan_tracks_and_reconciles_unsupported_files(inbox_client) -> None:
     client, test_session, _, inbox_root = inbox_client
-    video = inbox_root / "clip.AVI"
+    unsupported_file = inbox_root / "clip.XYZ"
     extensionless = inbox_root / "README"
-    video.write_bytes(b"video bytes")
+    unsupported_file.write_bytes(b"unsupported bytes")
     extensionless.write_bytes(b"no suffix")
 
     with test_session() as db:
@@ -908,9 +930,9 @@ def test_inbox_scan_tracks_and_reconciles_unsupported_files(inbox_client) -> Non
             record.relative_path: record
             for record in db.query(UnsupportedFile).filter_by(location="inbox").all()
         }
-        assert set(records) == {"clip.AVI", "README"}
-        assert records["clip.AVI"].extension == ".avi"
-        assert records["clip.AVI"].file_size == len(b"video bytes")
+        assert set(records) == {"clip.XYZ", "README"}
+        assert records["clip.XYZ"].extension == ".xyz"
+        assert records["clip.XYZ"].file_size == len(b"unsupported bytes")
         assert records["README"].extension is None
         assert records["README"].file_size == len(b"no suffix")
         second_scan = InboxScan(status="queued")
@@ -918,7 +940,7 @@ def test_inbox_scan_tracks_and_reconciles_unsupported_files(inbox_client) -> Non
         db.commit()
         second_scan_id = second_scan.id
 
-    video.unlink()
+    unsupported_file.unlink()
     tasks.scan_inbox.run(str(second_scan_id))
 
     with test_session() as db:
@@ -931,6 +953,149 @@ def test_inbox_scan_tracks_and_reconciles_unsupported_files(inbox_client) -> Non
     assert response.status_code == 200
     assert response.json()["total"] == 1
     assert response.json()["items"][0]["relative_path"] == "README"
+
+
+def test_video_inbox_uses_dedicated_queue_and_matches_exact_bytes_only(
+    inbox_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, test_session, photo_root, inbox_root = inbox_client
+    _mock_video_analysis(monkeypatch)
+    original_bytes = b"exact video bytes"
+    original_path = photo_root / "original.mov"
+    incoming_path = inbox_root / "copy.MOV"
+    original_path.write_bytes(original_bytes)
+    incoming_path.write_bytes(original_bytes)
+    queued_options = []
+    monkeypatch.setattr(
+        tasks.process_inbox_item,
+        "apply_async",
+        lambda args, task_id=None, **kwargs: queued_options.append(kwargs),
+    )
+
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        db.add(source)
+        db.flush()
+        photo = Photo(
+            source_id=source.id,
+            file_path=str(original_path),
+            file_name=original_path.name,
+            file_size=len(original_bytes),
+            availability="available",
+            is_video=True,
+        )
+        scan = InboxScan(status="queued")
+        db.add_all([photo, scan])
+        db.flush()
+        db.add(
+            PhotoFingerprint(
+                photo_id=photo.id,
+                file_size=len(original_bytes),
+                modified_ns=original_path.stat().st_mtime_ns,
+                sha256=tasks._sha256_file(original_path),
+            )
+        )
+        photo_id = photo.id
+        scan_id = scan.id
+        db.commit()
+
+    tasks.scan_inbox.run(str(scan_id))
+
+    assert queued_options == [{"queue": tasks.VIDEO_QUEUE}]
+    with test_session() as db:
+        scan_item = db.scalar(
+            select(ScanItem).where(
+                ScanItem.scan_id == scan_id,
+                ScanItem.item_kind == "file",
+            )
+        )
+        scan_item_id = scan_item.id
+    tasks.process_inbox_item.run(str(scan_item_id), str(scan_id))
+    with test_session() as db:
+        item = db.scalar(select(InboxItem).where(InboxItem.scan_id == scan_id))
+        item_id = item.id
+
+    result = client.get(f"/api/inbox?scan_id={scan_id}").json()
+    item_result = result["items"][0]
+    assert item_result["is_video"] is True
+    assert item_result["status"] == "exact_duplicate"
+    assert item_result["video_duration_seconds"] == 18.5
+    assert item_result["video_codec"] == "h264"
+    assert item_result["video_frame_count"] == 3
+    assert item_result["visual_matches"] == []
+    assert item_result["matches"][0]["id"] == str(photo_id)
+    assert incoming_path.read_bytes() == original_bytes
+    assert original_path.read_bytes() == original_bytes
+    for frame_index in range(3):
+        response = client.get(
+            f"/api/inbox/items/{item_id}/storyboard/{frame_index}"
+        )
+        assert response.status_code == 200
+        assert response.headers["content-type"] == "image/jpeg"
+    assert client.get(
+        f"/api/inbox/items/{item_id}/storyboard/3"
+    ).status_code == 404
+
+
+def test_video_photo_jobs_use_dedicated_queue_and_store_exact_fingerprint(
+    inbox_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _client, test_session, photo_root, _inbox_root = inbox_client
+    _mock_video_analysis(monkeypatch)
+    source_path = photo_root / "clip.m4v"
+    original_bytes = b"source video remains unchanged"
+    source_path.write_bytes(original_bytes)
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        db.add(source)
+        db.flush()
+        photo = Photo(
+            source_id=source.id,
+            file_path=str(source_path),
+            file_name=source_path.name,
+            is_video=True,
+            processing_status="queued",
+        )
+        scan = Scan(source_id=source.id, status="scanning", jobs_total=1)
+        db.add_all([photo, scan])
+        db.flush()
+        job = PhotoJob(scan_id=scan.id, photo_id=photo.id, status="queued")
+        db.add(job)
+        db.flush()
+        photo_id = photo.id
+        job_id = job.id
+        db.commit()
+
+    queue_options = []
+    monkeypatch.setattr(
+        tasks.process_photo,
+        "apply_async",
+        lambda args, task_id=None, **kwargs: queue_options.append(kwargs),
+    )
+    with test_session() as db:
+        tasks.enqueue_photo_job(db.get(PhotoJob, job_id), db.get(Photo, photo_id))
+    assert queue_options == [{"queue": tasks.VIDEO_QUEUE}]
+
+    tasks.process_photo.run(str(job_id))
+
+    with test_session() as db:
+        photo = db.get(Photo, photo_id)
+        fingerprint = db.get(PhotoFingerprint, photo_id)
+        job = db.get(PhotoJob, job_id)
+        assert photo.is_video is True
+        assert photo.video_duration_seconds == 18.5
+        assert photo.video_codec == "h264"
+        assert photo.video_frame_count == 3
+        assert photo.width == 640
+        assert photo.height == 480
+        assert photo.processing_status == "complete"
+        assert job.status == "complete"
+        assert fingerprint.sha256 == tasks._sha256_file(source_path)
+        assert fingerprint.visual_hash is None
+        assert fingerprint.visual_color_hash is None
+        assert fingerprint.visual_region_hashes is None
+        assert db.scalar(select(PhotoVisualBucket.photo_id)) is None
+    assert source_path.read_bytes() == original_bytes
 
 
 def test_incomplete_inbox_scan_does_not_reconcile_unsupported_files(
@@ -1674,7 +1839,8 @@ def test_worker_queues_reserve_matching_and_prioritize_traversal(
         values = {
             "workers:queues:processing@worker": json.dumps(
                 [tasks.MATCHING_QUEUE]
-            )
+            ),
+            tasks._worker_role_key("video@worker"): "video",
         }
 
         def get(self, key):
@@ -1701,9 +1867,13 @@ def test_worker_queues_reserve_matching_and_prioritize_traversal(
         tasks.TRAVERSAL_QUEUE: tasks.TRAVERSAL_QUEUE,
         tasks.WORKER_QUEUE: tasks.WORKER_QUEUE,
         tasks.MATCHING_QUEUE: tasks.MATCHING_QUEUE,
+        tasks.VIDEO_QUEUE: tasks.VIDEO_QUEUE,
     }
     assert tasks.worker_queues_for_hostname("processing@worker") == (
         tasks.MATCHING_QUEUE,
+    )
+    assert tasks.worker_queues_for_hostname("video@worker") == (
+        tasks.VIDEO_QUEUE,
     )
     assert tasks.celery_app.conf.broker_transport_options == {
         "priority_steps": [0, 1, 5, 9],
@@ -1827,6 +1997,7 @@ def test_rebalancer_assigns_traversal_to_idle_worker(
             tasks._worker_assignment_key("worker-3"): json.dumps(
                 [tasks.WORKER_QUEUE]
             ),
+            tasks._worker_role_key("video@worker"): "video",
         }
         hashes = {
             tasks._active_task_key("worker-1", "active-photo"): {
@@ -1860,7 +2031,9 @@ def test_rebalancer_assigns_traversal_to_idle_worker(
     assignments = {}
     monkeypatch.setattr(tasks, "control_redis", redis)
     monkeypatch.setattr(
-        tasks, "_live_worker_hostnames", lambda: ["worker-1", "worker-2", "worker-3"]
+        tasks,
+        "_live_worker_hostnames",
+        lambda: ["worker-1", "worker-2", "worker-3", "video@worker"],
     )
     monkeypatch.setattr(
         tasks, "_pending_work_counts", lambda: (True, False, True)

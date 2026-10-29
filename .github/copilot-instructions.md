@@ -19,7 +19,7 @@ There is not yet a separate lint command. Keep this section aligned with the act
 
 ## High-level architecture
 
-The application is a local-first, single-user photo catalog running through Docker Compose. The web UI is React/TypeScript; the API and processing code use Python/FastAPI; PostgreSQL stores catalog and job state; Redis/Celery handle photo-processing jobs.
+The application is a local-first, single-user photo catalog running through Docker Compose. The web UI is React/TypeScript; the API and processing code use Python/FastAPI; PostgreSQL stores catalog and job state; Redis/Celery handle photo-processing jobs. Videos use a separate queue and dedicated FFmpeg-enabled worker image at concurrency one; keep FFmpeg out of the API and ordinary photo-worker images.
 
 Keep originals in place and read-only. Catalog metadata and generated previews must survive temporary or permanent loss of access to an original. Distinguish an inaccessible source from a missing photo: only mark individual photos missing after a successful scan of an accessible source confirms absence. Each photo is a processing job; pausing workers takes effect after the current photo finishes, leaving queued work pending.
 
@@ -38,6 +38,7 @@ See [README.md](../README.md) for implemented behavior and setup; see [ROADMAP.m
 - If a previously cataloged source scans with zero supported files, require explicit confirmation before marking photos missing.
 - Make each photo a queue task so worker pause takes effect between photos; the current control is global across workers.
 - Keep metadata extraction and thumbnail generation in `backend/app/processing.py`; supported extensions are centralized there.
+- Keep video visual matching disabled: videos use original-byte hashes only, with storyboard frames served from managed cache storage and never used as match evidence.
 - The API serves previews by photo ID from app-managed storage; do not expose source paths as file-serving routes.
 
 ## Workflow for project and feature work

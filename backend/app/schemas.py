@@ -12,6 +12,10 @@ class PhotoResult(BaseModel):
     file_name: str
     file_path: str
     file_size: int
+    is_video: bool = False
+    video_duration_seconds: float | None = None
+    video_codec: str | None = None
+    video_frame_count: int = 0
     availability: str
     processing_status: str
     processing_error: str | None
@@ -141,6 +145,10 @@ class LibrarySourceFile(BaseModel):
     relative_path: str
     file_name: str
     file_size: int
+    is_video: bool = False
+    video_duration_seconds: float | None = None
+    video_codec: str | None = None
+    video_frame_count: int = 0
     modified_at: datetime | None
     extension: str | None
     photo_id: UUID | None = None
@@ -272,6 +280,10 @@ class InboxItemResult(BaseModel):
     relative_path: str
     file_name: str
     file_size: int
+    is_video: bool = False
+    video_duration_seconds: float | None = None
+    video_codec: str | None = None
+    video_frame_count: int = 0
     status: str
     error: str | None
     thumbnail_available: bool
