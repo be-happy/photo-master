@@ -3220,9 +3220,10 @@ function App() {
                     className="button quiet"
                     type="button"
                     disabled={busy || trashOffset === 0}
-                    onClick={() => setTrashOffset(
-                      Math.max(0, trashOffset - TRASH_PAGE_SIZE),
-                    )}
+                    onClick={() => {
+                      setTrashOffset(Math.max(0, trashOffset - TRASH_PAGE_SIZE));
+                      window.scrollTo({ top: 0, behavior: "smooth" });
+                    }}
                   >
                     Previous
                   </button>
@@ -3230,7 +3231,10 @@ function App() {
                     className="button quiet"
                     type="button"
                     disabled={busy || trashOffset + trash.length >= trashTotal}
-                    onClick={() => setTrashOffset(trashOffset + TRASH_PAGE_SIZE)}
+                    onClick={() => {
+                      setTrashOffset(trashOffset + TRASH_PAGE_SIZE);
+                      window.scrollTo({ top: 0, behavior: "smooth" });
+                    }}
                   >
                     Next
                   </button>
