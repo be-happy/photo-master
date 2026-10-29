@@ -35,6 +35,15 @@ This document tracks completed and planned work. Checked items are complete. See
   - Do not clear Inbox records while a trash/restore action is in progress or while any restorable Trash item remains.
   - Add regression coverage for blocking scans with non-empty Trash, preserving files and records while blocked, clearing prior Inbox state only after Trash is empty, and successfully processing files at previously used paths. Update the Inbox UI/API messaging and README, then run focused backend tests and the web build.
   - Validation: all 64 Inbox backend tests and all 4 web tests pass; the production web image builds successfully.
+- [x] Add paginated Trash browsing and defer per-file checks until restore:
+  - Return a paginated Trash response with items, total count, offset, and limit; show 100 items per page with a result range and Previous/Next controls.
+  - Trust recorded Trash actions when listing pages rather than checking each recorded file's existence; validate the requested file with existing path-safety checks only when the user requests restore.
+  - If a restore request finds its recorded file is missing or is no longer a regular file, report the failure explicitly and remove that stale Trash action record without moving or deleting any files.
+  - When the configured Trash contains no files at any depth, remove all stale `trashed` and `removed` action records and their associated Inbox items, matches, and managed previews. Never clear records during an active move or restore.
+  - Use the same empty-Trash detection for the Inbox-scan guard without per-action file checks; continue blocking scans when Trash contains files and preserve all files and records while blocked.
+  - Keep restore, collision handling, missing-file errors, and Trash/Inbox read-only constraints consistent. Clamp or move back from an invalid page after restores.
+  - Test multi-page order/totals, stale-file behavior before and during restore, empty Trash action cleanup, Inbox-scan gating, and active action protection. Update README and run backend/web tests and the production build.
+  - Validation: all 154 backend tests and all 4 web tests pass; the production web build succeeds.
 
 - [x] Extend Source status filters to selected-folder photos:
   - Keep the existing icon filters for the immediate subfolder list and add separate photo-status icon filters to the selected-folder contents, including leaf folders.

@@ -38,7 +38,11 @@ from app.models import (
     Source,
     UnsupportedFile,
 )
-from app.previews import inbox_preview_path, library_preview_path
+from app.previews import (
+    inbox_preview_path,
+    inbox_storyboard_preview_path,
+    library_preview_path,
+)
 
 
 def _visual_fixture(color: str = "#ddd8c8") -> Image.Image:
@@ -3046,7 +3050,7 @@ def test_reviewed_inbox_duplicate_can_be_trashed_and_restored(inbox_client) -> N
     assert original.read_bytes() == original_bytes
     assert client.get("/api/inbox").json()["items"] == []
     assert client.get("/api/inbox").json()["scan"]["total_items"] == 0
-    assert len(client.get("/api/trash").json()) == 1
+    assert client.get("/api/trash").json()["total"] == 1
 
     incoming.write_bytes(b"do not overwrite")
     restore_response = client.post(f"/api/trash/{response.json()['action_id']}/restore")
@@ -3059,7 +3063,7 @@ def test_reviewed_inbox_duplicate_can_be_trashed_and_restored(inbox_client) -> N
     assert restore_response.status_code == 200
     assert incoming.read_bytes() == original_bytes
     assert not trashed_path.exists()
-    assert client.get("/api/trash").json() == []
+    assert client.get("/api/trash").json()["items"] == []
 
     with test_session() as db:
         action = db.scalar(select(InboxFileAction))
@@ -3137,7 +3141,7 @@ def test_bulk_damaged_inbox_trash_preserves_paths_and_continues_after_failures(
     assert files["a/collision.jpg"].read_bytes() == b"unreadable:a/collision.jpg"
     assert unmatched_path.read_bytes() == b"unmatched"
 
-    trash_item = client.get("/api/trash").json()[0]
+    trash_item = client.get("/api/trash").json()["items"][0]
     assert trash_item["relative_path"] == "b/nested/broken.jpg"
     assert trash_item["trash_relative_path"] == "damaged/b/nested/broken.jpg"
     inbox_item_id = UUID(trash_item["inbox_item_id"])
@@ -3147,7 +3151,7 @@ def test_bulk_damaged_inbox_trash_preserves_paths_and_continues_after_failures(
     assert not (
         main.settings.trash_root / "damaged" / "b" / "nested" / "broken.jpg"
     ).exists()
-    assert client.get("/api/trash").json() == []
+    assert client.get("/api/trash").json()["items"] == []
 
     second_move = client.post("/api/inbox/damaged/trash").json()["results"]
     assert next(
@@ -3159,15 +3163,24 @@ def test_bulk_damaged_inbox_trash_preserves_paths_and_continues_after_failures(
         main.settings.trash_root / "damaged" / "b" / "nested" / "broken.jpg"
     )
     damaged_trash_file.unlink()
-    assert client.get("/api/trash").json() == []
+    stale_trash_item = client.get("/api/trash").json()["items"][0]
+    assert stale_trash_item["relative_path"] == "b/nested/broken.jpg"
+    missing_restore = client.post(
+        f"/api/trash/{stale_trash_item['action_id']}/restore"
+    )
+    assert missing_restore.status_code == 409
+    assert "no longer available" in missing_restore.json()["detail"]
+    with test_session() as db:
+        assert db.get(InboxItem, inbox_item_id) is not None
+        assert db.scalar(
+            select(InboxFileAction).where(
+                InboxFileAction.inbox_item_id == inbox_item_id,
+                InboxFileAction.status == "trashed",
+            )
+        ) is None
     client.get("/api/inbox")
     with test_session() as db:
         assert db.get(InboxItem, inbox_item_id) is None
-        assert db.scalar(
-            select(InboxFileAction).where(
-                InboxFileAction.inbox_item_id == inbox_item_id
-            )
-        ) is None
 
 
 def test_bulk_exact_inbox_trash_moves_all_session_items(inbox_client) -> None:
@@ -3213,7 +3226,7 @@ def test_bulk_exact_inbox_trash_moves_all_session_items(inbox_client) -> None:
         assert not (inbox_root / relative_path).exists()
         assert (main.settings.trash_root / relative_path).read_bytes() == contents
     assert library_original.read_bytes() == b"library original"
-    assert len(client.get("/api/trash").json()) == 2
+    assert client.get("/api/trash").json()["total"] == 2
 
 
 def test_bulk_exact_inbox_trash_scopes_items_and_reports_partial_failures(
@@ -3369,26 +3382,93 @@ def test_trash_refresh_removes_manually_removed_files_and_inbox_history(inbox_cl
         db.commit()
         action_id = action.id
         item_id = item.id
+    preview_paths = [
+        inbox_storyboard_preview_path(
+            tasks.settings.preview_root, item_id, frame_index
+        )
+        for frame_index in range(3)
+    ]
+    for preview_path in preview_paths:
+        preview_path.parent.mkdir(parents=True, exist_ok=True)
+        preview_path.write_bytes(b"preview")
 
     visible_trash = client.get("/api/trash")
     assert visible_trash.status_code == 200
-    assert [entry["action_id"] for entry in visible_trash.json()] == [str(action_id)]
+    assert [
+        entry["action_id"] for entry in visible_trash.json()["items"]
+    ] == [str(action_id)]
 
     trashed_file.unlink()
     refreshed_trash = client.get("/api/trash")
 
     assert refreshed_trash.status_code == 200
-    assert refreshed_trash.json() == []
+    assert refreshed_trash.json()["items"] == []
     with test_session() as db:
         assert db.get(InboxFileAction, action_id) is None
+        assert db.get(InboxItem, item_id) is None
+        assert db.scalar(
+            select(InboxMatch).where(InboxMatch.inbox_item_id == item_id)
+        ) is None
+    assert all(not preview_path.exists() for preview_path in preview_paths)
     assert client.post(f"/api/trash/{action_id}/restore").status_code == 404
 
     refreshed_inbox = client.get("/api/inbox")
     assert refreshed_inbox.status_code == 200
     assert refreshed_inbox.json()["items"] == []
+
+
+@pytest.mark.parametrize("active_status", ["moving", "restoring"])
+def test_trash_refresh_preserves_records_during_active_file_action(
+    inbox_client, active_status
+) -> None:
+    client, test_session, _, _ = inbox_client
+    main.settings.trash_root.mkdir()
     with test_session() as db:
-        assert db.get(InboxItem, item_id) is None
-        assert db.scalar(select(InboxMatch).where(InboxMatch.inbox_item_id == item_id)) is None
+        scan = InboxScan(status="completed")
+        db.add(scan)
+        db.flush()
+        trashed_item = InboxItem(
+            scan_id=scan.id,
+            relative_path="already-trashed.jpg",
+            file_name="already-trashed.jpg",
+            status="exact_duplicate",
+        )
+        active_item = InboxItem(
+            scan_id=scan.id,
+            relative_path="in-progress.jpg",
+            file_name="in-progress.jpg",
+            status="possible_match",
+        )
+        db.add_all([trashed_item, active_item])
+        db.flush()
+        trashed_action = InboxFileAction(
+            inbox_item_id=trashed_item.id,
+            relative_path=trashed_item.relative_path,
+            status="trashed",
+        )
+        active_action = InboxFileAction(
+            inbox_item_id=active_item.id,
+            relative_path=active_item.relative_path,
+            status=active_status,
+        )
+        db.add_all([trashed_action, active_action])
+        db.commit()
+        trashed_item_id = trashed_item.id
+        active_item_id = active_item.id
+        trashed_action_id = trashed_action.id
+        active_action_id = active_action.id
+
+    response = client.get("/api/trash")
+
+    assert response.status_code == 200
+    assert [
+        item["action_id"] for item in response.json()["items"]
+    ] == [str(trashed_action_id)]
+    with test_session() as db:
+        assert db.get(InboxItem, trashed_item_id) is not None
+        assert db.get(InboxItem, active_item_id) is not None
+        assert db.get(InboxFileAction, trashed_action_id) is not None
+        assert db.get(InboxFileAction, active_action_id).status == active_status
 
 
 def test_inbox_refresh_deletes_missing_items_and_dependent_history(inbox_client) -> None:
@@ -3535,7 +3615,7 @@ def test_refresh_does_not_reconcile_when_folder_is_unavailable(
         assert db.get(InboxFileAction, action_id) is not None
 
 
-def test_trash_refresh_keeps_records_when_parent_path_is_unsafe(inbox_client) -> None:
+def test_trash_listing_does_not_follow_symlinked_trash_paths(inbox_client) -> None:
     client, test_session, _, _ = inbox_client
     trash_root = main.settings.trash_root
     trash_root.mkdir()
@@ -3567,10 +3647,131 @@ def test_trash_refresh_keeps_records_when_parent_path_is_unsafe(inbox_client) ->
 
     response = client.get("/api/trash")
 
-    assert response.status_code == 503
+    assert response.status_code == 200
+    assert [entry["action_id"] for entry in response.json()["items"]] == [
+        str(action_id)
+    ]
     with test_session() as db:
         assert db.get(InboxFileAction, action_id).status == "trashed"
     assert external_file.read_bytes() == b"outside trash"
+
+
+def test_trash_listing_is_paginated_and_does_not_stat_each_record(
+    inbox_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, test_session, _, _ = inbox_client
+    trash_root = main.settings.trash_root
+    trash_root.mkdir()
+    with test_session() as db:
+        scan = InboxScan(status="completed")
+        db.add(scan)
+        db.flush()
+        for index in range(205):
+            relative_path = f"item-{index:03}.jpg"
+            file_path = trash_root / relative_path
+            file_path.write_bytes(relative_path.encode())
+            item = InboxItem(
+                scan_id=scan.id,
+                relative_path=relative_path,
+                file_name=relative_path,
+                file_size=file_path.stat().st_size,
+                status="exact_duplicate",
+            )
+            db.add(item)
+            db.flush()
+            db.add(
+                InboxFileAction(
+                    inbox_item_id=item.id,
+                    relative_path=relative_path,
+                    status="trashed",
+                    created_at=datetime(2024, 1, 1) + timedelta(seconds=index),
+                )
+            )
+        db.commit()
+
+    def fail_if_file_is_statted(*_args, **_kwargs):
+        raise AssertionError("listing must not validate individual Trash paths")
+
+    monkeypatch.setattr(main, "_regular_file_exists", fail_if_file_is_statted)
+    pages = [
+        client.get(f"/api/trash?limit=100&offset={offset}").json()
+        for offset in (0, 100, 200)
+    ]
+
+    assert [page["total"] for page in pages] == [205, 205, 205]
+    assert [page["offset"] for page in pages] == [0, 100, 200]
+    assert [page["limit"] for page in pages] == [100, 100, 100]
+    assert [len(page["items"]) for page in pages] == [100, 100, 5]
+    all_paths = [
+        item["relative_path"]
+        for page in pages
+        for item in page["items"]
+    ]
+    assert len(set(all_paths)) == 205
+    assert all_paths[0] == "item-204.jpg"
+    assert all_paths[-1] == "item-000.jpg"
+
+
+def test_restore_removes_only_the_requested_stale_action_when_trash_has_files(
+    inbox_client,
+) -> None:
+    client, test_session, _, _ = inbox_client
+    trash_root = main.settings.trash_root
+    existing_file = trash_root / "still-here.jpg"
+    existing_file.parent.mkdir(parents=True)
+    existing_file.write_bytes(b"still in Trash")
+    missing_relative_path = "missing.jpg"
+    with test_session() as db:
+        scan = InboxScan(status="completed")
+        db.add(scan)
+        db.flush()
+        missing_item = InboxItem(
+            scan_id=scan.id,
+            relative_path=missing_relative_path,
+            file_name=missing_relative_path,
+            status="exact_duplicate",
+        )
+        existing_item = InboxItem(
+            scan_id=scan.id,
+            relative_path="still-here.jpg",
+            file_name="still-here.jpg",
+            status="exact_duplicate",
+        )
+        db.add_all([missing_item, existing_item])
+        db.flush()
+        missing_action = InboxFileAction(
+            inbox_item_id=missing_item.id,
+            relative_path=missing_relative_path,
+            status="trashed",
+        )
+        existing_action = InboxFileAction(
+            inbox_item_id=existing_item.id,
+            relative_path="still-here.jpg",
+            status="trashed",
+        )
+        db.add_all([missing_action, existing_action])
+        db.commit()
+        missing_item_id = missing_item.id
+        missing_action_id = missing_action.id
+        existing_action_id = existing_action.id
+
+    listed = client.get("/api/trash")
+    assert listed.status_code == 200
+    assert listed.json()["total"] == 2
+    assert {item["action_id"] for item in listed.json()["items"]} == {
+        str(missing_action_id),
+        str(existing_action_id),
+    }
+
+    restore = client.post(f"/api/trash/{missing_action_id}/restore")
+
+    assert restore.status_code == 409
+    assert "no longer available" in restore.json()["detail"]
+    with test_session() as db:
+        assert db.get(InboxFileAction, missing_action_id) is None
+        assert db.get(InboxItem, missing_item_id) is not None
+        assert db.get(InboxFileAction, existing_action_id) is not None
+    assert existing_file.read_bytes() == b"still in Trash"
 
 
 def test_trash_refresh_removes_actions_for_non_file_paths(inbox_client) -> None:
@@ -3602,7 +3803,7 @@ def test_trash_refresh_removes_actions_for_non_file_paths(inbox_client) -> None:
     response = client.get("/api/trash")
 
     assert response.status_code == 200
-    assert response.json() == []
+    assert response.json()["items"] == []
     with test_session() as db:
         assert db.get(InboxFileAction, action_id) is None
     assert client.get("/api/inbox").json()["items"] == []

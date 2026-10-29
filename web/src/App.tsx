@@ -468,6 +468,7 @@ function formatDuration(seconds: number | null): string {
 }
 
 const INBOX_PAGE_SIZE = 200;
+const TRASH_PAGE_SIZE = 100;
 
 function inboxStatusCount(
   scan: NonNullable<InboxState["scan"]>,
@@ -494,6 +495,13 @@ type TrashItem = {
   file_size: number;
   error: string | null;
   created_at: string;
+};
+
+type TrashInventory = {
+  items: TrashItem[];
+  total: number;
+  offset: number;
+  limit: number;
 };
 
 type DamagedTrashResult = {
@@ -890,6 +898,8 @@ function App() {
   const [inboxFilterStatus, setInboxFilterStatus] = useState<InboxFilterStatus | null>(null);
   const [inboxOffset, setInboxOffset] = useState(0);
   const [trash, setTrash] = useState<TrashItem[]>([]);
+  const [trashOffset, setTrashOffset] = useState(0);
+  const [trashTotal, setTrashTotal] = useState(0);
   const [damagedTrashReport, setDamagedTrashReport] = useState<DamagedTrashResult | null>(null);
   const [exactTrashReport, setExactTrashReport] = useState<InboxExactTrashResult | null>(null);
   const [restoreNotice, setRestoreNotice] = useState("");
@@ -968,13 +978,17 @@ function App() {
         limit: String(INBOX_PAGE_SIZE),
         offset: String(inboxOffset),
       });
+      const trashParams = new URLSearchParams({
+        limit: String(TRASH_PAGE_SIZE),
+        offset: String(trashOffset),
+      });
       if (inboxFilterStatus) inboxParams.set("status", inboxFilterStatus);
       const [photoResult, inboxResult, trashResult, scanResult, workerResult, libraryResult] = await Promise.all([
         loadPhotos || !photosLoaded.current
           ? api<Photo[]>(`/photos?${lastPhotoQuery.current}`)
           : Promise.resolve(null),
         api<InboxState>(`/inbox?${inboxParams.toString()}`),
-        api<TrashItem[]>("/trash"),
+        api<TrashInventory>(`/trash?${trashParams.toString()}`),
         api<Scan[]>("/scans"),
         api<WorkerState>("/workers"),
         api<LibraryState>("/library"),
@@ -1008,7 +1022,16 @@ function App() {
       } else {
         setInbox(inboxResult);
       }
-      setTrash(trashResult);
+      setTrashTotal(trashResult.total);
+      const lastTrashOffset = trashResult.total > 0
+        ? Math.floor((trashResult.total - 1) / TRASH_PAGE_SIZE) * TRASH_PAGE_SIZE
+        : 0;
+      if (trashOffset > lastTrashOffset) {
+        setTrashOffset(lastTrashOffset);
+        setTrash([]);
+      } else {
+        setTrash(trashResult.items);
+      }
       setScans(scanResult);
       setWorkers(workerResult);
       setLibrary(libraryResult);
@@ -1016,7 +1039,7 @@ function App() {
     } catch (error) {
       setNotice(error instanceof Error ? error.message : "Could not load the catalog.");
     }
-  }, [inboxFilterStatus, inboxOffset]);
+  }, [inboxFilterStatus, inboxOffset, trashOffset]);
 
   useEffect(() => {
     void refresh();
@@ -1861,7 +1884,11 @@ function App() {
       setNotice("");
       setRestoreNotice(`Restored ${item.relative_path} to the inbox.`);
     } catch (error) {
-      setNotice(error instanceof Error ? error.message : "Could not restore the inbox file.");
+      const message = error instanceof Error
+        ? error.message
+        : "Could not restore the inbox file.";
+      await refresh(false);
+      setNotice(message);
     } finally {
       setBusy(false);
     }
@@ -3138,45 +3165,78 @@ function App() {
               <p>Files explicitly moved from the Inbox are here. Library originals are never moved.</p>
             </div>
           </div>
-          {trash.length === 0 ? (
+          {trashTotal === 0 ? (
             <div className="empty-state">
               <div className="empty-icon" aria-hidden="true">▧</div>
               <h3>Trash is empty</h3>
               <p>Inbox files moved to Trash will appear here and can be restored to their original paths.</p>
             </div>
           ) : (
-            <div className="photo-grid">
-              {trash.map((item) => (
-                <article className="photo-card inbox-card" key={item.action_id}>
-                  <div className="photo-frame">
-                    <img
-                      src={`/api/inbox/items/${item.inbox_item_id}/thumbnail`}
-                      alt=""
-                      loading="lazy"
-                    />
-                    <span className="inbox-badge">in trash</span>
-                  </div>
-                  <div className="photo-info">
-                    <strong title={item.trash_relative_path}>{item.trash_relative_path}</strong>
-                    <span>
-                      {item.trash_relative_path.startsWith("damaged/")
-                        ? `Damaged Inbox file · restores to ${item.relative_path} · `
-                        : ""}
-                      {formatBytes(item.file_size)} · moved {new Date(item.created_at).toLocaleString()}
-                    </span>
-                    {item.error && <span>{item.error}</span>}
-                    <button
-                      className="text-button compare-button"
-                      type="button"
-                      onClick={() => void restoreTrashItem(item)}
-                      disabled={busy}
-                    >
-                      Restore to inbox →
-                    </button>
-                  </div>
-                </article>
-              ))}
-            </div>
+            <>
+              {trash.length === 0 ? (
+                <p className="muted-panel">Updating Trash page…</p>
+              ) : (
+                <div className="photo-grid">
+                  {trash.map((item) => (
+                    <article className="photo-card inbox-card" key={item.action_id}>
+                      <div className="photo-frame">
+                        <img
+                          src={`/api/inbox/items/${item.inbox_item_id}/thumbnail`}
+                          alt=""
+                          loading="lazy"
+                        />
+                        <span className="inbox-badge">in trash</span>
+                      </div>
+                      <div className="photo-info">
+                        <strong title={item.trash_relative_path}>{item.trash_relative_path}</strong>
+                        <span>
+                          {item.trash_relative_path.startsWith("damaged/")
+                            ? `Damaged Inbox file · restores to ${item.relative_path} · `
+                            : ""}
+                          {formatBytes(item.file_size)} · moved {new Date(item.created_at).toLocaleString()}
+                        </span>
+                        {item.error && <span>{item.error}</span>}
+                        <button
+                          className="text-button compare-button"
+                          type="button"
+                          onClick={() => void restoreTrashItem(item)}
+                          disabled={busy}
+                        >
+                          Restore to inbox →
+                        </button>
+                      </div>
+                    </article>
+                  ))}
+                </div>
+              )}
+              <div className="inbox-pagination trash-pagination">
+                <span>
+                  Showing {trash.length === 0 ? 0 : trashOffset + 1}–
+                  {Math.min(trashOffset + trash.length, trashTotal)}
+                  {" of "}{trashTotal.toLocaleString()}
+                </span>
+                <div>
+                  <button
+                    className="button quiet"
+                    type="button"
+                    disabled={busy || trashOffset === 0}
+                    onClick={() => setTrashOffset(
+                      Math.max(0, trashOffset - TRASH_PAGE_SIZE),
+                    )}
+                  >
+                    Previous
+                  </button>
+                  <button
+                    className="button quiet"
+                    type="button"
+                    disabled={busy || trashOffset + trash.length >= trashTotal}
+                    onClick={() => setTrashOffset(trashOffset + TRASH_PAGE_SIZE)}
+                  >
+                    Next
+                  </button>
+                </div>
+              </div>
+            </>
           )}
         </section>
       ) : activeView === "library" ? (

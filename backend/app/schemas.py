@@ -321,6 +321,13 @@ class TrashItemResult(BaseModel):
     created_at: datetime
 
 
+class TrashInventory(BaseModel):
+    items: list[TrashItemResult]
+    total: int
+    offset: int
+    limit: int
+
+
 class DamagedTrashFileResult(BaseModel):
     inbox_item_id: UUID
     relative_path: str
