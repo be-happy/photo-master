@@ -556,6 +556,59 @@ def test_library_source_inventory_lists_folders_and_saved_file_details(
     assert photo_result["visual_fingerprint_available"] is True
 
 
+def test_fast_source_inventory_returns_saved_rows_before_live_refresh(
+    exclusion_app, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, test_session, photo_root = exclusion_app
+    saved_path = photo_root / "saved.jpg"
+    saved_path.write_bytes(b"saved catalog file")
+    new_path = photo_root / "new.jpg"
+    new_path.write_bytes(b"not cataloged yet")
+    with test_session() as db:
+        source = Source(root_path=str(photo_root), status="online")
+        db.add(source)
+        db.flush()
+        db.add(
+            Photo(
+                source_id=source.id,
+                file_path=str(saved_path),
+                file_name=saved_path.name,
+                file_size=saved_path.stat().st_size,
+                processing_status="complete",
+            )
+        )
+        db.commit()
+
+    def fail_if_summary_is_built(*_args, **_kwargs):
+        raise AssertionError("fast Source response must not rebuild the full summary")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(main, "_library_source_summary", fail_if_summary_is_built)
+        fast_response = client.get("/api/library/source?include_live=false")
+        with TestClient(main.app, raise_server_exceptions=False) as refresh_client:
+            failed_refresh = refresh_client.get("/api/library/source")
+
+    assert fast_response.status_code == 200
+    assert failed_refresh.status_code == 500
+    fast_result = fast_response.json()
+    assert fast_result["refresh_pending"] is True
+    assert fast_result["counts_stale"] is False
+    assert fast_result["counts_known"] is False
+    assert fast_result["total"] == 1
+    assert [file["relative_path"] for file in fast_result["files"]] == ["saved.jpg"]
+
+    refreshed_response = client.get("/api/library/source")
+    assert refreshed_response.status_code == 200
+    refreshed_result = refreshed_response.json()
+    assert refreshed_result["refresh_pending"] is False
+    assert refreshed_result["counts_known"] is True
+    assert refreshed_result["total"] == 2
+    assert [file["kind"] for file in refreshed_result["files"]] == [
+        "new",
+        "photo",
+    ]
+
+
 def test_source_inventory_marks_reported_nested_folder_counts_known(
     exclusion_app,
 ) -> None:

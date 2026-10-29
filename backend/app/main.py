@@ -1047,6 +1047,7 @@ def library_source_inventory(
     folder: str = Query(default=""),
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
+    include_live: bool = Query(default=True),
     processing_incomplete_filter: Literal["all", "present", "missing"] = Query(
         default="all"
     ),
@@ -1079,6 +1080,7 @@ def library_source_inventory(
         source_status = source.status if source else "not_scanned"
         last_scan_at = source.last_scan_at if source else None
 
+    summary_cached = False
     if source_id is None:
         summary = {
             "source_counts": {
@@ -1091,8 +1093,23 @@ def library_source_inventory(
             "folder_counts": {},
             "folders": {},
         }
-    else:
+    elif include_live:
         summary = _library_source_summary(source_id, root)
+    else:
+        summary = get_source_inventory_summary(control_redis, str(source_id))
+        summary_cached = summary is not None
+        if summary is None:
+            summary = {
+                "source_counts": {
+                    "cataloged_photos": 0,
+                    "processing_incomplete": 0,
+                    "preview_unavailable": 0,
+                    "exact_fingerprint_missing": 0,
+                    "visual_fingerprint_missing": 0,
+                },
+                "folder_counts": {},
+                "folders": {},
+            }
 
     folders = {
         folder_path: name
@@ -1119,6 +1136,7 @@ def library_source_inventory(
     saved_folder_paths = set(summary["folders"])
     counts_known = bool(
         source_id is not None
+        and (include_live or summary_cached)
         and (not normalized_folder or normalized_folder in saved_folder_paths)
     )
     folder_is_new = bool(
@@ -1128,7 +1146,7 @@ def library_source_inventory(
     )
     discovered_folder_paths: set[str] = set()
     discovered_file_metadata: dict[str, tuple[int, datetime]] = {}
-    if folder_available:
+    if include_live and folder_available:
         current_path = root.joinpath(*PurePosixPath(normalized_folder).parts)
         resolved_current = current_path.resolve(strict=True)
         allowed_roots = (root,) + tuple(
@@ -1539,6 +1557,8 @@ def library_source_inventory(
         root=str(root),
         source_status=source_status,
         last_scan_at=last_scan_at,
+        refresh_pending=not include_live,
+        counts_stale=not include_live and summary_cached,
         folder=normalized_folder,
         folder_available=folder_available,
         folder_is_new=folder_is_new,

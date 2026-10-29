@@ -38,7 +38,7 @@ test("classifies empty, present, missing, and unknown folder states", () => {
   assert.equal(sourceFolderStatus(unknown, "processing_incomplete"), "unknown");
 });
 
-test("combines selected folder status filters and leaves unknown folders out", () => {
+test("combines selected folder status filters and keeps unknown folders visible", () => {
   const folders = [
     folder("healthy"),
     folder("needs-preview", { preview_unavailable: 1 }),
@@ -53,13 +53,13 @@ test("combines selected folder status filters and leaves unknown folders out", (
       preview_unavailable: "missing",
       visual_fingerprint_missing: "present",
     }).map(({ name }) => name),
-    ["needs-preview"],
+    ["needs-preview", "unknown"],
   );
   assert.deepEqual(
     filterSourceFolders(folders, {
       ...defaultSourceFolderFilters,
       visual_fingerprint_missing: "none",
     }).map(({ name }) => name),
-    ["empty"],
+    ["empty", "unknown"],
   );
 });

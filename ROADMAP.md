@@ -70,6 +70,13 @@ This document tracks completed and planned work. Checked items are complete. See
   - Preserve pagination and cached folder summaries; ensure new-file discovery is scoped to the selected folder and does not recursively walk descendants.
   - Test new supported and unsupported files, already inventoried files, exclusions, symlink boundaries, inaccessible folders, pagination, and unchanged catalog/missing state; update README and validate the web production build.
   - Validation: the full backend suite passes (134 tests), and the web production image builds successfully.
+- [x] Load Library Source promptly with two-phase inventory updates:
+  - Return the selected folder's saved catalog inventory and paged file details without waiting for a full-catalog summary rebuild or live filesystem discovery.
+  - Refresh immediate filesystem discoveries and expensive recursive folder/status counts in the background, then update the Source view when fresh results are available.
+  - Keep unknown and stale count/status values explicit while refresh is pending; do not treat unknown as empty or let status filters silently hide folders whose counts are unknown.
+  - Preserve selected-folder scoping, pagination, folder discovery rules, exclusions, configured symlink boundaries, read-only originals, current filtering semantics, cache invalidation, and missing-file reconciliation behavior.
+  - Add regression coverage for fast initial responses and refresh completion, stale/unknown status filtering, errors during background refresh, and unchanged catalog/source files; update README and run backend, web, and production-build checks.
+  - Validation: all 150 backend tests and 4 web tests pass; the production UI and Compose service images build, and the focused fast-response/failed-refresh regression passes.
 - [x] Make Source photo status indicators compact and recognizable:
   - Replace the textual Original, Processing, Preview, Exact fingerprint, and Visual fingerprint status facts on catalog photo cards with a compact icon row aligned on the same line as the Catalog photo heading.
   - Use inline SVGs without adding an icon dependency: file/check for Original, gear/check for Processing, image for Preview, hash for Exact fingerprint, and aperture/scan for Visual fingerprint.

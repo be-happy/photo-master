@@ -252,6 +252,8 @@ type LibrarySourceInventory = {
   root: string;
   source_status: string;
   last_scan_at: string | null;
+  refresh_pending: boolean;
+  counts_stale: boolean;
   folder: string;
   folder_available: boolean;
   folder_is_new: boolean;
@@ -1088,19 +1090,31 @@ function App() {
   useEffect(() => {
     if (activeView !== "source") return;
     let cancelled = false;
-    async function loadSourceInventory(showLoading = true) {
-      if (showLoading) setSourceLoading(true);
-      const params = new URLSearchParams({
-        folder: sourceFolder,
-        limit: "100",
-        offset: String(sourceOffset),
-      });
-      for (const [key, value] of Object.entries(sourcePhotoFilters)) {
-        params.set(`${key}_filter`, value);
-      }
+    let requestInProgress = false;
+    const controller = new AbortController();
+    const params = new URLSearchParams({
+      folder: sourceFolder,
+      limit: "100",
+      offset: String(sourceOffset),
+    });
+    for (const [key, value] of Object.entries(sourcePhotoFilters)) {
+      params.set(`${key}_filter`, value);
+    }
+
+    async function refreshLiveInventory() {
+      if (cancelled || requestInProgress) return;
+      requestInProgress = true;
+      setSourceInventory((current) => current
+        ? {
+            ...current,
+            refresh_pending: true,
+            counts_stale: current.counts_known,
+          }
+        : current);
       try {
         const result = await api<LibrarySourceInventory>(
           `/library/source?${params.toString()}`,
+          { signal: controller.signal },
         );
         if (!cancelled) {
           setSourceInventory(result);
@@ -1110,18 +1124,56 @@ function App() {
         if (!cancelled) {
           setNotice(
             error instanceof Error
+              ? `Could not refresh the Library source inventory. Saved data remains visible. ${error.message}`
+              : "Could not refresh the Library source inventory. Saved data remains visible.",
+          );
+          setSourceInventory((current) => current
+            ? {
+                ...current,
+                refresh_pending: false,
+                counts_stale: current.counts_known,
+              }
+            : current);
+        }
+      } finally {
+        requestInProgress = false;
+      }
+    }
+
+    async function loadSavedInventory() {
+      setSourceLoading(true);
+      const savedParams = new URLSearchParams(params);
+      savedParams.set("include_live", "false");
+      try {
+        const result = await api<LibrarySourceInventory>(
+          `/library/source?${savedParams.toString()}`,
+          { signal: controller.signal },
+        );
+        if (cancelled) return;
+        setSourceInventory(result);
+        setSourceLoading(false);
+        setNotice("");
+        void refreshLiveInventory();
+      } catch (error) {
+        if (!cancelled) {
+          setNotice(
+            error instanceof Error
               ? error.message
-              : "Could not load the Library source inventory.",
+              : "Could not load the saved Library source inventory.",
           );
         }
       } finally {
         if (!cancelled) setSourceLoading(false);
       }
     }
-    void loadSourceInventory();
-    const timer = window.setInterval(() => void loadSourceInventory(false), 30000);
+    void loadSavedInventory();
+    const timer = window.setInterval(
+      () => void refreshLiveInventory(),
+      30000,
+    );
     return () => {
       cancelled = true;
+      controller.abort();
       window.clearInterval(timer);
     };
   }, [activeView, sourceFolder, sourceOffset, sourceReload, sourcePhotoFilters]);
@@ -2423,6 +2475,8 @@ function App() {
                   <p className="muted-panel">Loading folders…</p>
                 ) : !sourceInventory ? (
                   <p className="muted-panel">Folder list unavailable.</p>
+                ) : sourceInventory.folders.length === 0 && sourceInventory.refresh_pending ? (
+                  <p className="muted-panel">Refreshing subfolder list…</p>
                 ) : sourceInventory.folders.length === 0 ? (
                   <p className="muted-panel">No subfolders.</p>
                 ) : visibleSourceFolders.length === 0 ? (
@@ -2510,10 +2564,21 @@ function App() {
                     : "Folder unavailable; showing saved catalog counts"}
                 </p>
                 {sourceInventory && (
-                  <LibrarySourceCountsView
-                    counts={sourceInventory.counts}
-                    known={sourceInventory.counts_known}
-                  />
+                  <>
+                    <LibrarySourceCountsView
+                      counts={sourceInventory.counts}
+                      known={sourceInventory.counts_known}
+                    />
+                    {(sourceInventory.refresh_pending || sourceInventory.counts_stale) && (
+                      <p className="source-refresh-status" role="status">
+                        {sourceInventory.refresh_pending
+                          ? sourceInventory.counts_stale
+                            ? "Refreshing live folder details; saved status counts may be out of date."
+                            : "Refreshing live folder details and status counts…"
+                          : "Live refresh failed; saved status counts may be out of date."}
+                      </p>
+                    )}
+                  </>
                 )}
               </div>
               <button
@@ -2645,7 +2710,11 @@ function App() {
                     Scan this folder to add supported photos and inventory unsupported files.
                   </p>
                 )}
-                {sourceInventory.folder_available && sourceInventory.files.length === 0 ? (
+                {sourceInventory.folder_available
+                && sourceInventory.files.length === 0
+                && sourceInventory.refresh_pending ? (
+                  <p className="muted-panel source-empty">Refreshing saved file inventory…</p>
+                ) : sourceInventory.folder_available && sourceInventory.files.length === 0 ? (
                   <p className="muted-panel source-empty">
                     {sourcePhotoFiltersActive
                       ? "No catalog photos match these filters."

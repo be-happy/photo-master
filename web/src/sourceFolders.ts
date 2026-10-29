@@ -69,10 +69,11 @@ export function filterSourceFolders<T extends SourceFolderStatusRecord>(
   folders: T[],
   filters: SourceFolderFilters,
 ): T[] {
-  return folders.filter((folder) =>
-    sourceFolderMetricDefinitions.every(({ key }) => {
+  return folders.filter((folder) => {
+    if (!folder.counts_known) return true;
+    return sourceFolderMetricDefinitions.every(({ key }) => {
       const selected = filters[key];
       return selected === "all" || sourceFolderStatus(folder, key) === selected;
-    }),
-  );
+    });
+  });
 }

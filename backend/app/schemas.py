@@ -172,6 +172,8 @@ class LibrarySourceInventory(BaseModel):
     root: str
     source_status: str
     last_scan_at: datetime | None
+    refresh_pending: bool = False
+    counts_stale: bool = False
     folder: str
     folder_available: bool
     folder_is_new: bool = False
