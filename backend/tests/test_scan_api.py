@@ -107,7 +107,7 @@ def queue_services(monkeypatch: pytest.MonkeyPatch):
     return fake_redis
 
 
-def test_confirm_empty_scan_marks_unseen_photo_missing(test_client) -> None:
+def test_confirm_empty_scan_does_not_change_catalog(test_client) -> None:
     client, test_session = test_client
     with test_session() as db:
         source = Source(root_path="/photos")
@@ -120,20 +120,22 @@ def test_confirm_empty_scan_marks_unseen_photo_missing(test_client) -> None:
             source_id=source.id,
             file_path="/photos/removed.jpg",
             file_name="removed.jpg",
+            availability="available",
             last_seen_scan_id=uuid4(),
         )
         db.add(photo)
         db.commit()
         scan_id = scan.id
-        celery_task_id = uuid4()
         photo_id = photo.id
 
     response = client.post(f"/api/scans/{scan_id}/confirm-empty")
 
-    assert response.status_code == 200
-    assert response.json()["status"] == "completed"
+    assert response.status_code == 409
+    assert "source may be unavailable" in response.json()["detail"]
     with test_session() as db:
-        assert db.scalar(select(Photo).where(Photo.id == photo_id)).availability == "missing"
+        photo = db.get(Photo, photo_id)
+        assert photo.availability == "available"
+        assert photo.last_seen_scan_id != scan_id
 
 
 def test_queue_inventory_reports_pause_and_pending_queue_depths(
@@ -669,6 +671,91 @@ def test_scan_with_old_queue_marker_can_be_recovered(test_client, monkeypatch) -
 
     assert recovered.status_code == 202
     assert f"scans:queued:library:{scan_id}" not in fake_redis.values
+
+
+def test_recent_retry_queue_marker_prevents_false_scan_recovery(
+    test_client, monkeypatch
+) -> None:
+    client, test_session = test_client
+
+    class FakeRedis:
+        def __init__(self):
+            self.values = {}
+
+        def get(self, key):
+            return self.values.get(key)
+
+        def scan_iter(self, _pattern):
+            return []
+
+        def hgetall(self, _key):
+            return {}
+
+    fake_redis = FakeRedis()
+    monkeypatch.setattr(main, "control_redis", fake_redis)
+    with test_session() as db:
+        source = Source(root_path="/photos")
+        db.add(source)
+        db.flush()
+        scan = Scan(
+            source_id=source.id,
+            status="queued",
+            created_at=datetime.now(timezone.utc) - timedelta(hours=1),
+        )
+        db.add(scan)
+        db.commit()
+        scan_id = scan.id
+    fake_redis.values[main._queued_library_scan_key(scan_id)] = str(
+        int(datetime.now(timezone.utc).timestamp())
+    )
+
+    reported_scan = client.get("/api/scans").json()[0]
+
+    assert reported_scan["task_state"] == "queued"
+    assert reported_scan["recovery_available"] is False
+
+
+def test_celery_retry_state_prevents_false_scan_recovery(
+    test_client, monkeypatch
+) -> None:
+    client, test_session = test_client
+
+    class FakeRedis:
+        def scan_iter(self, _pattern):
+            return []
+
+        def hgetall(self, _key):
+            return {}
+
+        def get(self, _key):
+            return None
+
+    monkeypatch.setattr(main, "control_redis", FakeRedis())
+    monkeypatch.setattr(
+        main,
+        "celery_app",
+        SimpleNamespace(
+            AsyncResult=lambda _task_id: SimpleNamespace(state="RETRY")
+        ),
+    )
+    with test_session() as db:
+        source = Source(root_path="/photos")
+        db.add(source)
+        db.flush()
+        scan = Scan(
+            source_id=source.id,
+            status="queued",
+            created_at=datetime.now(timezone.utc) - timedelta(hours=1),
+        )
+        db.add(scan)
+        db.commit()
+        scan_id = scan.id
+
+    reported_scan = client.get("/api/scans").json()[0]
+
+    assert reported_scan["id"] == str(scan_id)
+    assert reported_scan["task_state"] == "queued"
+    assert reported_scan["recovery_available"] is False
 
 
 def test_pending_library_item_is_reported_as_queued(test_client, monkeypatch) -> None:

@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import pytest
@@ -225,13 +226,14 @@ def test_library_excluded_photo_is_not_marked_missing(exclusion_app) -> None:
         scan = db.get(Scan, scan_id)
         assert photo.availability == "available"
         assert photo.last_seen_scan_id == scan.id
-        assert scan.status == "confirm_empty"
+        assert scan.status == "failed"
+        assert "catalog entries were left unchanged" in scan.error
 
     response = client.post(f"/api/scans/{scan_id}/confirm-empty")
-    assert response.status_code == 200
+    assert response.status_code == 409
     with test_session() as db:
         assert db.get(Photo, photo_id).availability == "available"
-        assert db.get(Photo, missing_photo_id).availability == "missing"
+        assert db.get(Photo, missing_photo_id).availability == "available"
 
 
 def test_library_scan_tracks_unsupported_files_and_reconciles_complete_scan(
@@ -1223,7 +1225,62 @@ def test_library_scan_queue_waits_for_older_scan_item_reconciliation(
         assert not tasks._older_library_scan_is_unfinished(db, newer_scan)
 
         older_scan.status = "confirm_empty"
-        assert tasks._older_library_scan_is_unfinished(db, newer_scan)
+        assert not tasks._older_library_scan_is_unfinished(db, newer_scan)
+
+
+def test_library_scan_retry_restores_queue_marker_when_waiting_for_older_scan(
+    exclusion_app, monkeypatch
+) -> None:
+    _, test_session, photo_root = exclusion_app
+
+    class FakeRedis:
+        values = {}
+
+        def set(self, key, value, ex=None):
+            self.values[key] = (value, ex)
+
+    class RetryRequested(Exception):
+        pass
+
+    with test_session() as db:
+        source = Source(root_path=str(photo_root.resolve()))
+        db.add(source)
+        db.flush()
+        older_scan = Scan(source_id=source.id, status="queued")
+        newer_scan = Scan(
+            source_id=source.id,
+            status="queued",
+            created_at=datetime.now(timezone.utc) + timedelta(seconds=1),
+        )
+        db.add_all([older_scan, newer_scan])
+        db.commit()
+        newer_scan_id = str(newer_scan.id)
+        source_id = str(source.id)
+
+    fake_redis = FakeRedis()
+    monkeypatch.setattr(tasks, "control_redis", fake_redis)
+    monkeypatch.setattr(tasks, "SessionLocal", test_session)
+    monkeypatch.setattr(tasks, "_acquire_traversal_lock", lambda _task_id: True)
+    monkeypatch.setattr(tasks, "_release_traversal_lock", lambda _task_id: None)
+
+    def scan_library(_self, _scan_id, _source_id):
+        raise AssertionError("A newer scan must wait for the older scan")
+
+    def retry(*, countdown):
+        assert countdown == 5
+        raise RetryRequested
+
+    wrapped = tasks._serialize_traversal(scan_library)
+    task = SimpleNamespace(
+        request=SimpleNamespace(id=newer_scan_id),
+        retry=retry,
+    )
+    with pytest.raises(RetryRequested):
+        wrapped(task, newer_scan_id, source_id)
+
+    marker = f"scans:queued:library:{newer_scan_id}"
+    assert marker in fake_redis.values
+    assert fake_redis.values[marker][1] == 24 * 60 * 60
 
 
 def test_unavailable_library_folder_collapses_to_top_level_counts(
@@ -1384,7 +1441,7 @@ def test_incomplete_folder_scan_preserves_unseen_catalog_photos(
         assert db.get(Photo, photo_id).availability == "available"
 
 
-def test_empty_folder_scan_requires_confirmation_and_marks_only_scoped_photos(
+def test_empty_folder_scan_preserves_catalog_without_confirmation(
     exclusion_app, monkeypatch
 ) -> None:
     client, test_session, photo_root = exclusion_app
@@ -1421,14 +1478,14 @@ def test_empty_folder_scan_requires_confirmation_and_marks_only_scoped_photos(
     scan_id = UUID(response.json()["id"])
 
     with test_session() as db:
-        assert db.get(Scan, scan_id).status == "confirm_empty"
+        assert db.get(Scan, scan_id).status == "failed"
         assert db.get(Photo, target_id).availability == "available"
         assert db.get(Photo, outside_id).availability == "available"
 
     confirmation = client.post(f"/api/scans/{scan_id}/confirm-empty")
-    assert confirmation.status_code == 200
+    assert confirmation.status_code == 409
     with test_session() as db:
-        assert db.get(Photo, target_id).availability == "missing"
+        assert db.get(Photo, target_id).availability == "available"
         assert db.get(Photo, outside_id).availability == "available"
 
 
@@ -1960,7 +2017,7 @@ def test_permission_error_in_external_symlink_preserves_only_that_subtree(
         } == {"external/old.mov"}
 
 
-def test_unavailable_external_root_is_preserved_after_empty_scan_confirmation(
+def test_unavailable_external_root_is_preserved_after_empty_scan(
     exclusion_app, monkeypatch
 ) -> None:
     client, test_session, photo_root = exclusion_app
@@ -2006,14 +2063,12 @@ def test_unavailable_external_root_is_preserved_after_empty_scan_confirmation(
 
     with test_session() as db:
         scan = db.get(Scan, scan_id)
-        assert scan.status == "confirm_empty"
+        assert scan.status == "failed"
         assert scan.warning
         assert db.get(Photo, photo_id).last_seen_scan_id == scan_id
 
     confirmed = client.post(f"/api/scans/{scan_id}/confirm-empty")
-    assert confirmed.status_code == 200
-    assert confirmed.json()["status"] == "partial"
-    assert confirmed.json()["warning"]
+    assert confirmed.status_code == 409
     with test_session() as db:
         assert db.get(Photo, photo_id).availability == "available"
         assert db.query(UnsupportedFile).filter_by(relative_path="external/old.mov").one()

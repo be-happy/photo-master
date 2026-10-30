@@ -772,11 +772,10 @@ def _older_library_scan_is_unfinished(db, scan: Scan) -> bool:
                         Scan.id < scan.id,
                     ),
                 ),
-                Scan.status.in_(("queued", "scanning", "confirm_empty")),
+                Scan.status.in_(("queued", "scanning")),
                 or_(
                     Scan.traversal_complete.is_(False),
                     Scan.items_finished < Scan.items_total,
-                    Scan.status == "confirm_empty",
                 ),
             )
             .limit(1)
@@ -785,11 +784,24 @@ def _older_library_scan_is_unfinished(db, scan: Scan) -> bool:
     )
 
 
+def _mark_library_scan_queued(scan_id: str) -> None:
+    try:
+        control_redis.set(
+            f"scans:queued:library:{scan_id}",
+            str(int(utc_now().timestamp())),
+            ex=24 * 60 * 60,
+        )
+    except Exception:
+        logger.exception("Could not record queued Library scan %s", scan_id)
+
+
 def _serialize_traversal(function):
     @wraps(function)
     def wrapped(self, scan_id: str, *args, **kwargs):
         task_id = self.request.id or scan_id
         if not _acquire_traversal_lock(task_id):
+            if function.__name__ == "scan_library":
+                _mark_library_scan_queued(scan_id)
             raise self.retry(countdown=5)
         try:
             if function.__name__ == "scan_library":
@@ -801,6 +813,7 @@ def _serialize_traversal(function):
                         db, scan
                     )
                 if has_older_pending_scan:
+                    _mark_library_scan_queued(scan_id)
                     raise self.retry(countdown=5)
             return function(self, scan_id, *args, **kwargs)
         finally:
@@ -1587,13 +1600,14 @@ def _finalize_library_scan(scan_id: UUID) -> None:
             ):
                 photo.last_seen_scan_id = scan_id
         if scan.discovered_files == 0 and previous_photo_count > 0:
-            source.status = "error" if scan.warning else "needs_confirmation"
-            scan.status = "confirm_empty"
+            if scan.scope_path is None:
+                source.status = "error"
+            scan.status = "failed"
             scan.error = (
-                "No supported photos were found. No catalog entries were marked missing; "
-                "confirm this empty scan to reconcile the source."
+                "No supported photos were found. The source may be unavailable; "
+                "catalog entries were left unchanged."
             )
-            scan.finished_at = None
+            scan.finished_at = utc_now()
             db.commit()
             return
         stale_photos = [

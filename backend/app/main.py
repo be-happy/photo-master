@@ -4,6 +4,7 @@ from datetime import date, datetime, time, timedelta, timezone
 import errno
 from heapq import merge as merge_sorted
 from itertools import chain
+import logging
 import os
 from pathlib import Path, PurePosixPath
 import shutil
@@ -113,6 +114,7 @@ from app.tasks import (
 from app.processing import VIDEO_EXTENSIONS
 
 settings = get_settings()
+logger = logging.getLogger(__name__)
 control_redis = Redis.from_url(settings.control_redis_url, decode_responses=True)
 
 
@@ -129,6 +131,10 @@ EXCLUSION_SETTING_KEY = "scan_exclusion_patterns"
 DEFAULT_EXCLUSION_PATTERNS = [".git"]
 TRAVERSAL_QUEUE_CLEARED_ERROR = (
     "Traversal was interrupted because its queued task was cleared."
+)
+EMPTY_SCAN_UNAVAILABLE_ERROR = (
+    "No supported photos were found. The source may be unavailable; "
+    "catalog entries were left unchanged."
 )
 
 
@@ -213,7 +219,22 @@ def _library_scan_task(scan_id: UUID) -> dict[str, str]:
         try:
             queued_time = datetime.fromtimestamp(int(queued_at), timezone.utc)
         except (ValueError, OverflowError):
-            queued_time = None
+            return {"task_state": "queued"}
+        if utc_now() - queued_time < timedelta(minutes=15):
+            return {"task_state": "queued"}
+    if scan is not None and scan.status in {"queued", "scanning"}:
+        age_start = scan.created_at
+        if age_start.tzinfo is None:
+            age_start = age_start.replace(tzinfo=timezone.utc)
+        if utc_now() - age_start >= timedelta(minutes=15):
+            try:
+                celery_state = celery_app.AsyncResult(scan_id_text).state
+            except Exception:
+                logger.exception("Could not inspect Celery state for Library scan %s", scan_id)
+            else:
+                if celery_state == "RETRY":
+                    return {"task_state": "queued"}
+    if queued_at:
         if queued_time and utc_now() - queued_time >= timedelta(minutes=15):
             return {"task_state": "stale_queue"}
         return {"task_state": "queued"}
@@ -365,6 +386,11 @@ def _scan_result(scan: Scan, *, message: str | None = None) -> ScanResult:
             ),
             "active_stage": task.get("stage"),
             "current_path": task.get("current_path") or None,
+            "error": (
+                EMPTY_SCAN_UNAVAILABLE_ERROR
+                if scan.status == "confirm_empty"
+                else truncate_error_message(scan.error)
+            ),
             "library_files_discovered": _integer_telemetry(
                 task.get("library_files_discovered")
             ),
@@ -959,63 +985,12 @@ def confirm_empty_scan(scan_id: UUID) -> ScanResult:
         scan = db.get(Scan, scan_id)
         if scan is None:
             raise HTTPException(status_code=404, detail="Scan not found")
-        if scan.status != "confirm_empty":
-            raise HTTPException(status_code=409, detail="This scan is not waiting for confirmation")
-        newer_scan = db.scalar(
-            select(Scan.id)
-            .where(
-                Scan.source_id == scan.source_id,
-                Scan.id != scan.id,
-                Scan.created_at >= scan.created_at,
-                Scan.status != "queued",
-            )
-            .limit(1)
-        )
-        if newer_scan is not None:
+        if scan.status == "confirm_empty":
             raise HTTPException(
                 status_code=409,
-                detail="A newer scan exists; confirm only the latest empty scan",
+                detail=EMPTY_SCAN_UNAVAILABLE_ERROR,
             )
-        source = db.get(Source, scan.source_id)
-        patterns = _scan_exclusion_patterns(db, "library", scan.id)
-        photos = db.scalars(
-            select(Photo).where(
-                Photo.source_id == scan.source_id,
-                or_(
-                    Photo.last_seen_scan_id.is_(None),
-                    Photo.last_seen_scan_id != scan.id,
-                ),
-            )
-        ).all()
-        for photo in photos:
-            relative_path = _relative_catalog_path(
-                photo.file_path, Path(source.root_path) if source else Path("/")
-            )
-            if (
-                relative_path is None
-                or not _path_is_in_library_scope(relative_path, scan.scope_path)
-                or is_excluded(relative_path, patterns)
-            ):
-                continue
-            photo.availability = "missing"
-        unsupported_records = db.scalars(
-            select(UnsupportedFile).where(UnsupportedFile.location == "library")
-        ).all()
-        for record in unsupported_records:
-            if (
-                _path_is_in_library_scope(record.relative_path, scan.scope_path)
-                and not is_excluded(record.relative_path, patterns)
-                and record.last_seen_scan_id != scan.id
-            ):
-                db.delete(record)
-        if source:
-            source.status = "error" if scan.warning else "online"
-        scan.status = "partial" if scan.warning else "completed"
-        scan.error = None
-        scan.finished_at = utc_now()
-        db.commit()
-        db.refresh(scan)
-        return ScanResult.model_validate(scan, from_attributes=True)
+        raise HTTPException(status_code=409, detail="This scan is not waiting for confirmation")
 
 
 @app.get("/api/library")

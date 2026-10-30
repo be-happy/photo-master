@@ -2022,20 +2022,6 @@ function App() {
     }
   }
 
-  async function confirmEmptyScan(scanId = scans[0]?.id) {
-    if (!scanId) return;
-    setBusy(true);
-    try {
-      await api<Scan>(`/scans/${scanId}/confirm-empty`, { method: "POST" });
-      await refresh();
-      setSourceReload((value) => value + 1);
-    } catch (error) {
-      setNotice(error instanceof Error ? error.message : "Could not confirm the empty scan.");
-    } finally {
-      setBusy(false);
-    }
-  }
-
   const currentFolderScan = scans.find(
     (scan) => scan.scope_path === (sourceFolder || null),
   );
@@ -2487,7 +2473,13 @@ function App() {
                       </p>
                       {scan.current_path && <code>{scan.current_path}</code>}
                       {scan.warning && <p>{scan.warning}</p>}
-                      {scan.error && <p className="scan-activity-error">{scan.error}</p>}
+                      {scan.status === "confirm_empty" ? (
+                        <p className="scan-activity-error">
+                          This older empty scan is treated as unavailable; catalog entries were left unchanged.
+                        </p>
+                      ) : (
+                        scan.error && <p className="scan-activity-error">{scan.error}</p>
+                      )}
                       {scan.recovery_available && (
                         <button
                           className="button quiet"
@@ -2496,16 +2488,6 @@ function App() {
                           onClick={() => void recoverScan(scan.id)}
                         >
                           Restart interrupted scan
-                        </button>
-                      )}
-                      {scan.status === "confirm_empty" && (
-                        <button
-                          className="button quiet"
-                          type="button"
-                          disabled={busy}
-                          onClick={() => void confirmEmptyScan(scan.id)}
-                        >
-                          Confirm empty folder
                         </button>
                       )}
                     </article>
@@ -2786,7 +2768,11 @@ function App() {
                     </span>
                   )}
                   {currentFolderScan.warning && <span>{currentFolderScan.warning}</span>}
-                  {currentFolderScan.error && <span>{currentFolderScan.error}</span>}
+                  {currentFolderScan.status === "confirm_empty" ? (
+                    <span>This older empty scan is treated as unavailable; catalog entries were left unchanged.</span>
+                  ) : (
+                    currentFolderScan.error && <span>{currentFolderScan.error}</span>
+                  )}
                 </div>
                 {currentFolderScan.recovery_available && (
                   <button
@@ -2796,16 +2782,6 @@ function App() {
                     onClick={() => void recoverScan(currentFolderScan.id)}
                   >
                     Restart interrupted scan
-                  </button>
-                )}
-                {currentFolderScan.status === "confirm_empty" && (
-                  <button
-                    className="button quiet"
-                    type="button"
-                    disabled={busy}
-                    onClick={() => void confirmEmptyScan(currentFolderScan.id)}
-                  >
-                    Confirm empty folder
                   </button>
                 )}
               </div>
@@ -3632,16 +3608,9 @@ function App() {
           ) : scans[0]?.status === "confirm_empty" ? (
             <div className="scan-warning" role="status">
               {scans[0].warning && <p>{scans[0].warning}</p>}
-              <p>{scans[0].error}</p>
-              <button className="button quiet" onClick={() => void confirmEmptyScan()} disabled={busy}>
-                Confirm empty folder
-              </button>
-              {scans[0].warning && (
-                <p>
-                  The confirmation applies only to reachable paths; unavailable external
-                  entries remain preserved.
-                </p>
-              )}
+              <p>
+                This older empty scan is treated as unavailable; catalog entries were left unchanged.
+              </p>
             </div>
           ) : scans[0]?.warning || scans[0]?.error ? (
             <div role="status">
