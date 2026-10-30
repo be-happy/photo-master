@@ -2316,44 +2316,6 @@ function App() {
               </button>
             </div>
           </div>
-          <div className="activity-summary activity-summary-panel">
-            <div><strong>{workers.workers.filter((worker) => worker.online).length}</strong><span>workers online</span></div>
-            <div className="activity-work-count">
-              <span>Library scan work</span>
-              <p>
-                <strong>{workers.library_scan_items_queued.toLocaleString()}</strong> queued ·{" "}
-                <strong>{workers.library_scan_items_processing.toLocaleString()}</strong> processing
-              </p>
-            </div>
-            <div className="activity-work-count">
-              <span>Inbox analysis</span>
-              <p>
-                <strong>{workers.inbox_analysis_items_queued.toLocaleString()}</strong> queued ·{" "}
-                <strong>{workers.inbox_analysis_items_processing.toLocaleString()}</strong> processing
-              </p>
-            </div>
-            <div className="activity-work-count">
-              <span>Inbox matching</span>
-              <p>
-                <strong>{workers.inbox_matching_items_queued.toLocaleString()}</strong> queued ·{" "}
-                <strong>{workers.inbox_matching_items_processing.toLocaleString()}</strong> processing
-              </p>
-            </div>
-            <div><strong>{workers.processing_jobs.toLocaleString()}</strong><span>photo jobs processing</span></div>
-            <div><strong>{workers.pending_jobs.toLocaleString()}</strong><span>photo jobs queued</span></div>
-            {inbox.scan && (
-              (inbox.scan.status === "queued" ||
-                inbox.scan.status === "scanning" ||
-                inbox.scan.matching_items > 0) && (
-                <div aria-live="polite">
-                  <strong>{inbox.scan.matching_items.toLocaleString()}</strong>
-                  <span>Awaiting match · analyzed photos waiting for a Library match result</span>
-                </div>
-              )
-            )}
-            <div><strong>{workers.orphaned_processing_jobs}</strong><span>without active worker</span></div>
-            <div><strong>{workers.recent_jobs.filter((job) => job.status === "failed").length}</strong><span>recent failures</span></div>
-          </div>
           <section className="activity-card activity-queue-card">
             <h3>Queue status</h3>
             <div className="queue-status-grid">
