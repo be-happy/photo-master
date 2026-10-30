@@ -45,6 +45,14 @@ This document tracks completed and planned work. Checked items are complete. See
   - Test multi-page order/totals, stale-file behavior before and during restore, empty Trash action cleanup, Inbox-scan gating, and active action protection. Update README and run backend/web tests and the production build.
   - Validation: all 154 backend tests and all 4 web tests pass; the production web build succeeds.
 
+- [x] Queue independent folder scans and provide paused queue cleanup:
+  - Keep each scan request as its own scan record; do not add multi-folder selection or a combined batch record. Allow new Library folder scans to be submitted while other scans are queued or unfinished, and process them sequentially through folder traversal and per-file scan-item completion so missing-file reconciliation remains safe. Preserve the existing downstream photo-processing behavior.
+  - Permit overlapping or nested folder scopes to be queued; do not run their traversal and reconciliation stages concurrently. Keep existing exclusions, accessible-source checks, empty-folder confirmation, and partial-scan safety.
+  - Add a queue-management control available only when workers are paused and all active/reserved tasks have drained. Let the user select queue categories across the application: Library/Inbox traversal, Library file items, Inbox analysis, Inbox matching/retries, photo processing, and video processing.
+  - Show affected queued work and require confirmation before clearing. Do not interrupt active/reserved tasks, delete originals, or undo completed catalog work. Mark affected unfinished scans interrupted and retain incomplete work in a recoverable state with explicit recovery/retry behavior.
+  - Test independent scan submission and ordering, nested/overlapping scan reconciliation, interactions with whole-library and Inbox scans, queue selection/counts, pause and active/reserved-task guards, recovery after clearing each queue category, and preservation of completed work and originals. Update README and run backend/web tests and builds.
+  - Validation: all 168 backend tests and all 4 web tests pass; the production web image builds.
+
 - [x] Extend Source status filters to selected-folder photos:
   - Keep the existing icon filters for the immediate subfolder list and add separate photo-status icon filters to the selected-folder contents, including leaf folders.
   - Apply the photo filters to catalog photos in the current folder, combining active photo filters with AND.

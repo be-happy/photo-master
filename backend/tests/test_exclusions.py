@@ -1,3 +1,4 @@
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -1141,6 +1142,88 @@ def test_source_inventory_discovers_empty_folders_and_starts_scoped_scan(
     assert scan_response.status_code == 202
     assert scan_response.json()["scope_path"] == "empty-folder"
     assert len(queued) == 1
+
+
+def test_folder_scans_queue_as_independent_records_while_another_is_active(
+    exclusion_app, monkeypatch
+) -> None:
+    client, test_session, photo_root = exclusion_app
+    (photo_root / "first").mkdir()
+    (photo_root / "second").mkdir()
+    queued = []
+    monkeypatch.setattr(
+        main.scan_library,
+        "apply_async",
+        lambda args, **kwargs: queued.append((args, kwargs)),
+    )
+    with test_session() as db:
+        source = Source(root_path=str(photo_root.resolve()), status="online")
+        db.add(source)
+        db.flush()
+        db.add(
+            Scan(
+                source_id=source.id,
+                status="scanning",
+                scope_path="first",
+                traversal_complete=False,
+            )
+        )
+        db.commit()
+
+    first_response = client.post(
+        "/api/scans/folder", json={"folder": "first"}
+    )
+    second_response = client.post(
+        "/api/scans/folder", json={"folder": "second"}
+    )
+
+    assert first_response.status_code == 202
+    assert second_response.status_code == 202
+    assert first_response.json()["scope_path"] == "first"
+    assert second_response.json()["scope_path"] == "second"
+    assert first_response.json()["id"] != second_response.json()["id"]
+    assert len(queued) == 2
+
+
+@pytest.mark.parametrize(
+    ("older_scope", "newer_scope"),
+    [(None, "nested"), ("folder", "folder/nested"), ("folder/one", "folder/two")],
+)
+def test_library_scan_queue_waits_for_older_scan_item_reconciliation(
+    exclusion_app, older_scope, newer_scope
+) -> None:
+    _, test_session, photo_root = exclusion_app
+    with test_session() as db:
+        source = Source(root_path=str(photo_root.resolve()), status="online")
+        db.add(source)
+        db.flush()
+        created_at = datetime.now(timezone.utc)
+        older_scan = Scan(
+            source_id=source.id,
+            status="scanning",
+            scope_path=older_scope,
+            traversal_complete=True,
+            items_total=2,
+            items_finished=1,
+            created_at=created_at,
+        )
+        newer_scan = Scan(
+            source_id=source.id,
+            status="queued",
+            scope_path=newer_scope,
+            created_at=created_at + timedelta(seconds=1),
+        )
+        db.add_all([older_scan, newer_scan])
+        db.flush()
+
+        assert tasks._older_library_scan_is_unfinished(db, newer_scan)
+
+        older_scan.items_finished = 2
+        db.flush()
+        assert not tasks._older_library_scan_is_unfinished(db, newer_scan)
+
+        older_scan.status = "confirm_empty"
+        assert tasks._older_library_scan_is_unfinished(db, newer_scan)
 
 
 def test_unavailable_library_folder_collapses_to_top_level_counts(

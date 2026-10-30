@@ -83,11 +83,20 @@ from app.schemas import (
     UnsupportedFileEntry,
     VisualMatchResult,
     WorkerInfo,
+    WorkerQueueClearRequest,
+    WorkerQueueClearResult,
+    WorkerQueueInventory,
+    WorkerQueueInfo,
     WorkerState,
     WorkerTaskInfo,
 )
 from app.tasks import (
+    MATCHING_QUEUE,
+    TRAVERSAL_QUEUE,
     WORKER_QUEUES,
+    WORKER_QUEUE,
+    VIDEO_QUEUE,
+    _broker_queue_depth,
     celery_app,
     enqueue_photo_job,
     process_photo,
@@ -101,6 +110,7 @@ from app.tasks import (
     remove_legacy_matching_queue_binding,
     worker_queues_for_hostname,
 )
+from app.processing import VIDEO_EXTENSIONS
 
 settings = get_settings()
 control_redis = Redis.from_url(settings.control_redis_url, decode_responses=True)
@@ -117,6 +127,9 @@ app = FastAPI(title="Photo Master API", lifespan=lifespan)
 
 EXCLUSION_SETTING_KEY = "scan_exclusion_patterns"
 DEFAULT_EXCLUSION_PATTERNS = [".git"]
+TRAVERSAL_QUEUE_CLEARED_ERROR = (
+    "Traversal was interrupted because its queued task was cleared."
+)
 
 
 def _get_exclusion_patterns(db) -> list[str]:
@@ -275,10 +288,16 @@ def _inbox_scan_result(db, scan: InboxScan) -> InboxScanResult:
         .where(InboxItem.scan_id == scan.id, InboxItem.status == "matching")
     ) or 0
     if scan.status not in {"queued", "scanning"}:
+        queue_cleared_recovery = (
+            scan.status == "failed"
+            and scan.error == TRAVERSAL_QUEUE_CLEARED_ERROR
+            and not _inbox_scan_task(db, scan)
+        )
         return InboxScanResult.model_validate(scan, from_attributes=True).model_copy(
             update={
                 "error": truncate_error_message(scan.error),
                 "matching_items": matching_items,
+                "recovery_available": queue_cleared_recovery,
             }
         )
     task = _inbox_scan_task(db, scan)
@@ -289,7 +308,13 @@ def _inbox_scan_result(db, scan: InboxScan) -> InboxScanResult:
     recovery_available = (
         scan.status in {"queued", "scanning"}
         and task_state in {"not_reported", "stale_queue"}
-        and utc_now() - age_start >= timedelta(minutes=15)
+        and (
+            utc_now() - age_start >= timedelta(minutes=15)
+            or (
+                scan.error == TRAVERSAL_QUEUE_CLEARED_ERROR
+                and task_state == "not_reported"
+            )
+        )
     )
     return InboxScanResult.model_validate(scan, from_attributes=True).model_copy(
         update={
@@ -323,7 +348,12 @@ def _scan_result(scan: Scan, *, message: str | None = None) -> ScanResult:
     age_start = scan.created_at
     if age_start.tzinfo is None:
         age_start = age_start.replace(tzinfo=timezone.utc)
-    recovery_available = (
+    queue_cleared_recovery = (
+        scan.error == TRAVERSAL_QUEUE_CLEARED_ERROR
+        and scan.status == "failed"
+        and task_state is None
+    )
+    recovery_available = queue_cleared_recovery or (
         scan.status in {"queued", "scanning"}
         and task_state in {None, "stale_queue"}
         and utc_now() - age_start >= timedelta(minutes=15)
@@ -838,17 +868,6 @@ def start_folder_scan(request: FolderScanRequest) -> ScanResult:
         patterns = _get_exclusion_patterns(db)
         if scope_path and is_excluded(scope_path, patterns, is_directory=True):
             raise HTTPException(status_code=409, detail="This folder is excluded from scans")
-        active_scan = db.scalar(
-            select(Scan)
-            .where(Scan.status.in_(("queued", "scanning")))
-            .order_by(Scan.created_at.desc())
-            .limit(1)
-        )
-        if active_scan is not None:
-            raise HTTPException(
-                status_code=409,
-                detail=f"Library scan {active_scan.id} is already {active_scan.status}",
-            )
         try:
             return _scan_result(_enqueue_library_scan(db, scope_path or None))
         except HTTPException:
@@ -876,7 +895,10 @@ def recover_library_scan(scan_id: UUID) -> ScanResult:
         scan = db.get(Scan, scan_id)
         if scan is None:
             raise HTTPException(status_code=404, detail="Scan not found")
-        if scan.status not in {"queued", "scanning"}:
+        queue_was_cleared = scan.error == TRAVERSAL_QUEUE_CLEARED_ERROR
+        if scan.status not in {"queued", "scanning"} and not (
+            queue_was_cleared and scan.status == "failed"
+        ):
             raise HTTPException(status_code=409, detail="This scan is not active")
         try:
             task = _library_scan_task(scan.id)
@@ -884,7 +906,9 @@ def recover_library_scan(scan_id: UUID) -> ScanResult:
             raise HTTPException(
                 status_code=503, detail=f"Could not inspect library scan task: {error}"
             ) from error
-        if task and task["task_state"] != "stale_queue":
+        if task and (
+            queue_was_cleared or task["task_state"] != "stale_queue"
+        ):
             stage = f", stage: {task['stage']}" if task.get("stage") else ""
             current_path = (
                 f", current file: {task['current_path']}"
@@ -909,7 +933,10 @@ def recover_library_scan(scan_id: UUID) -> ScanResult:
         age_start = scan.created_at
         if age_start.tzinfo is None:
             age_start = age_start.replace(tzinfo=timezone.utc)
-        if utc_now() - age_start < timedelta(minutes=15):
+        if (
+            not queue_was_cleared
+            and utc_now() - age_start < timedelta(minutes=15)
+        ):
             raise HTTPException(
                 status_code=409,
                 detail="This scan has not reported a worker task, but it is less than 15 minutes old. "
@@ -940,6 +967,7 @@ def confirm_empty_scan(scan_id: UUID) -> ScanResult:
                 Scan.source_id == scan.source_id,
                 Scan.id != scan.id,
                 Scan.created_at >= scan.created_at,
+                Scan.status != "queued",
             )
             .limit(1)
         )
@@ -1760,7 +1788,10 @@ def recover_inbox_scan(scan_id: UUID) -> InboxScanResult:
         )
         if scan is None:
             raise HTTPException(status_code=404, detail="Inbox scan not found")
-        if scan.status not in {"queued", "scanning"}:
+        queue_was_cleared = scan.error == TRAVERSAL_QUEUE_CLEARED_ERROR
+        if scan.status not in {"queued", "scanning"} and not (
+            queue_was_cleared and scan.status == "failed"
+        ):
             raise HTTPException(status_code=409, detail="This Inbox scan is not active")
         try:
             result = _inbox_scan_result(db, scan)
@@ -2763,6 +2794,310 @@ def worker_state() -> WorkerState:
         workers=workers,
         recent_jobs=recent_jobs,
     )
+
+
+def _active_or_reserved_task_ids() -> set[str]:
+    task_ids: set[str] = set()
+    for pattern in ("workers:active:*", "workers:reserved:*"):
+        for key in control_redis.scan_iter(pattern):
+            task_id = control_redis.hget(key, "task_id")
+            if task_id:
+                task_ids.add(task_id)
+    return task_ids
+
+
+@app.get("/api/queues", response_model=WorkerQueueInventory)
+def worker_queue_inventory() -> WorkerQueueInventory:
+    try:
+        paused = control_redis.get("workers:paused") == "1"
+        active_or_reserved = len(_active_or_reserved_task_ids())
+        queue_items = [
+            WorkerQueueInfo(
+                queue="traversal",
+                label="Library and Inbox traversal",
+                pending=_broker_queue_depth(TRAVERSAL_QUEUE),
+            ),
+            WorkerQueueInfo(
+                queue="processing",
+                label="Library files, Inbox analysis, and photo processing",
+                pending=_broker_queue_depth(WORKER_QUEUE),
+            ),
+            WorkerQueueInfo(
+                queue="matching",
+                label="Inbox matching",
+                pending=_broker_queue_depth(MATCHING_QUEUE),
+            ),
+            WorkerQueueInfo(
+                queue="video",
+                label="Video analysis and processing",
+                pending=_broker_queue_depth(VIDEO_QUEUE),
+            ),
+        ]
+    except Exception as error:
+        raise HTTPException(
+            status_code=503, detail=f"Could not inspect worker queues: {error}"
+        ) from error
+    return WorkerQueueInventory(
+        paused=paused,
+        active_or_reserved_tasks=active_or_reserved,
+        clear_ready=paused and active_or_reserved == 0,
+        queues=queue_items,
+    )
+
+
+def _mark_queued_scan_items_interrupted(
+    *, queue: Literal["processing", "matching", "video"]
+) -> tuple[int, set[UUID]]:
+    error_message = f"Queued work was cleared from the {queue} queue."
+    with SessionLocal() as db:
+        queued_items = db.scalars(
+            select(ScanItem).where(
+                ScanItem.status == "queued",
+                ScanItem.scan_type.in_(("library", "inbox")),
+            )
+        ).all()
+        selected_items = []
+        for item in queued_items:
+            is_video = Path(item.file_path).suffix.lower() in VIDEO_EXTENSIONS
+            matches_queue = (
+                queue == "matching"
+                and item.scan_type == "inbox"
+                and item.item_kind in {"match", "match_retry"}
+            )
+            processing_queue = (
+                queue == "processing"
+                and (
+                    item.scan_type == "library"
+                    or (
+                        item.scan_type == "inbox"
+                        and item.item_kind not in {"match", "match_retry"}
+                        and not is_video
+                    )
+                )
+            )
+            video_queue = (
+                queue == "video"
+                and item.scan_type == "inbox"
+                and item.item_kind not in {"match", "match_retry"}
+                and is_video
+            )
+            if matches_queue or processing_queue or video_queue:
+                selected_items.append(item)
+                if item.scan_type == "inbox":
+                    inbox_item = db.scalar(
+                        select(InboxItem).where(
+                            InboxItem.scan_id == item.scan_id,
+                            InboxItem.relative_path == item.relative_path,
+                        )
+                    )
+                    if inbox_item is not None:
+                        inbox_item.status = (
+                            "unmatched" if matches_queue else "interrupted"
+                        )
+                        inbox_item.error = error_message
+        selected_ids = [item.id for item in selected_items]
+        scan_ids = {item.scan_id for item in selected_items}
+        db.commit()
+    for item_id in selected_ids:
+        _finish_scan_item(item_id, RuntimeError(error_message))
+    return len(selected_ids), scan_ids
+
+
+def _fail_queued_photo_jobs(*, is_video: bool) -> tuple[int, set[UUID]]:
+    error_message = (
+        "Queued video work was cleared from its queue."
+        if is_video
+        else "Queued photo work was cleared from its queue."
+    )
+    with SessionLocal() as db:
+        rows = db.execute(
+            select(PhotoJob, Photo)
+            .join(Photo, Photo.id == PhotoJob.photo_id)
+            .where(
+                PhotoJob.status == "queued",
+                Photo.is_video.is_(is_video),
+            )
+        ).all()
+        scan_ids: set[UUID] = set()
+        for job, photo in rows:
+            job.status = "failed"
+            job.error = error_message
+            photo.processing_status = "failed"
+            photo.processing_error = error_message
+            scan = db.get(Scan, job.scan_id)
+            if scan is not None:
+                scan.jobs_finished += 1
+                scan.status = "failed"
+                scan.error = scan.error or error_message
+                scan.finished_at = utc_now()
+                scan_ids.add(scan.id)
+        db.commit()
+    return len(rows), scan_ids
+
+
+def _interrupt_traversal_descendants(
+    library_scan_ids: set[UUID], inbox_scan_ids: set[UUID]
+) -> tuple[int, int]:
+    if not library_scan_ids and not inbox_scan_ids:
+        return 0, 0
+
+    error_message = (
+        "Queued work was interrupted because its traversal task was cleared."
+    )
+    with SessionLocal() as db:
+        scan_items = db.scalars(
+            select(ScanItem).where(
+                ScanItem.status == "queued",
+                or_(
+                    and_(
+                        ScanItem.scan_type == "library",
+                        ScanItem.scan_id.in_(library_scan_ids),
+                    ),
+                    and_(
+                        ScanItem.scan_type == "inbox",
+                        ScanItem.scan_id.in_(inbox_scan_ids),
+                    ),
+                ),
+            )
+        ).all()
+        for item in scan_items:
+            if item.scan_type == "inbox":
+                inbox_item = db.scalar(
+                    select(InboxItem).where(
+                        InboxItem.scan_id == item.scan_id,
+                        InboxItem.relative_path == item.relative_path,
+                    )
+                )
+                if inbox_item is not None:
+                    inbox_item.status = (
+                        "unmatched"
+                        if item.item_kind in {"match", "match_retry"}
+                        else "interrupted"
+                    )
+                    inbox_item.error = error_message
+
+        photo_jobs = db.execute(
+            select(PhotoJob, Photo)
+            .join(Photo, Photo.id == PhotoJob.photo_id)
+            .where(
+                PhotoJob.status == "queued",
+                PhotoJob.scan_id.in_(library_scan_ids),
+            )
+        ).all()
+        for job, photo in photo_jobs:
+            job.status = "failed"
+            job.error = error_message
+            photo.processing_status = "failed"
+            photo.processing_error = error_message
+            scan = db.get(Scan, job.scan_id)
+            if scan is not None:
+                scan.jobs_finished += 1
+                scan.error = scan.error or error_message
+        item_ids = [item.id for item in scan_items]
+        db.commit()
+
+    for item_id in item_ids:
+        _finish_scan_item(item_id, RuntimeError(error_message))
+    return len(item_ids), len(photo_jobs)
+
+
+@app.post(
+    "/api/queues/clear",
+    response_model=WorkerQueueClearResult,
+)
+def clear_worker_queue(request: WorkerQueueClearRequest) -> WorkerQueueClearResult:
+    try:
+        if control_redis.get("workers:paused") != "1":
+            raise HTTPException(
+                status_code=409,
+                detail="Pause workers before clearing a queue.",
+            )
+        active_tasks = _active_or_reserved_task_ids()
+        if active_tasks:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Wait for {len(active_tasks)} active or reserved task(s) to finish "
+                    "before clearing a queue."
+                ),
+            )
+        queue_name = {
+            "traversal": TRAVERSAL_QUEUE,
+            "processing": WORKER_QUEUE,
+            "matching": MATCHING_QUEUE,
+            "video": VIDEO_QUEUE,
+        }[request.queue]
+        with celery_app.connection_for_write() as connection:
+            channel = connection.channel()
+            purged_messages = (
+                celery_app.amqp.queues[queue_name].bind(channel).purge()
+            )
+
+        interrupted_scans = 0
+        failed_items = 0
+        failed_photo_jobs = 0
+        if request.queue == "traversal":
+            with SessionLocal() as db:
+                scans = db.scalars(
+                    select(Scan).where(
+                        Scan.status.in_(("queued", "scanning")),
+                        Scan.traversal_complete.is_(False),
+                    )
+                ).all()
+                inbox_scans = db.scalars(
+                    select(InboxScan).where(
+                        InboxScan.status.in_(("queued", "scanning")),
+                        InboxScan.traversal_complete.is_(False),
+                    )
+                ).all()
+                for scan in scans:
+                    scan.status = "failed"
+                    scan.error = TRAVERSAL_QUEUE_CLEARED_ERROR
+                    scan.finished_at = utc_now()
+                for scan in inbox_scans:
+                    scan.status = "failed"
+                    scan.error = TRAVERSAL_QUEUE_CLEARED_ERROR
+                    scan.finished_at = utc_now()
+                db.commit()
+                interrupted_scans = len(scans) + len(inbox_scans)
+                library_scan_ids = {scan.id for scan in scans}
+                inbox_scan_ids = {scan.id for scan in inbox_scans}
+            failed_items, failed_photo_jobs = _interrupt_traversal_descendants(
+                library_scan_ids, inbox_scan_ids
+            )
+            for scan in scans:
+                control_redis.delete(_queued_library_scan_key(scan.id))
+        elif request.queue == "processing":
+            failed_items, item_scans = _mark_queued_scan_items_interrupted(
+                queue="processing"
+            )
+            failed_photo_jobs, photo_scans = _fail_queued_photo_jobs(is_video=False)
+            interrupted_scans = len(item_scans | photo_scans)
+        elif request.queue == "matching":
+            failed_items, item_scans = _mark_queued_scan_items_interrupted(
+                queue="matching"
+            )
+            interrupted_scans = len(item_scans)
+        else:
+            failed_items, item_scans = _mark_queued_scan_items_interrupted(
+                queue="video"
+            )
+            failed_photo_jobs, photo_scans = _fail_queued_photo_jobs(is_video=True)
+            interrupted_scans = len(item_scans | photo_scans)
+    except HTTPException:
+        raise
+    except Exception as error:
+        raise HTTPException(
+            status_code=503, detail=f"Could not clear worker queue: {error}"
+        ) from error
+    return WorkerQueueClearResult(
+        queue=request.queue,
+        purged_messages=purged_messages,
+        interrupted_scans=interrupted_scans,
+        failed_items=failed_items,
+        failed_photo_jobs=failed_photo_jobs,
+    )
+
 
 @app.get("/api/reports/library", response_model=LibraryReport)
 def library_report() -> LibraryReport:

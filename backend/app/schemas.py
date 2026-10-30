@@ -106,6 +106,31 @@ class WorkerState(BaseModel):
     recent_jobs: list[RecentJob]
 
 
+class WorkerQueueInfo(BaseModel):
+    queue: Literal["traversal", "processing", "matching", "video"]
+    label: str
+    pending: int
+
+
+class WorkerQueueInventory(BaseModel):
+    paused: bool
+    active_or_reserved_tasks: int
+    clear_ready: bool
+    queues: list[WorkerQueueInfo]
+
+
+class WorkerQueueClearRequest(BaseModel):
+    queue: Literal["traversal", "processing", "matching", "video"]
+
+
+class WorkerQueueClearResult(BaseModel):
+    queue: Literal["traversal", "processing", "matching", "video"]
+    purged_messages: int
+    interrupted_scans: int
+    failed_items: int
+    failed_photo_jobs: int
+
+
 class ReportBucket(BaseModel):
     name: str
     photos: int

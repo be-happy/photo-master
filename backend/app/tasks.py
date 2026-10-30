@@ -758,6 +758,33 @@ def _release_traversal_lock(task_id: str) -> None:
         connection.close()
 
 
+def _older_library_scan_is_unfinished(db, scan: Scan) -> bool:
+    return (
+        db.scalar(
+            select(Scan.id)
+            .where(
+                Scan.source_id == scan.source_id,
+                Scan.id != scan.id,
+                or_(
+                    Scan.created_at < scan.created_at,
+                    and_(
+                        Scan.created_at == scan.created_at,
+                        Scan.id < scan.id,
+                    ),
+                ),
+                Scan.status.in_(("queued", "scanning", "confirm_empty")),
+                or_(
+                    Scan.traversal_complete.is_(False),
+                    Scan.items_finished < Scan.items_total,
+                    Scan.status == "confirm_empty",
+                ),
+            )
+            .limit(1)
+        )
+        is not None
+    )
+
+
 def _serialize_traversal(function):
     @wraps(function)
     def wrapped(self, scan_id: str, *args, **kwargs):
@@ -765,6 +792,16 @@ def _serialize_traversal(function):
         if not _acquire_traversal_lock(task_id):
             raise self.retry(countdown=5)
         try:
+            if function.__name__ == "scan_library":
+                with SessionLocal() as db:
+                    scan = db.get(Scan, UUID(scan_id))
+                    if scan is None or scan.status not in {"queued", "scanning"}:
+                        return None
+                    has_older_pending_scan = _older_library_scan_is_unfinished(
+                        db, scan
+                    )
+                if has_older_pending_scan:
+                    raise self.retry(countdown=5)
             return function(self, scan_id, *args, **kwargs)
         finally:
             _release_traversal_lock(task_id)

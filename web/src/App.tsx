@@ -105,6 +105,25 @@ type WorkerState = {
   }[];
 };
 
+type WorkerQueueInventory = {
+  paused: boolean;
+  active_or_reserved_tasks: number;
+  clear_ready: boolean;
+  queues: {
+    queue: "traversal" | "processing" | "matching" | "video";
+    label: string;
+    pending: number;
+  }[];
+};
+
+type WorkerQueueClearResult = {
+  queue: WorkerQueueInventory["queues"][number]["queue"];
+  purged_messages: number;
+  interrupted_scans: number;
+  failed_items: number;
+  failed_photo_jobs: number;
+};
+
 type ReportBucket = {
   name: string;
   photos: number;
@@ -361,7 +380,8 @@ type InboxItem = {
     | "damaged"
     | "processing"
     | "matching"
-    | "match_failed";
+    | "match_failed"
+    | "interrupted";
   error: string | null;
   thumbnail_available: boolean;
   captured_at: string | null;
@@ -923,6 +943,14 @@ function App() {
     workers: [],
     recent_jobs: [],
   });
+  const [queueInventory, setQueueInventory] = useState<WorkerQueueInventory>({
+    paused: false,
+    active_or_reserved_tasks: 0,
+    clear_ready: false,
+    queues: [],
+  });
+  const [selectedQueue, setSelectedQueue] =
+    useState<WorkerQueueInventory["queues"][number]["queue"]>("traversal");
   const [report, setReport] = useState<LibraryReport | null>(null);
   const [sourceInventory, setSourceInventory] = useState<LibrarySourceInventory | null>(null);
   const [sourceFolder, setSourceFolder] = useState("");
@@ -987,7 +1015,15 @@ function App() {
       });
       if (checkTrashFiles) trashParams.set("check_files", "true");
       if (inboxFilterStatus) inboxParams.set("status", inboxFilterStatus);
-      const [photoResult, inboxResult, trashResult, scanResult, workerResult, libraryResult] = await Promise.all([
+      const [
+        photoResult,
+        inboxResult,
+        trashResult,
+        scanResult,
+        workerResult,
+        libraryResult,
+        queueResult,
+      ] = await Promise.all([
         loadPhotos || !photosLoaded.current
           ? api<Photo[]>(`/photos?${lastPhotoQuery.current}`)
           : Promise.resolve(null),
@@ -996,6 +1032,7 @@ function App() {
         api<Scan[]>("/scans"),
         api<WorkerState>("/workers"),
         api<LibraryState>("/library"),
+        api<WorkerQueueInventory>("/queues"),
       ]);
       if (photoResult !== null) {
         setPhotos(photoResult);
@@ -1039,6 +1076,7 @@ function App() {
       setScans(scanResult);
       setWorkers(workerResult);
       setLibrary(libraryResult);
+      setQueueInventory(queueResult);
       setNotice("");
     } catch (error) {
       setNotice(error instanceof Error ? error.message : "Could not load the catalog.");
@@ -1943,9 +1981,42 @@ function App() {
           method: "POST",
         }),
       );
+      await refresh(false);
       setNotice("");
     } catch (error) {
       setNotice(error instanceof Error ? error.message : "Could not update worker state.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function clearSelectedQueue() {
+    const queue = queueInventory.queues.find(
+      (item) => item.queue === selectedQueue,
+    );
+    if (!queue || queue.pending === 0 || !queueInventory.clear_ready) return;
+    if (!window.confirm(
+      `Clear ${queue.pending.toLocaleString()} queued task(s) from ${queue.label}? ` +
+      "Completed work and originals will be preserved. Affected unfinished work will need recovery or retry.",
+    )) {
+      return;
+    }
+
+    setBusy(true);
+    try {
+      const result = await api<WorkerQueueClearResult>("/queues/clear", {
+        method: "POST",
+        body: JSON.stringify({ queue: selectedQueue }),
+      });
+      await refresh(false);
+      setNotice(
+        `Cleared ${result.purged_messages.toLocaleString()} queued message(s); ` +
+        `${result.interrupted_scans.toLocaleString()} scan(s) were interrupted, ` +
+        `${result.failed_items.toLocaleString()} file/match task(s) and ` +
+        `${result.failed_photo_jobs.toLocaleString()} photo job(s) need recovery or retry.`,
+      );
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "Could not clear the selected queue.");
     } finally {
       setBusy(false);
     }
@@ -2270,6 +2341,55 @@ function App() {
             <div><strong>{workers.orphaned_processing_jobs}</strong><span>without active worker</span></div>
             <div><strong>{workers.recent_jobs.filter((job) => job.status === "failed").length}</strong><span>recent failures</span></div>
           </div>
+          <section className="activity-card">
+            <h3>Clear a queued worker queue</h3>
+            <p>
+              Clear one queue after pausing workers and waiting for active or reserved
+              tasks to finish. Completed catalog work and original files are preserved;
+              affected unfinished work will need recovery or retry.
+            </p>
+            <div className="queue-clear-controls">
+              <label className="field-label" htmlFor="queue-to-clear">Queue</label>
+              <select
+                id="queue-to-clear"
+                value={selectedQueue}
+                onChange={(event) => {
+                  const queue = queueInventory.queues.find(
+                    (item) => item.queue === event.target.value,
+                  );
+                  if (queue) setSelectedQueue(queue.queue);
+                }}
+              >
+                {queueInventory.queues.map((queue) => (
+                  <option key={queue.queue} value={queue.queue}>
+                    {queue.label} ({queue.pending.toLocaleString()} queued)
+                  </option>
+                ))}
+              </select>
+              <button
+                className="button quiet"
+                type="button"
+                disabled={
+                  busy ||
+                  !queueInventory.clear_ready ||
+                  !queueInventory.queues.find(
+                    (queue) => queue.queue === selectedQueue && queue.pending > 0,
+                  )
+                }
+                onClick={() => void clearSelectedQueue()}
+              >
+                Clear selected queue
+              </button>
+            </div>
+            {!queueInventory.paused ? (
+              <p className="muted-panel">Pause workers to enable queue cleanup.</p>
+            ) : queueInventory.active_or_reserved_tasks > 0 ? (
+              <p className="muted-panel">
+                Waiting for {queueInventory.active_or_reserved_tasks.toLocaleString()}
+                {" "}active or reserved task(s) to finish.
+              </p>
+            ) : null}
+          </section>
           <section className="activity-card">
             <h3>Recover interrupted photo jobs</h3>
             <p>
@@ -3474,6 +3594,7 @@ function App() {
                 progress was {scans[0].jobs_finished.toLocaleString()}/
                 {scans[0].jobs_total.toLocaleString()}.
               </p>
+              {scans[0].error && <p className="scan-error">{scans[0].error}</p>}
               <button className="button quiet" onClick={() => void recoverScan()} disabled={busy}>
                 Mark interrupted and restart
               </button>

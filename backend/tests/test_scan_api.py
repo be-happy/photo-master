@@ -12,6 +12,7 @@ from sqlalchemy.pool import StaticPool
 from app import main, tasks
 from app.db import Base
 from app.models import (
+    InboxItem,
     InboxScan,
     Photo,
     PhotoFingerprint,
@@ -37,6 +38,73 @@ def test_client(monkeypatch: pytest.MonkeyPatch):
     with TestClient(main.app) as client:
         yield client, test_session
     engine.dispose()
+
+
+@pytest.fixture
+def queue_services(monkeypatch: pytest.MonkeyPatch):
+    class FakeRedis:
+        def __init__(self) -> None:
+            self.values = {"workers:paused": "1"}
+
+        def get(self, key):
+            return self.values.get(key)
+
+        def set(self, key, value, ex=None):
+            self.values[key] = value
+            return True
+
+        def delete(self, key):
+            self.values.pop(key, None)
+
+        def scan_iter(self, pattern):
+            return [key for key in self.values if key.startswith(pattern.rstrip("*"))]
+
+        def hget(self, key, field):
+            return self.values.get(f"{key}:{field}", self.values.get(key))
+
+    class FakeBoundQueue:
+        def __init__(self, purge_count: int) -> None:
+            self.purge_count = purge_count
+
+        def purge(self):
+            return self.purge_count
+
+    class FakeQueue:
+        def __init__(self, purge_count: int) -> None:
+            self.purge_count = purge_count
+
+        def bind(self, _channel):
+            return FakeBoundQueue(self.purge_count)
+
+    class FakeConnection:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def channel(self):
+            return object()
+
+    fake_redis = FakeRedis()
+    monkeypatch.setattr(main, "control_redis", fake_redis)
+    monkeypatch.setattr(main, "_broker_queue_depth", lambda _queue: 7)
+    monkeypatch.setattr(
+        main,
+        "celery_app",
+        SimpleNamespace(
+            connection_for_write=lambda: FakeConnection(),
+            amqp=SimpleNamespace(
+                queues={
+                    "traversal": FakeQueue(2),
+                    "celery": FakeQueue(3),
+                    "matching": FakeQueue(4),
+                    "video": FakeQueue(5),
+                }
+            ),
+        ),
+    )
+    return fake_redis
 
 
 def test_confirm_empty_scan_marks_unseen_photo_missing(test_client) -> None:
@@ -66,6 +134,357 @@ def test_confirm_empty_scan_marks_unseen_photo_missing(test_client) -> None:
     assert response.json()["status"] == "completed"
     with test_session() as db:
         assert db.scalar(select(Photo).where(Photo.id == photo_id)).availability == "missing"
+
+
+def test_queue_inventory_reports_pause_and_pending_queue_depths(
+    test_client, queue_services
+) -> None:
+    client, _ = test_client
+
+    response = client.get("/api/queues")
+
+    assert response.status_code == 200
+    result = response.json()
+    assert result["paused"] is True
+    assert result["active_or_reserved_tasks"] == 0
+    assert result["clear_ready"] is True
+    assert [queue["queue"] for queue in result["queues"]] == [
+        "traversal",
+        "processing",
+        "matching",
+        "video",
+    ]
+    assert [queue["pending"] for queue in result["queues"]] == [7, 7, 7, 7]
+
+
+@pytest.mark.parametrize(
+    ("paused", "active_key", "expected_detail"),
+    [
+        (False, None, "Pause workers"),
+        (True, "workers:reserved:worker-a:task-1", "active or reserved"),
+        (True, "workers:active:worker-a:task-1", "active or reserved"),
+    ],
+)
+def test_queue_clear_requires_paused_and_drained_workers(
+    test_client, queue_services, paused, active_key, expected_detail
+) -> None:
+    client, _ = test_client
+    queue_services.values["workers:paused"] = "1" if paused else "0"
+    if active_key:
+        queue_services.values[f"{active_key}:task_id"] = "task-1"
+
+    response = client.post("/api/queues/clear", json={"queue": "processing"})
+
+    assert response.status_code == 409
+    assert expected_detail in response.json()["detail"]
+
+
+def test_clear_processing_queue_fails_pending_items_and_photo_jobs(
+    test_client, queue_services, monkeypatch
+) -> None:
+    client, test_session = test_client
+    monkeypatch.setattr(tasks, "SessionLocal", test_session)
+    with test_session() as db:
+        source = Source(root_path="/photos")
+        db.add(source)
+        db.flush()
+        scan = Scan(
+            source_id=source.id,
+            status="scanning",
+            traversal_complete=True,
+            items_total=1,
+            jobs_total=1,
+        )
+        db.add(scan)
+        db.flush()
+        item = ScanItem(
+            scan_type="library",
+            scan_id=scan.id,
+            item_kind="file",
+            relative_path="pending.jpg",
+            file_path="/photos/pending.jpg",
+            status="queued",
+        )
+        photo = Photo(
+            source_id=source.id,
+            file_path="/photos/photo.jpg",
+            file_name="photo.jpg",
+            processing_status="queued",
+        )
+        db.add_all([item, photo])
+        db.flush()
+        job = PhotoJob(scan_id=scan.id, photo_id=photo.id, status="queued")
+        db.add(job)
+        db.commit()
+        scan_id = scan.id
+        item_id = item.id
+        photo_id = photo.id
+        job_id = job.id
+
+    response = client.post("/api/queues/clear", json={"queue": "processing"})
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "queue": "processing",
+        "purged_messages": 3,
+        "interrupted_scans": 1,
+        "failed_items": 1,
+        "failed_photo_jobs": 1,
+    }
+    with test_session() as db:
+        assert db.get(ScanItem, item_id).status == "failed"
+        assert db.get(PhotoJob, job_id).status == "failed"
+        photo = db.get(Photo, photo_id)
+        assert photo.processing_status == "failed"
+        assert "cleared" in photo.processing_error
+        assert db.get(Scan, scan_id).status == "failed"
+
+
+def test_clear_traversal_queue_preserves_recovery_and_fails_descendants(
+    test_client, queue_services, monkeypatch, tmp_path
+) -> None:
+    client, test_session = test_client
+    monkeypatch.setattr(tasks, "SessionLocal", test_session)
+    with test_session() as db:
+        source = Source(root_path="/photos")
+        db.add(source)
+        db.flush()
+        scan = Scan(source_id=source.id, status="queued", scope_path="folder")
+        db.add(scan)
+        db.flush()
+        original_path = tmp_path / "folder" / "pending.jpg"
+        original_path.parent.mkdir()
+        original_path.write_bytes(b"keep original bytes")
+        item = ScanItem(
+            scan_type="library",
+            scan_id=scan.id,
+            item_kind="file",
+            relative_path="folder/pending.jpg",
+            file_path=str(original_path),
+            status="queued",
+        )
+        completed_item = ScanItem(
+            scan_type="library",
+            scan_id=scan.id,
+            item_kind="file",
+            relative_path="folder/completed.jpg",
+            file_path="/photos/folder/completed.jpg",
+            status="complete",
+        )
+        photo = Photo(
+            source_id=source.id,
+            file_path="/photos/folder/processed.jpg",
+            file_name="processed.jpg",
+            processing_status="queued",
+        )
+        completed_photo = Photo(
+            source_id=source.id,
+            file_path="/photos/folder/completed.jpg",
+            file_name="completed.jpg",
+            processing_status="complete",
+        )
+        db.add_all([item, completed_item, photo, completed_photo])
+        db.flush()
+        job = PhotoJob(scan_id=scan.id, photo_id=photo.id, status="queued")
+        completed_job = PhotoJob(
+            scan_id=scan.id, photo_id=completed_photo.id, status="complete"
+        )
+        db.add_all([job, completed_job])
+        db.commit()
+        scan_id = scan.id
+        item_id = item.id
+        completed_item_id = completed_item.id
+        photo_id = photo.id
+        job_id = job.id
+        completed_job_id = completed_job.id
+    marker = main._queued_library_scan_key(scan_id)
+    queue_services.values[marker] = "123"
+
+    response = client.post("/api/queues/clear", json={"queue": "traversal"})
+
+    assert response.status_code == 200
+    assert response.json()["interrupted_scans"] == 1
+    assert response.json()["failed_items"] == 1
+    assert response.json()["failed_photo_jobs"] == 1
+    assert marker not in queue_services.values
+    with test_session() as db:
+        scan = db.get(Scan, scan_id)
+        assert scan.status == "failed"
+        assert "interrupted" in scan.error
+        assert db.get(ScanItem, item_id).status == "failed"
+        assert db.get(ScanItem, completed_item_id).status == "complete"
+        assert db.get(PhotoJob, job_id).status == "failed"
+        assert db.get(PhotoJob, completed_job_id).status == "complete"
+        assert db.get(Photo, photo_id).processing_status == "failed"
+    assert original_path.read_bytes() == b"keep original bytes"
+    assert client.get("/api/scans").json()[0]["recovery_available"] is True
+
+    monkeypatch.setattr(
+        main.scan_library,
+        "apply_async",
+        lambda args, task_id: None,
+    )
+    recovery = client.post(f"/api/scans/{scan_id}/recover")
+
+    assert recovery.status_code == 202
+    assert recovery.json()["scope_path"] == "folder"
+    with test_session() as db:
+        assert db.get(Scan, scan_id).status == "failed"
+
+
+def test_cleared_inbox_traversal_can_be_recovered(
+    test_client, queue_services, monkeypatch
+) -> None:
+    client, test_session = test_client
+    monkeypatch.setattr(tasks, "SessionLocal", test_session)
+    with test_session() as db:
+        scan = InboxScan(status="queued")
+        db.add(scan)
+        db.flush()
+        inbox_item = InboxItem(
+            scan_id=scan.id,
+            relative_path="pending.jpg",
+            file_name="pending.jpg",
+            status="processing",
+        )
+        scan_item = ScanItem(
+            scan_type="inbox",
+            scan_id=scan.id,
+            item_kind="file",
+            relative_path="pending.jpg",
+            file_path="/inbox/pending.jpg",
+            status="queued",
+        )
+        db.add_all([inbox_item, scan_item])
+        db.commit()
+        scan_id = scan.id
+        item_id = inbox_item.id
+
+    response = client.post("/api/queues/clear", json={"queue": "traversal"})
+
+    assert response.status_code == 200
+    with test_session() as db:
+        assert db.get(InboxItem, item_id).status == "interrupted"
+        assert db.get(InboxScan, scan_id).status == "failed"
+        assert main._inbox_scan_result(db, db.get(InboxScan, scan_id)).recovery_available
+
+    enqueued = []
+    monkeypatch.setattr(
+        main.scan_inbox,
+        "apply_async",
+        lambda args: enqueued.append(args),
+    )
+    recovery = client.post(f"/api/inbox/scans/{scan_id}/recover")
+
+    assert recovery.status_code == 202
+    assert recovery.json()["id"] != str(scan_id)
+    assert enqueued == [[recovery.json()["id"]]]
+    with test_session() as db:
+        assert db.get(InboxScan, scan_id).status == "failed"
+
+
+def test_clear_matching_queue_returns_inbox_item_to_unmatched(
+    test_client, queue_services, monkeypatch
+) -> None:
+    client, test_session = test_client
+    monkeypatch.setattr(tasks, "SessionLocal", test_session)
+    with test_session() as db:
+        scan = InboxScan(
+            status="scanning",
+            traversal_complete=True,
+            items_total=1,
+        )
+        db.add(scan)
+        db.flush()
+        inbox_item = InboxItem(
+            scan_id=scan.id,
+            relative_path="copy.jpg",
+            file_name="copy.jpg",
+            status="matching",
+        )
+        db.add(inbox_item)
+        db.flush()
+        scan_item = ScanItem(
+            scan_type="inbox",
+            scan_id=scan.id,
+            item_kind="match",
+            relative_path="copy.jpg",
+            file_path="/inbox/copy.jpg",
+            status="queued",
+        )
+        db.add(scan_item)
+        db.commit()
+        item_id = inbox_item.id
+
+    response = client.post("/api/queues/clear", json={"queue": "matching"})
+
+    assert response.status_code == 200
+    assert response.json()["failed_items"] == 1
+    with test_session() as db:
+        inbox_item = db.get(InboxItem, item_id)
+        assert inbox_item.status == "unmatched"
+        assert "matching" in inbox_item.error
+
+
+def test_clear_video_queue_interrupts_analysis_and_fails_video_job(
+    test_client, queue_services, monkeypatch
+) -> None:
+    client, test_session = test_client
+    monkeypatch.setattr(tasks, "SessionLocal", test_session)
+    with test_session() as db:
+        scan = InboxScan(
+            status="scanning",
+            traversal_complete=True,
+            items_total=1,
+        )
+        db.add(scan)
+        db.flush()
+        inbox_item = InboxItem(
+            scan_id=scan.id,
+            relative_path="clip.mp4",
+            file_name="clip.mp4",
+            status="processing",
+            is_video=True,
+        )
+        source = Source(root_path="/photos")
+        db.add_all([inbox_item, source])
+        db.flush()
+        library_scan = Scan(source_id=source.id, status="scanning")
+        db.add(library_scan)
+        db.flush()
+        item = ScanItem(
+            scan_type="inbox",
+            scan_id=scan.id,
+            item_kind="file",
+            relative_path="clip.mp4",
+            file_path="/inbox/clip.mp4",
+            status="queued",
+        )
+        photo = Photo(
+            source_id=source.id,
+            file_path="/photos/clip.mp4",
+            file_name="clip.mp4",
+            is_video=True,
+            processing_status="queued",
+        )
+        db.add_all([item, photo])
+        db.flush()
+        job = PhotoJob(scan_id=library_scan.id, photo_id=photo.id, status="queued")
+        db.add(job)
+        db.commit()
+        inbox_item_id = inbox_item.id
+        job_id = job.id
+        photo_id = photo.id
+
+    response = client.post("/api/queues/clear", json={"queue": "video"})
+
+    assert response.status_code == 200
+    assert response.json()["failed_items"] == 1
+    assert response.json()["failed_photo_jobs"] == 1
+    with test_session() as db:
+        assert db.get(InboxItem, inbox_item_id).status == "interrupted"
+        assert db.get(PhotoJob, job_id).status == "failed"
+        assert db.get(Photo, photo_id).processing_status == "failed"
 
 
 def test_api_startup_migrates_flat_library_preview_and_keeps_thumbnail_url(
