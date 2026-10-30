@@ -949,8 +949,6 @@ function App() {
     clear_ready: false,
     queues: [],
   });
-  const [selectedQueue, setSelectedQueue] =
-    useState<WorkerQueueInventory["queues"][number]["queue"]>("traversal");
   const [report, setReport] = useState<LibraryReport | null>(null);
   const [sourceInventory, setSourceInventory] = useState<LibrarySourceInventory | null>(null);
   const [sourceFolder, setSourceFolder] = useState("");
@@ -1990,9 +1988,11 @@ function App() {
     }
   }
 
-  async function clearSelectedQueue() {
+  async function clearQueue(
+    queueName: WorkerQueueInventory["queues"][number]["queue"],
+  ) {
     const queue = queueInventory.queues.find(
-      (item) => item.queue === selectedQueue,
+      (item) => item.queue === queueName,
     );
     if (!queue || queue.pending === 0 || !queueInventory.clear_ready) return;
     if (!window.confirm(
@@ -2006,7 +2006,7 @@ function App() {
     try {
       const result = await api<WorkerQueueClearResult>("/queues/clear", {
         method: "POST",
-        body: JSON.stringify({ queue: selectedQueue }),
+        body: JSON.stringify({ queue: queueName }),
       });
       await refresh(false);
       setNotice(
@@ -2403,53 +2403,61 @@ function App() {
             )}
           </section>
           <section className="activity-card">
-            <h3>Clear a queued worker queue</h3>
+            <h3>Queue status</h3>
             <p>
-              Clear one queue after pausing workers and waiting for active or reserved
-              tasks to finish. Completed catalog work and original files are preserved;
-              affected unfinished work will need recovery or retry.
+              Pending task counts are shown for each worker queue. Pause workers and wait
+              for active or reserved tasks to drain before clearing. Completed catalog
+              work and original files are preserved.
             </p>
-            <div className="queue-clear-controls">
-              <label className="field-label" htmlFor="queue-to-clear">Queue</label>
-              <select
-                id="queue-to-clear"
-                value={selectedQueue}
-                onChange={(event) => {
-                  const queue = queueInventory.queues.find(
-                    (item) => item.queue === event.target.value,
-                  );
-                  if (queue) setSelectedQueue(queue.queue);
-                }}
-              >
-                {queueInventory.queues.map((queue) => (
-                  <option key={queue.queue} value={queue.queue}>
-                    {queue.label} ({queue.pending.toLocaleString()} queued)
-                  </option>
-                ))}
-              </select>
-              <button
-                className="button quiet"
-                type="button"
-                disabled={
-                  busy ||
-                  !queueInventory.clear_ready ||
-                  !queueInventory.queues.find(
-                    (queue) => queue.queue === selectedQueue && queue.pending > 0,
-                  )
-                }
-                onClick={() => void clearSelectedQueue()}
-              >
-                Clear selected queue
-              </button>
+            <div className="queue-status-grid">
+              {queueInventory.queues.map((queue) => {
+                const canClear = queue.pending > 0 && queueInventory.clear_ready;
+                const queueStatus = queue.pending === 0
+                  ? "Queue empty"
+                  : canClear
+                    ? "Ready to clear"
+                    : !queueInventory.paused
+                      ? "Workers running"
+                      : queueInventory.active_or_reserved_tasks > 0
+                        ? "Waiting for active tasks"
+                        : "Queue empty";
+                return (
+                  <article
+                    className="queue-status-card"
+                    key={queue.queue}
+                    aria-label={`${queue.label}: ${queue.pending.toLocaleString()} queued, ${queueStatus}`}
+                  >
+                    <div className="queue-status-heading">
+                      <strong>{queue.label}</strong>
+                      <span className={canClear ? "queue-ready" : ""}>{queueStatus}</span>
+                    </div>
+                    <p>
+                      <strong>{queue.pending.toLocaleString()}</strong>
+                      {" "}queued
+                    </p>
+                    {canClear ? (
+                      <button
+                        className="button quiet"
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void clearQueue(queue.queue)}
+                      >
+                        Clear queue
+                      </button>
+                    ) : queue.pending === 0 ? (
+                      <p className="queue-status-note">No queued tasks to clear.</p>
+                    ) : !queueInventory.paused ? (
+                      <p className="queue-status-note">Pause workers to enable clearing.</p>
+                    ) : queueInventory.active_or_reserved_tasks > 0 ? (
+                      <p className="queue-status-note">
+                        Waiting for {queueInventory.active_or_reserved_tasks.toLocaleString()}
+                        {" "}active or reserved task(s) to finish.
+                      </p>
+                    ) : null}
+                  </article>
+                );
+              })}
             </div>
-            {!queueInventory.paused ? (
-              <p className="muted-panel">Pause workers to enable queue cleanup.</p>
-            ) : queueInventory.active_or_reserved_tasks > 0 ? (
-              <p className="muted-panel">
-                Waiting for {queueInventory.active_or_reserved_tasks.toLocaleString()}
-                {" "}active or reserved task(s) to finish.
-              </p>
-            ) : null}
           </section>
           <section className="activity-card">
             <h3>Recover interrupted photo jobs</h3>

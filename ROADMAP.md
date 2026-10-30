@@ -53,6 +53,12 @@ This document tracks completed and planned work. Checked items are complete. See
   - Test independent scan submission and ordering, nested/overlapping scan reconciliation, interactions with whole-library and Inbox scans, queue selection/counts, pause and active/reserved-task guards, recovery after clearing each queue category, and preservation of completed work and originals. Update README and run backend/web tests and builds.
   - Validation: all 168 backend tests and all 4 web tests pass; the production web image builds.
 
+- [x] Show queue status cards with per-queue cleanup actions:
+  - Replace the queue selector with one status card for each traversal, processing, matching, and video queue, keeping each pending count visible.
+  - Show a Clear button on each non-empty queue card only when workers are paused and no active or reserved tasks remain. Otherwise explain the pause/drain requirement.
+  - Preserve the existing confirmation dialog, API guards, clear behavior, and recovery flow.
+  - Validation: all 4 web tests pass and the production web image builds.
+
 - [x] Extend Source status filters to selected-folder photos:
   - Keep the existing icon filters for the immediate subfolder list and add separate photo-status icon filters to the selected-folder contents, including leaf folders.
   - Apply the photo filters to catalog photos in the current folder, combining active photo filters with AND.
