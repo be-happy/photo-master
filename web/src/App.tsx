@@ -2293,7 +2293,7 @@ function App() {
       )}
 
       {activeView === "activity" ? (
-        <section className="catalog-page">
+        <section className="catalog-page activity-page">
           <div className="catalog-header">
             <div>
               <h2>Activity & workers</h2>
@@ -2303,7 +2303,7 @@ function App() {
               {workers.paused ? "Resume workers" : "Pause workers"}
             </button>
           </div>
-          <div className="activity-summary">
+          <div className="activity-summary activity-summary-panel">
             <div><strong>{workers.workers.filter((worker) => worker.online).length}</strong><span>workers online</span></div>
             <div className="activity-work-count">
               <span>Library scan work</span>
@@ -2341,68 +2341,7 @@ function App() {
             <div><strong>{workers.orphaned_processing_jobs}</strong><span>without active worker</span></div>
             <div><strong>{workers.recent_jobs.filter((job) => job.status === "failed").length}</strong><span>recent failures</span></div>
           </div>
-          <section className="activity-card">
-            <h3>Recent Library scans</h3>
-            <p>Folder scans appear here as soon as they are queued, including scans waiting for traversal.</p>
-            {scans.length === 0 ? (
-              <p className="muted-panel">No Library scans have been recorded yet.</p>
-            ) : (
-              <div className="scan-activity-list">
-                {scans.map((scan) => (
-                  <article
-                    className={`scan-activity-row ${scan.status === "failed" ? "failed" : ""}`}
-                    key={scan.id}
-                  >
-                    <div className="scan-activity-heading">
-                      <strong>{scan.scope_path || "Library root"}</strong>
-                      <span className={`job-status ${scan.status}`}>
-                        {scan.status.replaceAll("_", " ")}
-                      </span>
-                      <time>{new Date(scan.created_at).toLocaleString()}</time>
-                    </div>
-                    <p>
-                      {scan.task_state === "queued"
-                        ? "Queued for traversal; waiting for a worker or earlier scan."
-                        : scan.active_stage ?? (
-                          scan.status === "queued" || scan.status === "scanning"
-                            ? "Waiting for scan progress."
-                            : "Scan finished."
-                        )}
-                    </p>
-                    <p>
-                      {scan.items_finished.toLocaleString()}/{scan.items_total.toLocaleString()} file items ·{" "}
-                      {scan.jobs_finished.toLocaleString()}/{scan.jobs_total.toLocaleString()} photo jobs ·{" "}
-                      {scan.discovered_files.toLocaleString()} files discovered
-                    </p>
-                    {scan.current_path && <code>{scan.current_path}</code>}
-                    {scan.warning && <p>{scan.warning}</p>}
-                    {scan.error && <p className="scan-activity-error">{scan.error}</p>}
-                    {scan.recovery_available && (
-                      <button
-                        className="button quiet"
-                        type="button"
-                        disabled={busy}
-                        onClick={() => void recoverScan(scan.id)}
-                      >
-                        Restart interrupted scan
-                      </button>
-                    )}
-                    {scan.status === "confirm_empty" && (
-                      <button
-                        className="button quiet"
-                        type="button"
-                        disabled={busy}
-                        onClick={() => void confirmEmptyScan(scan.id)}
-                      >
-                        Confirm empty folder
-                      </button>
-                    )}
-                  </article>
-                ))}
-              </div>
-            )}
-          </section>
-          <section className="activity-card">
+          <section className="activity-card activity-queue-card">
             <h3>Queue status</h3>
             <div className="queue-status-grid">
               {queueInventory.queues.map((queue) => {
@@ -2457,7 +2396,7 @@ function App() {
               })}
             </div>
           </section>
-          <section className="activity-card">
+          <section className="activity-card activity-recovery-card">
             <h3>Recover interrupted photo jobs</h3>
             <p>
               {workers.orphaned_processing_jobs.toLocaleString()} jobs are marked processing
@@ -2475,11 +2414,12 @@ function App() {
               {recoveringPhotoJobs ? "Checking and queueing…" : "Recover incomplete jobs"}
             </button>
           </section>
-          <h3 className="section-title">Workers</h3>
-          {workers.workers.length === 0 ? (
-            <p className="muted-panel">No worker heartbeat has been received yet.</p>
-          ) : (
-            <div className="worker-grid">
+          <div className="activity-workers-panel">
+            <h3 className="section-title">Workers</h3>
+            {workers.workers.length === 0 ? (
+              <p className="muted-panel">No worker heartbeat has been received yet.</p>
+            ) : (
+              <div className="worker-grid">
               {workers.workers.map((worker) => (
                 <article className="worker-card" key={worker.name}>
                   <div className="worker-card-heading">
@@ -2551,25 +2491,91 @@ function App() {
                   )}
                 </article>
               ))}
-            </div>
-          )}
-          <h3 className="section-title">Recent processing jobs</h3>
-          {workers.recent_jobs.length === 0 ? (
-            <p className="muted-panel">No photo jobs have been recorded yet.</p>
-          ) : (
-            <div className="job-list">
-              {workers.recent_jobs.map((job) => (
-                <article className={`job-row ${job.status === "failed" ? "job-failed" : ""}`} key={job.id}>
-                  <div className="job-heading">
-                    <span className={`job-status ${job.status}`}>{job.status.replaceAll("_", " ")}</span>
-                    <time>{new Date(job.created_at).toLocaleString()}</time>
-                  </div>
-                  <code>{job.file_path}</code>
-                  {job.error && <p>{job.error}</p>}
-                </article>
-              ))}
-            </div>
-          )}
+              </div>
+            )}
+          </div>
+          <div className="activity-recent-grid">
+            <section className="activity-card activity-compact-panel">
+              <h3>Recent Library scans</h3>
+              <p>Folder scans appear here as soon as they are queued, including scans waiting for traversal.</p>
+              {scans.length === 0 ? (
+                <p className="muted-panel">No Library scans have been recorded yet.</p>
+              ) : (
+                <div className="scan-activity-list">
+                  {scans.map((scan) => (
+                    <article
+                      className={`scan-activity-row ${scan.status === "failed" ? "failed" : ""}`}
+                      key={scan.id}
+                    >
+                      <div className="scan-activity-heading">
+                        <strong>{scan.scope_path || "Library root"}</strong>
+                        <span className={`job-status ${scan.status}`}>
+                          {scan.status.replaceAll("_", " ")}
+                        </span>
+                        <time>{new Date(scan.created_at).toLocaleString()}</time>
+                      </div>
+                      <p>
+                        {scan.task_state === "queued"
+                          ? "Queued for traversal; waiting for a worker or earlier scan."
+                          : scan.active_stage ?? (
+                            scan.status === "queued" || scan.status === "scanning"
+                              ? "Waiting for scan progress."
+                              : "Scan finished."
+                          )}
+                      </p>
+                      <p>
+                        {scan.items_finished.toLocaleString()}/{scan.items_total.toLocaleString()} file items ·{" "}
+                        {scan.jobs_finished.toLocaleString()}/{scan.jobs_total.toLocaleString()} photo jobs ·{" "}
+                        {scan.discovered_files.toLocaleString()} files discovered
+                      </p>
+                      {scan.current_path && <code>{scan.current_path}</code>}
+                      {scan.warning && <p>{scan.warning}</p>}
+                      {scan.error && <p className="scan-activity-error">{scan.error}</p>}
+                      {scan.recovery_available && (
+                        <button
+                          className="button quiet"
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void recoverScan(scan.id)}
+                        >
+                          Restart interrupted scan
+                        </button>
+                      )}
+                      {scan.status === "confirm_empty" && (
+                        <button
+                          className="button quiet"
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void confirmEmptyScan(scan.id)}
+                        >
+                          Confirm empty folder
+                        </button>
+                      )}
+                    </article>
+                  ))}
+                </div>
+              )}
+            </section>
+            <section className="activity-card activity-compact-panel">
+              <h3>Recent processing jobs</h3>
+              {workers.recent_jobs.length === 0 ? (
+                <p className="muted-panel">No photo jobs have been recorded yet.</p>
+              ) : (
+                <div className="job-list">
+                  {workers.recent_jobs.map((job) => (
+                    <article className={`job-row ${job.status === "failed" ? "job-failed" : ""}`} key={job.id}>
+                      <div className="job-heading">
+                        <span className={`job-status ${job.status}`}>{job.status.replaceAll("_", " ")}</span>
+                        <time>{new Date(job.created_at).toLocaleString()}</time>
+                      </div>
+                      <code>{job.file_path}</code>
+                      {job.error && <p>{job.error}</p>}
+                    </article>
+                  ))}
+                </div>
+              )}
+            </section>
+          </div>
         </section>
       ) : activeView === "source" ? (
         <section className="catalog-page source-browser">

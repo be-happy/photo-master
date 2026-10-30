@@ -245,6 +245,20 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
 .activity-card h3, .report-card h3 { margin: 0 0 12px; font: 600 13px Manrope, sans-serif; }
 .activity-card p { margin: 8px 0; color: var(--muted); font-size: 10px; line-height: 1.5; }
 .activity-card .button { margin-top: 8px; }
+.activity-page { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-areas: "header header" "queue queue" "summary summary" "recovery recovery" "workers workers" "recent recent"; align-items: start; gap: 12px; }
+.activity-page > .catalog-header { grid-area: header; }
+.activity-page > .activity-queue-card { grid-area: queue; width: 100%; }
+.activity-page > .activity-summary-panel { grid-area: summary; width: 100%; }
+.activity-page > .activity-recovery-card { grid-area: recovery; width: 100%; }
+.activity-page > .activity-workers-panel { grid-area: workers; min-width: 0; }
+.activity-page > .activity-recent-grid { grid-area: recent; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: 12px; min-width: 0; }
+.activity-page .activity-compact-panel { min-width: 0; padding: 12px; }
+.activity-page .activity-compact-panel h3 { margin-bottom: 8px; }
+.activity-page .activity-compact-panel > p { margin: 5px 0; }
+.activity-page .activity-compact-panel .scan-activity-list,
+.activity-page .activity-compact-panel .job-list { gap: 5px; max-height: 430px; overflow: auto; }
+.activity-page .activity-compact-panel .scan-activity-row,
+.activity-page .activity-compact-panel .job-row { padding: 7px; }
 .queue-status-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 250px), 1fr)); gap: 6px; }
 .queue-status-card { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 10px; min-width: 0; padding: 7px 9px; border: 1px solid var(--line); border-radius: 5px; background: #191a17; color: #d1d4c9; font-size: 10px; }
 .queue-status-info { display: grid; min-width: 0; gap: 3px; }
@@ -423,6 +437,8 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
 }
 
 @media (max-width: 640px) {
+  .activity-page { grid-template-columns: minmax(0, 1fr); grid-template-areas: "header" "queue" "summary" "recovery" "workers" "recent"; }
+  .activity-page > .activity-recent-grid { grid-template-columns: minmax(0, 1fr); }
   .inbox-compare-content { padding: 19px 12px; }
   .catalog-header { align-items: flex-start; flex-direction: column; }
   .catalog-header-actions { width: 100%; align-items: flex-start; flex-direction: column; }
