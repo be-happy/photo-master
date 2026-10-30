@@ -2404,11 +2404,6 @@ function App() {
           </section>
           <section className="activity-card">
             <h3>Queue status</h3>
-            <p>
-              Pending task counts are shown for each worker queue. Pause workers and wait
-              for active or reserved tasks to drain before clearing. Completed catalog
-              work and original files are preserved.
-            </p>
             <div className="queue-status-grid">
               {queueInventory.queues.map((queue) => {
                 const canClear = queue.pending > 0 && queueInventory.clear_ready;
@@ -2427,13 +2422,15 @@ function App() {
                     key={queue.queue}
                     aria-label={`${queue.label}: ${queue.pending.toLocaleString()} queued, ${queueStatus}`}
                   >
-                    <div className="queue-status-heading">
+                    <div className="queue-status-info">
                       <strong>{queue.label}</strong>
-                      <span className={canClear ? "queue-ready" : ""}>{queueStatus}</span>
+                      <span className={canClear ? "queue-ready" : ""}>
+                        {canClear ? "Ready to clear" : queueStatus}
+                      </span>
                     </div>
                     <p className="queue-status-count">
                       <strong>{queue.pending.toLocaleString()}</strong>
-                      {" "}queued
+                      <span>queued</span>
                     </p>
                     {canClear ? (
                       <button
@@ -2442,7 +2439,7 @@ function App() {
                         disabled={busy}
                         onClick={() => void clearQueue(queue.queue)}
                       >
-                        Clear queue
+                        Clear
                       </button>
                     ) : queue.pending === 0 ? (
                       <p className="queue-status-note">No queued tasks to clear.</p>
@@ -2450,8 +2447,7 @@ function App() {
                       <p className="queue-status-note">Pause workers to enable clearing.</p>
                     ) : queueInventory.active_or_reserved_tasks > 0 ? (
                       <p className="queue-status-note">
-                        Waiting for {queueInventory.active_or_reserved_tasks.toLocaleString()}
-                        {" "}active or reserved task(s) to finish.
+                        Waiting for {queueInventory.active_or_reserved_tasks.toLocaleString()} active/reserved.
                       </p>
                     ) : (
                       <p className="queue-status-note">No queued tasks to clear.</p>

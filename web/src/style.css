@@ -245,16 +245,16 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
 .activity-card h3, .report-card h3 { margin: 0 0 12px; font: 600 13px Manrope, sans-serif; }
 .activity-card p { margin: 8px 0; color: var(--muted); font-size: 10px; line-height: 1.5; }
 .activity-card .button { margin-top: 8px; }
-.queue-status-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr)); gap: 6px; }
-.queue-status-card { display: grid; min-width: 0; gap: 6px; padding: 8px; border: 1px solid var(--line); border-radius: 5px; background: #191a17; color: #d1d4c9; font-size: 10px; }
-.queue-status-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 6px; }
-.queue-status-heading > strong { min-width: 0; font-weight: 500; overflow-wrap: anywhere; }
-.queue-status-heading > span { flex: 0 0 auto; color: var(--muted); text-align: right; font-size: 9px; }
-.queue-status-heading > .queue-ready { color: var(--accent); }
-.queue-status-card > .queue-status-count { display: flex; align-items: baseline; gap: 4px; margin: 0; color: var(--muted); }
+.queue-status-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 250px), 1fr)); gap: 6px; }
+.queue-status-card { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 10px; min-width: 0; padding: 7px 9px; border: 1px solid var(--line); border-radius: 5px; background: #191a17; color: #d1d4c9; font-size: 10px; }
+.queue-status-info { display: grid; min-width: 0; gap: 3px; }
+.queue-status-info > strong { min-width: 0; font-weight: 500; overflow-wrap: anywhere; }
+.queue-status-info > span { color: var(--muted); font-size: 9px; }
+.queue-status-info > .queue-ready { color: var(--accent); }
+.queue-status-card > .queue-status-count { display: flex; align-items: baseline; gap: 4px; margin: 0; color: var(--muted); white-space: nowrap; }
 .queue-status-card > .queue-status-count strong { color: var(--text); font-size: 16px; }
-.queue-status-card > .queue-status-note { margin: 0; font-size: 9px; line-height: 1.4; }
-.queue-status-card .button { justify-self: start; margin-top: 0; padding: 5px 8px; font-size: 9px; }
+.queue-status-card > .queue-status-note { grid-column: 3; margin: 0; max-width: 120px; font-size: 9px; line-height: 1.35; text-align: right; }
+.queue-status-card .button { justify-self: end; margin-top: 0; padding: 5px 8px; font-size: 9px; }
 .scan-activity-list { display: grid; gap: 8px; }
 .scan-activity-row { min-width: 0; padding: 10px; border: 1px solid var(--line); border-radius: 5px; background: #191a17; color: #d1d4c9; font-size: 10px; }
 .scan-activity-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
