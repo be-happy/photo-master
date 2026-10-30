@@ -698,7 +698,7 @@ def _trash_contains_files(trash_root: Path) -> bool:
                 for entry in entries:
                     if entry.is_dir(follow_symlinks=False):
                         pending_directories.append(Path(entry.path))
-                    else:
+                    elif entry.name != ".DS_Store":
                         return True
         except OSError as error:
             raise HTTPException(

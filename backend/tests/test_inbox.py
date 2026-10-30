@@ -1265,6 +1265,10 @@ def test_inbox_scan_clears_previous_records_when_trash_is_empty(
     inbox_client, monkeypatch
 ) -> None:
     client, test_session, photo_root, inbox_root = inbox_client
+    trash_root = main.settings.trash_root
+    trash_root.mkdir(parents=True, exist_ok=True)
+    trash_metadata = trash_root / ".DS_Store"
+    trash_metadata.write_bytes(b"macOS metadata")
     incoming = inbox_root / "trip" / "copy.jpg"
     incoming.parent.mkdir()
     _visual_fixture().save(incoming, format="JPEG", quality=90)
@@ -1316,6 +1320,7 @@ def test_inbox_scan_clears_previous_records_when_trash_is_empty(
 
     assert response.status_code == 202
     assert incoming.read_bytes() == original_bytes
+    assert trash_metadata.read_bytes() == b"macOS metadata"
     assert not old_preview.exists()
     inbox_response = client.get("/api/inbox")
     assert inbox_response.status_code == 200
