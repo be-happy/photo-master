@@ -278,19 +278,20 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
 .scan-activity-row code { display: block; margin-top: 7px; color: #d1d4c9; line-height: 1.5; overflow-wrap: anywhere; white-space: pre-wrap; }
 .scan-activity-row .scan-activity-error { color: #f0aa91; }
 .scan-activity-row .button { margin-top: 8px; }
-.worker-grid, .job-list { display: grid; gap: 8px; }
-.worker-card, .job-row { min-width: 0; padding: 10px; border: 1px solid var(--line); border-radius: 5px; background: #191a17; color: #d1d4c9; font-size: 10px; }
-.worker-card-heading { display: flex; align-items: center; gap: 8px; }
+.worker-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); gap: 6px; }
+.job-list { display: grid; gap: 8px; }
+.worker-card, .job-row { min-width: 0; padding: 7px 8px; border: 1px solid var(--line); border-radius: 5px; background: #191a17; color: #d1d4c9; font-size: 9px; }
+.worker-card-heading { display: flex; align-items: center; gap: 6px; }
 .worker-card-heading strong { overflow-wrap: anywhere; font-weight: 500; }
 .worker-card .status-dot.offline { background: #f0aa91; box-shadow: none; }
 .worker-online, .job-status { margin-left: auto; color: var(--accent); text-transform: capitalize; }
 .worker-offline, .job-status.failed { margin-left: auto; color: #f0aa91; }
 .worker-stale-label { color: #f0aa91 !important; }
 .worker-activity-label { color: #d1d4c9 !important; }
-.worker-card p { margin: 8px 0 0; color: var(--muted); }
-.worker-task + .worker-task { margin-top: 9px; padding-top: 9px; border-top: 1px solid var(--line); }
-.worker-card code, .job-row code { display: block; margin-top: 7px; color: #d1d4c9; line-height: 1.5; overflow-wrap: anywhere; white-space: pre-wrap; }
-.section-title { margin: 20px 0 10px; font: 600 13px Manrope, sans-serif; }
+.worker-card p { margin: 4px 0 0; color: var(--muted); line-height: 1.4; }
+.worker-task + .worker-task { margin-top: 5px; padding-top: 5px; border-top: 1px solid var(--line); }
+.worker-card code, .job-row code { display: block; margin-top: 4px; color: #d1d4c9; line-height: 1.4; overflow-wrap: anywhere; white-space: pre-wrap; }
+.activity-workers-panel .section-title { margin: 12px 0 7px; font: 600 13px Manrope, sans-serif; }
 .job-row { display: grid; grid-template-columns: minmax(0, 2fr) minmax(70px, .6fr); align-items: start; gap: 5px 12px; }
 .job-heading { display: flex; align-items: center; gap: 10px; }
 .job-heading time { margin-left: auto; color: var(--muted); }
