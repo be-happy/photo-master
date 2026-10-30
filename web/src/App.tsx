@@ -2431,7 +2431,7 @@ function App() {
                       <strong>{queue.label}</strong>
                       <span className={canClear ? "queue-ready" : ""}>{queueStatus}</span>
                     </div>
-                    <p>
+                    <p className="queue-status-count">
                       <strong>{queue.pending.toLocaleString()}</strong>
                       {" "}queued
                     </p>
@@ -2453,7 +2453,9 @@ function App() {
                         Waiting for {queueInventory.active_or_reserved_tasks.toLocaleString()}
                         {" "}active or reserved task(s) to finish.
                       </p>
-                    ) : null}
+                    ) : (
+                      <p className="queue-status-note">No queued tasks to clear.</p>
+                    )}
                   </article>
                 );
               })}
