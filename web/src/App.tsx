@@ -2342,6 +2342,67 @@ function App() {
             <div><strong>{workers.recent_jobs.filter((job) => job.status === "failed").length}</strong><span>recent failures</span></div>
           </div>
           <section className="activity-card">
+            <h3>Recent Library scans</h3>
+            <p>Folder scans appear here as soon as they are queued, including scans waiting for traversal.</p>
+            {scans.length === 0 ? (
+              <p className="muted-panel">No Library scans have been recorded yet.</p>
+            ) : (
+              <div className="scan-activity-list">
+                {scans.map((scan) => (
+                  <article
+                    className={`scan-activity-row ${scan.status === "failed" ? "failed" : ""}`}
+                    key={scan.id}
+                  >
+                    <div className="scan-activity-heading">
+                      <strong>{scan.scope_path || "Library root"}</strong>
+                      <span className={`job-status ${scan.status}`}>
+                        {scan.status.replaceAll("_", " ")}
+                      </span>
+                      <time>{new Date(scan.created_at).toLocaleString()}</time>
+                    </div>
+                    <p>
+                      {scan.task_state === "queued"
+                        ? "Queued for traversal; waiting for a worker or earlier scan."
+                        : scan.active_stage ?? (
+                          scan.status === "queued" || scan.status === "scanning"
+                            ? "Waiting for scan progress."
+                            : "Scan finished."
+                        )}
+                    </p>
+                    <p>
+                      {scan.items_finished.toLocaleString()}/{scan.items_total.toLocaleString()} file items ·{" "}
+                      {scan.jobs_finished.toLocaleString()}/{scan.jobs_total.toLocaleString()} photo jobs ·{" "}
+                      {scan.discovered_files.toLocaleString()} files discovered
+                    </p>
+                    {scan.current_path && <code>{scan.current_path}</code>}
+                    {scan.warning && <p>{scan.warning}</p>}
+                    {scan.error && <p className="scan-activity-error">{scan.error}</p>}
+                    {scan.recovery_available && (
+                      <button
+                        className="button quiet"
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void recoverScan(scan.id)}
+                      >
+                        Restart interrupted scan
+                      </button>
+                    )}
+                    {scan.status === "confirm_empty" && (
+                      <button
+                        className="button quiet"
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void confirmEmptyScan(scan.id)}
+                      >
+                        Confirm empty folder
+                      </button>
+                    )}
+                  </article>
+                ))}
+              </div>
+            )}
+          </section>
+          <section className="activity-card">
             <h3>Clear a queued worker queue</h3>
             <p>
               Clear one queue after pausing workers and waiting for active or reserved
