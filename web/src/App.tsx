@@ -2299,9 +2299,22 @@ function App() {
               <h2>Activity & workers</h2>
               <p>Worker heartbeats, active work, queue and recent photo-processing outcomes.</p>
             </div>
-            <button className="button quiet" onClick={toggleWorkers} disabled={busy}>
-              {workers.paused ? "Resume workers" : "Pause workers"}
-            </button>
+            <div className="activity-header-actions">
+              <button
+                className="button quiet"
+                type="button"
+                disabled={recoveringPhotoJobs || workers.orphaned_processing_jobs === 0}
+                aria-busy={recoveringPhotoJobs}
+                onClick={() => void recoverProcessingJobs()}
+              >
+                {recoveringPhotoJobs ? "Recovering…" : "Recover photo jobs"}
+                {workers.orphaned_processing_jobs > 0 &&
+                  ` (${workers.orphaned_processing_jobs.toLocaleString()})`}
+              </button>
+              <button className="button quiet" onClick={toggleWorkers} disabled={busy}>
+                {workers.paused ? "Resume workers" : "Pause workers"}
+              </button>
+            </div>
           </div>
           <div className="activity-summary activity-summary-panel">
             <div><strong>{workers.workers.filter((worker) => worker.online).length}</strong><span>workers online</span></div>
@@ -2395,24 +2408,6 @@ function App() {
                 );
               })}
             </div>
-          </section>
-          <section className="activity-card activity-recovery-card">
-            <h3>Recover interrupted photo jobs</h3>
-            <p>
-              {workers.orphaned_processing_jobs.toLocaleString()} jobs are marked processing
-              without a live worker. Verified previews and fingerprints are reused; other
-              readable originals are queued for recovery.
-            </p>
-            <p>Jobs whose originals are unavailable remain unchanged until the library is accessible.</p>
-            <button
-              className="button quiet"
-              type="button"
-              disabled={recoveringPhotoJobs || workers.orphaned_processing_jobs === 0}
-              aria-busy={recoveringPhotoJobs}
-              onClick={() => void recoverProcessingJobs()}
-            >
-              {recoveringPhotoJobs ? "Checking and queueing…" : "Recover incomplete jobs"}
-            </button>
           </section>
           <div className="activity-workers-panel">
             <h3 className="section-title">Workers</h3>
