@@ -35,9 +35,9 @@ This document tracks completed and planned work. Checked items are complete. See
   - Do not clear Inbox records while a trash/restore action is in progress or while any restorable Trash item remains.
   - Add regression coverage for blocking scans with non-empty Trash, preserving files and records while blocked, clearing prior Inbox state only after Trash is empty, and successfully processing files at previously used paths. Update the Inbox UI/API messaging and README, then run focused backend tests and the web build.
   - Validation: all 64 Inbox backend tests and all 4 web tests pass; the production web image builds successfully.
-- [x] Add paginated Trash browsing and defer per-file checks until restore:
+- [x] Add paginated Trash browsing and validate recorded files when opening:
   - Return a paginated Trash response with items, total count, offset, and limit; show 100 items per page with a result range and Previous/Next controls.
-  - Trust recorded Trash actions when listing pages rather than checking each recorded file's existence; validate the requested file with existing path-safety checks only when the user requests restore.
+  - Trust recorded Trash actions during background polling; when opening the Trash view, check recorded file paths and remove stale action records. Validate the requested file with existing path-safety checks again when the user requests restore.
   - If a restore request finds its recorded file is missing or is no longer a regular file, report the failure explicitly and remove that stale Trash action record without moving or deleting any files.
   - When the configured Trash contains no files at any depth, remove all stale `trashed` and `removed` action records and their associated Inbox items, matches, and managed previews. Never clear records during an active move or restore.
   - Use the same empty-Trash detection for the Inbox-scan guard without per-action file checks; continue blocking scans when Trash contains files and preserve all files and records while blocked.

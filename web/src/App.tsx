@@ -972,7 +972,10 @@ function App() {
       : inbox.scan.total_items
     : 0;
 
-  const refresh = useCallback(async (loadPhotos = true) => {
+  const refresh = useCallback(async (
+    loadPhotos = true,
+    checkTrashFiles = false,
+  ) => {
     try {
       const inboxParams = new URLSearchParams({
         limit: String(INBOX_PAGE_SIZE),
@@ -982,6 +985,7 @@ function App() {
         limit: String(TRASH_PAGE_SIZE),
         offset: String(trashOffset),
       });
+      if (checkTrashFiles) trashParams.set("check_files", "true");
       if (inboxFilterStatus) inboxParams.set("status", inboxFilterStatus);
       const [photoResult, inboxResult, trashResult, scanResult, workerResult, libraryResult] = await Promise.all([
         loadPhotos || !photosLoaded.current
@@ -2010,7 +2014,10 @@ function App() {
             </button>
             <button
               className={`button quiet view-tab ${activeView === "trash" ? "active" : ""}`}
-              onClick={() => setActiveView("trash")}
+              onClick={() => {
+                setActiveView("trash");
+                void refresh(false, true);
+              }}
             >
               Trash
               {trashTotal ? <span className="nav-count">{trashTotal}</span> : null}

@@ -2240,10 +2240,38 @@ def move_damaged_inbox_items_to_trash() -> DamagedTrashResult:
 def list_trash(
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
+    check_files: bool = Query(default=False),
 ) -> TrashInventory:
     with SessionLocal() as db:
         trash_root = _resolve_directory(settings.trash_root, "Trash")
         _cleanup_empty_trash_records(db, trash_root)
+        if check_files:
+            active_action = db.scalar(
+                select(InboxFileAction.id)
+                .where(InboxFileAction.status.in_(("moving", "restoring")))
+                .limit(1)
+            )
+            if active_action is None:
+                actions = db.scalars(
+                    select(InboxFileAction).where(
+                        InboxFileAction.status == "trashed"
+                    )
+                ).all()
+                stale_action_ids = [
+                    action.id
+                    for action in actions
+                    if not _regular_file_exists(
+                        trash_root, _trash_relative_path(action), "Trash"
+                    )
+                ]
+                if stale_action_ids:
+                    db.execute(
+                        delete(InboxFileAction).where(
+                            InboxFileAction.id.in_(stale_action_ids)
+                        )
+                    )
+                    db.commit()
+                _cleanup_empty_trash_records(db, trash_root)
         total = db.scalar(
             select(func.count())
             .select_from(InboxFileAction)

@@ -3458,7 +3458,7 @@ def test_trash_refresh_preserves_records_during_active_file_action(
         trashed_action_id = trashed_action.id
         active_action_id = active_action.id
 
-    response = client.get("/api/trash")
+    response = client.get("/api/trash?check_files=true")
 
     assert response.status_code == 200
     assert [
@@ -3771,6 +3771,66 @@ def test_restore_removes_only_the_requested_stale_action_when_trash_has_files(
         assert db.get(InboxFileAction, missing_action_id) is None
         assert db.get(InboxItem, missing_item_id) is not None
         assert db.get(InboxFileAction, existing_action_id) is not None
+    assert existing_file.read_bytes() == b"still in Trash"
+
+
+def test_trash_check_on_open_removes_only_missing_file_records(inbox_client) -> None:
+    client, test_session, _, _ = inbox_client
+    trash_root = main.settings.trash_root
+    existing_file = trash_root / "still-here.jpg"
+    existing_file.parent.mkdir(parents=True)
+    existing_file.write_bytes(b"still in Trash")
+    with test_session() as db:
+        scan = InboxScan(status="completed")
+        db.add(scan)
+        db.flush()
+        missing_item = InboxItem(
+            scan_id=scan.id,
+            relative_path="missing.jpg",
+            file_name="missing.jpg",
+            status="exact_duplicate",
+        )
+        existing_item = InboxItem(
+            scan_id=scan.id,
+            relative_path="still-here.jpg",
+            file_name="still-here.jpg",
+            status="exact_duplicate",
+        )
+        db.add_all([missing_item, existing_item])
+        db.flush()
+        missing_action = InboxFileAction(
+            inbox_item_id=missing_item.id,
+            relative_path="missing.jpg",
+            status="trashed",
+        )
+        existing_action = InboxFileAction(
+            inbox_item_id=existing_item.id,
+            relative_path="still-here.jpg",
+            status="trashed",
+        )
+        db.add_all([missing_action, existing_action])
+        db.commit()
+        missing_item_id = missing_item.id
+        missing_action_id = missing_action.id
+        existing_item_id = existing_item.id
+        existing_action_id = existing_action.id
+
+    unchecked = client.get("/api/trash")
+    assert unchecked.status_code == 200
+    assert unchecked.json()["total"] == 2
+
+    checked = client.get("/api/trash?check_files=true")
+
+    assert checked.status_code == 200
+    assert checked.json()["total"] == 1
+    assert [item["action_id"] for item in checked.json()["items"]] == [
+        str(existing_action_id)
+    ]
+    with test_session() as db:
+        assert db.get(InboxFileAction, missing_action_id) is None
+        assert db.get(InboxItem, missing_item_id) is not None
+        assert db.get(InboxFileAction, existing_action_id) is not None
+        assert db.get(InboxItem, existing_item_id) is not None
     assert existing_file.read_bytes() == b"still in Trash"
 
 
