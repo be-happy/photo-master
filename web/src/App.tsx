@@ -2371,7 +2371,7 @@ function App() {
               })}
             </div>
           </section>
-          <div className="activity-workers-panel">
+          <section className="activity-card activity-workers-panel">
             <h3 className="section-title">Workers</h3>
             {workers.workers.length === 0 ? (
               <p className="muted-panel">No worker heartbeat has been received yet.</p>
@@ -2450,7 +2450,7 @@ function App() {
               ))}
               </div>
             )}
-          </div>
+          </section>
           <div className="activity-recent-grid">
             <section className="activity-card activity-compact-panel">
               <h3>Recent Library scans</h3>
