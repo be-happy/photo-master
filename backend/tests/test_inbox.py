@@ -1850,6 +1850,8 @@ def test_worker_queues_reserve_matching_and_prioritize_traversal(
                 [tasks.MATCHING_QUEUE]
             ),
             tasks._worker_role_key("video@worker"): "video",
+            tasks._worker_role_key("traversal@worker"): "traversal",
+            tasks._worker_role_key("matching@worker"): "matching",
         }
 
         def get(self, key):
@@ -1883,6 +1885,12 @@ def test_worker_queues_reserve_matching_and_prioritize_traversal(
     )
     assert tasks.worker_queues_for_hostname("video@worker") == (
         tasks.VIDEO_QUEUE,
+    )
+    assert tasks.worker_queues_for_hostname("traversal@worker") == (
+        tasks.TRAVERSAL_QUEUE,
+    )
+    assert tasks.worker_queues_for_hostname("matching@worker") == (
+        tasks.MATCHING_QUEUE,
     )
     assert tasks.celery_app.conf.broker_transport_options == {
         "priority_steps": [0, 1, 5, 9],

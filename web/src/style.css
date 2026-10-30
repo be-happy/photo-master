@@ -243,6 +243,9 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
 .activity-summary .activity-work-count > p strong { display: inline; margin: 0; font-size: 15px; }
 .activity-card, .report-card { min-width: 0; padding: 16px; border: 1px solid var(--line); border-radius: 7px; background: #20211e; }
 .activity-card h3, .report-card h3 { margin: 0 0 12px; font: 600 13px Manrope, sans-serif; }
+.queue-status-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.queue-status-heading h3 { margin-bottom: 12px; }
+.queue-status-heading > span { color: var(--muted); font-size: 9px; white-space: nowrap; }
 .activity-card p { margin: 8px 0; color: var(--muted); font-size: 10px; line-height: 1.5; }
 .activity-card .button { margin-top: 8px; }
 .activity-page { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-areas: "header header" "queue queue" "summary summary" "workers workers" "recent recent"; align-items: start; gap: 12px; }
@@ -260,7 +263,7 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
 .activity-page .activity-compact-panel .scan-activity-row,
 .activity-page .activity-compact-panel .job-row { padding: 7px; }
 .queue-status-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 250px), 1fr)); gap: 6px; }
-.queue-status-card { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 10px; min-width: 0; padding: 7px 9px; border: 1px solid var(--line); border-radius: 5px; background: #191a17; color: #d1d4c9; font-size: 10px; }
+.queue-status-card { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 7px 10px; min-width: 0; padding: 7px 9px; border: 1px solid var(--line); border-radius: 5px; background: #191a17; color: #d1d4c9; font-size: 10px; }
 .queue-status-info { display: grid; min-width: 0; gap: 3px; }
 .queue-status-info > strong { min-width: 0; font-weight: 500; overflow-wrap: anywhere; }
 .queue-status-info > span { color: var(--muted); font-size: 9px; }
@@ -269,6 +272,12 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
 .queue-status-card > .queue-status-count strong { color: var(--text); font-size: 16px; }
 .queue-status-card > .queue-status-note { grid-column: 3; margin: 0; max-width: 120px; font-size: 9px; line-height: 1.35; text-align: right; }
 .queue-status-card .button { justify-self: end; margin-top: 0; padding: 5px 8px; font-size: 9px; }
+.queue-capacity-control { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--muted); font-size: 9px; }
+.queue-capacity-actions { display: flex; align-items: center; gap: 4px; }
+.queue-capacity-actions .button { min-width: 25px; padding: 3px 6px; font-size: 11px; line-height: 1.2; }
+.queue-capacity-status { grid-column: 1 / -1; margin: 0 !important; color: var(--muted); font-size: 9px !important; line-height: 1.35; }
+.queue-capacity-status.error, .queue-capacity-status.unavailable { color: #e7a58d; }
+.queue-capacity-status.draining { color: #edcf9a; }
 .scan-activity-list { display: grid; gap: 8px; }
 .scan-activity-row { min-width: 0; padding: 10px; border: 1px solid var(--line); border-radius: 5px; background: #191a17; color: #d1d4c9; font-size: 10px; }
 .scan-activity-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }

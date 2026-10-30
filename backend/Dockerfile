@@ -22,4 +22,4 @@ FROM runtime AS video-runtime
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ffmpeg \
     && rm -rf /var/lib/apt/lists/*
-CMD ["celery", "-A", "app.tasks.celery_app", "worker", "--loglevel=INFO", "--hostname=video@%h", "--concurrency=1", "--queues=video"]
+CMD ["celery", "-A", "app.tasks.celery_app", "worker", "--loglevel=INFO", "--hostname=video@%h", "--autoscale=10,1", "--queues=video"]

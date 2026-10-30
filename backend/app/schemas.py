@@ -2,7 +2,7 @@ from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
 
 from app.exclusions import normalize_exclusion_patterns
 
@@ -110,6 +110,19 @@ class WorkerQueueInfo(BaseModel):
     queue: Literal["traversal", "processing", "matching", "video"]
     label: str
     pending: int
+    current_capacity: int | None
+    configured_capacity: int
+    minimum_capacity: int
+    maximum_capacity: int
+    capacity_status: Literal[
+        "ready", "adjusting", "draining", "unavailable", "error"
+    ]
+    capacity_error: str | None = None
+
+
+class WorkerQueueCapacityRequest(BaseModel):
+    queue: Literal["processing", "matching", "video"]
+    capacity: int = Field(ge=1, le=7)
 
 
 class WorkerQueueInventory(BaseModel):

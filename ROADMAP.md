@@ -59,6 +59,14 @@ This document tracks completed and planned work. Checked items are complete. See
   - Preserve the existing confirmation dialog, API guards, clear behavior, and recovery flow.
   - Validation: all 4 web tests pass and the production web image builds.
 
+- [x] Dynamically scale worker capacity by queue:
+  - Add Activity controls to adjust runtime capacity independently for processing (Library files and photo jobs), Inbox matching, and video queues without creating or removing Docker containers. Keep Library/Inbox traversal globally serialized to one active task.
+  - Support a combined maximum of 10 worker slots across all queues, including the reserved traversal slot. Show current and configured per-queue capacity, and reject changes that exceed either a queue's configured limit or the combined maximum.
+  - Use Celery runtime pool controls and report command failures or stale worker state explicitly. Shrinking must not interrupt active tasks; apply reductions only as slots become idle.
+  - Preserve task routing, pause/resume behavior, queue prioritization, and adjusted capacity after API or worker restarts; document per-queue limits and the combined cap.
+  - Test independent queue adjustments, traversal serialization, combined and per-queue bounds, unavailable workers, busy-slot draining, persistence/reconciliation after restart, and queue isolation including video. Update README, run backend and web tests, and build the production UI.
+  - Validation: all 177 backend tests and all 4 web tests pass; the production web image builds. Live checks verified isolated queue consumers, runtime processing-pool growth and safe shrink, and capacity persistence after API and worker restarts.
+
 - [x] Extend Source status filters to selected-folder photos:
   - Keep the existing icon filters for the immediate subfolder list and add separate photo-status icon filters to the selected-folder contents, including leaf folders.
   - Apply the photo filters to catalog photos in the current folder, combining active photo filters with AND.

@@ -85,6 +85,25 @@ VIDEO_QUEUE = "video"
 DEDICATED_WORKER_QUEUES = (VIDEO_QUEUE,)
 ALL_WORKER_QUEUES = (TRAVERSAL_QUEUE, WORKER_QUEUE, MATCHING_QUEUE, VIDEO_QUEUE)
 WORKER_QUEUES = ALL_WORKER_QUEUES
+DEFAULT_WORKER_CAPACITIES = {
+    "traversal": 1,
+    "processing": 2,
+    "matching": 1,
+    "video": 1,
+}
+WORKER_CAPACITIES_KEY = "workers:capacities"
+WORKER_QUEUE_CAPACITY_KEYS = {
+    TRAVERSAL_QUEUE: "traversal",
+    WORKER_QUEUE: "processing",
+    MATCHING_QUEUE: "matching",
+    VIDEO_QUEUE: "video",
+}
+WORKER_ROLE_QUEUES = {
+    "traversal": (TRAVERSAL_QUEUE,),
+    "processing": (WORKER_QUEUE,),
+    "matching": (MATCHING_QUEUE,),
+    "video": DEDICATED_WORKER_QUEUES,
+}
 VIDEO_FRAME_COUNT = 3
 LEGACY_PROCESSING_QUEUE = "legacy-processing-hold"
 LEGACY_MATCHING_HOLD_QUEUE = "legacy-matching-hold"
@@ -151,9 +170,42 @@ def worker_queues_for_hostname(hostname: str) -> tuple[str, ...]:
         queues = tuple(json.loads(assignment))
         if queues:
             return queues
-    if control_redis.get(_worker_role_key(hostname)) == "video":
-        return DEDICATED_WORKER_QUEUES
-    return (WORKER_QUEUE,)
+    role = control_redis.get(_worker_role_key(hostname)) or "processing"
+    return WORKER_ROLE_QUEUES.get(role, (WORKER_QUEUE,))
+
+
+def _configured_worker_capacity(queue: str) -> int:
+    capacity_key = WORKER_QUEUE_CAPACITY_KEYS[queue]
+    value = control_redis.hget(WORKER_CAPACITIES_KEY, capacity_key)
+    if value is None:
+        return DEFAULT_WORKER_CAPACITIES[capacity_key]
+    try:
+        capacity = int(value)
+    except ValueError as error:
+        raise ValueError(
+            f"Invalid configured capacity for queue {capacity_key}: {value}"
+        ) from error
+    if capacity < 1 or capacity > 10:
+        raise ValueError(
+            f"Configured capacity for queue {capacity_key} is out of range: {capacity}"
+        )
+    return capacity
+
+
+def _sync_worker_capacity(sender, queue: str) -> tuple[int, int]:
+    target_capacity = _configured_worker_capacity(queue)
+    worker = getattr(sender, "controller", sender)
+    autoscaler = worker.autoscaler
+    if autoscaler is None:
+        raise RuntimeError(f"Worker for queue {queue} has no runtime autoscaler")
+    if (
+        autoscaler.max_concurrency != target_capacity
+        or autoscaler.min_concurrency != target_capacity
+        or autoscaler.processes != target_capacity
+    ):
+        autoscaler.update(max=target_capacity, min=target_capacity)
+    current_capacity = sender.pool.num_processes
+    return current_capacity, target_capacity
 
 
 def _worker_assignment_key(hostname: str) -> str:
@@ -826,17 +878,54 @@ def _start_worker_heartbeat(sender, **_: object) -> None:
     hostname = sender.hostname
     if hostname in _worker_heartbeat_threads:
         return
-    is_video_worker = os.getenv("WORKER_ROLE") == "video"
-    queues = DEDICATED_WORKER_QUEUES if is_video_worker else (WORKER_QUEUE,)
+    role = os.getenv("WORKER_ROLE", "processing")
+    if role == "photo":
+        role = "processing"
+    queues = WORKER_ROLE_QUEUES.get(role)
+    if queues is None:
+        raise ValueError(f"Unknown worker role: {role}")
+    queue = queues[0]
     try:
         control_redis.hset(
             _worker_key(hostname, "heartbeat"),
             "role",
-            "video" if is_video_worker else "photo",
+            role,
         )
         control_redis.set(
-            _worker_role_key(hostname), "video" if is_video_worker else "photo"
+            _worker_role_key(hostname), role
         )
+    except Exception:
+        logger.exception("Could not register worker %s", hostname)
+    try:
+        current_capacity, target_capacity = _sync_worker_capacity(sender, queue)
+        control_redis.hset(
+            _worker_key(hostname, "heartbeat"),
+            mapping={
+                "queue": queue,
+                "current_capacity": current_capacity,
+                "configured_capacity": target_capacity,
+                "capacity_error": "",
+            },
+        )
+    except Exception as error:
+        logger.exception(
+            "Could not apply initial capacity for worker %s", hostname
+        )
+        try:
+            control_redis.hset(
+                _worker_key(hostname, "heartbeat"),
+                mapping={
+                    "queue": queue,
+                    "current_capacity": sender.pool.num_processes,
+                    "capacity_error": str(error),
+                },
+            )
+        except Exception:
+            logger.exception(
+                "Could not report initial capacity failure for worker %s",
+                hostname,
+            )
+    try:
         if _workers_are_paused():
             for queue in queues:
                 sender.app.control.cancel_consumer(queue, destination=[hostname])
@@ -844,7 +933,7 @@ def _start_worker_heartbeat(sender, **_: object) -> None:
         else:
             control_redis.set(_worker_assignment_key(hostname), json.dumps(queues))
     except Exception:
-        logger.exception("Could not pause queue consumption for worker %s", hostname)
+        logger.exception("Could not configure queue consumption for worker %s", hostname)
     stop_event = threading.Event()
     _worker_heartbeat_threads[hostname] = stop_event
 
@@ -852,16 +941,30 @@ def _start_worker_heartbeat(sender, **_: object) -> None:
         heartbeat_key = _worker_key(hostname, "heartbeat")
         while not stop_event.is_set():
             try:
+                try:
+                    current_capacity, target_capacity = _sync_worker_capacity(
+                        sender, queue
+                    )
+                    capacity_error = ""
+                except Exception as error:
+                    logger.exception(
+                        "Could not reconcile capacity for worker %s", hostname
+                    )
+                    current_capacity = sender.pool.num_processes
+                    target_capacity = _configured_worker_capacity(queue)
+                    capacity_error = str(error)
                 control_redis.hset(
                     heartbeat_key,
                     mapping={
                         "heartbeat_at": utc_now().isoformat(),
-                        "role": "video" if is_video_worker else "photo",
+                        "role": role,
+                        "queue": queue,
+                        "current_capacity": current_capacity,
+                        "configured_capacity": target_capacity,
+                        "capacity_error": capacity_error,
                     },
                 )
                 control_redis.expire(heartbeat_key, 7 * 24 * 60 * 60)
-                if not _workers_are_paused() and not is_video_worker:
-                    rebalance_worker_queues()
             except Exception:
                 logger.exception("Could not publish heartbeat for worker %s", hostname)
             stop_event.wait(2)
@@ -958,7 +1061,6 @@ def _clear_active_task(task_id: str, task, **_: object) -> None:
             control_redis.delete(key)
     except Exception:
         logger.exception("Could not clear active task %s", task_id)
-    rebalance_worker_queues()
 
 
 @task_received.connect

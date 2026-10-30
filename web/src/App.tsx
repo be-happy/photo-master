@@ -113,6 +113,12 @@ type WorkerQueueInventory = {
     queue: "traversal" | "processing" | "matching" | "video";
     label: string;
     pending: number;
+    current_capacity: number | null;
+    configured_capacity: number;
+    minimum_capacity: number;
+    maximum_capacity: number;
+    capacity_status: "ready" | "adjusting" | "draining" | "unavailable" | "error";
+    capacity_error: string | null;
   }[];
 };
 
@@ -949,6 +955,9 @@ function App() {
     clear_ready: false,
     queues: [],
   });
+  const [resizingQueue, setResizingQueue] = useState<
+    WorkerQueueInventory["queues"][number]["queue"] | null
+  >(null);
   const [report, setReport] = useState<LibraryReport | null>(null);
   const [sourceInventory, setSourceInventory] = useState<LibrarySourceInventory | null>(null);
   const [sourceFolder, setSourceFolder] = useState("");
@@ -2022,6 +2031,32 @@ function App() {
     }
   }
 
+  async function changeQueueCapacity(
+    queueName: WorkerQueueInventory["queues"][number]["queue"],
+    capacity: number,
+  ) {
+    setResizingQueue(queueName);
+    try {
+      const inventory = await api<WorkerQueueInventory>("/queues/capacity", {
+        method: "PUT",
+        body: JSON.stringify({ queue: queueName, capacity }),
+      });
+      setQueueInventory(inventory);
+      const queue = inventory.queues.find((item) => item.queue === queueName);
+      setNotice(
+        queue?.capacity_status === "draining"
+          ? `${queue.label} will shrink to ${queue.configured_capacity} slots as active tasks finish.`
+          : queue?.capacity_status === "adjusting"
+            ? `${queue?.label ?? "Queue"} capacity is updating to ${queue?.configured_capacity ?? capacity} slots.`
+            : "",
+      );
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "Could not update queue capacity.");
+    } finally {
+      setResizingQueue(null);
+    }
+  }
+
   const currentFolderScan = scans.find(
     (scan) => scan.scope_path === (sourceFolder || null),
   );
@@ -2303,10 +2338,23 @@ function App() {
             </div>
           </div>
           <section className="activity-card activity-queue-card">
-            <h3>Queue status</h3>
+            <div className="queue-status-heading">
+              <h3>Queue status</h3>
+              <span>
+                {queueInventory.queues.reduce(
+                  (total, queue) => total + queue.configured_capacity,
+                  0,
+                )}{" "}
+                / 10 configured slots
+              </span>
+            </div>
             <div className="queue-status-grid">
               {queueInventory.queues.map((queue) => {
                 const canClear = queue.pending > 0 && queueInventory.clear_ready;
+                const canAdjustCapacity =
+                  queue.queue !== "traversal" &&
+                  queue.capacity_status !== "unavailable" &&
+                  queue.capacity_status !== "error";
                 const queueStatus = queue.pending === 0
                   ? "Queue empty"
                   : canClear
@@ -2332,6 +2380,63 @@ function App() {
                       <strong>{queue.pending.toLocaleString()}</strong>
                       <span>queued</span>
                     </p>
+                    <div className="queue-capacity-control">
+                      <span>
+                        Capacity:{" "}
+                        {queue.current_capacity === null
+                          ? "unavailable"
+                          : `${queue.current_capacity} current`}
+                        {" · "}{queue.configured_capacity} configured
+                      </span>
+                      {queue.queue !== "traversal" && (
+                        <div className="queue-capacity-actions">
+                          <button
+                            className="button quiet"
+                            type="button"
+                            aria-label={`Decrease ${queue.label} capacity`}
+                            disabled={
+                              !canAdjustCapacity ||
+                              resizingQueue !== null ||
+                              queue.configured_capacity <= queue.minimum_capacity
+                            }
+                            onClick={() => void changeQueueCapacity(
+                              queue.queue,
+                              queue.configured_capacity - 1,
+                            )}
+                          >
+                            −
+                          </button>
+                          <button
+                            className="button quiet"
+                            type="button"
+                            aria-label={`Increase ${queue.label} capacity`}
+                            disabled={
+                              !canAdjustCapacity ||
+                              resizingQueue !== null ||
+                              queue.configured_capacity >= queue.maximum_capacity
+                            }
+                            onClick={() => void changeQueueCapacity(
+                              queue.queue,
+                              queue.configured_capacity + 1,
+                            )}
+                          >
+                            +
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                    {queue.capacity_status !== "ready" && (
+                      <p className={`queue-capacity-status ${queue.capacity_status}`}>
+                        {queue.capacity_error ??
+                          (queue.capacity_status === "draining"
+                            ? "Waiting for active tasks to finish before reducing slots."
+                            : queue.capacity_status === "unavailable"
+                              ? "Queue worker unavailable."
+                              : queue.capacity_status === "error"
+                                ? "Worker could not apply the capacity."
+                                : "Applying configured capacity.")}
+                      </p>
+                    )}
                     {canClear ? (
                       <button
                         className="button quiet"

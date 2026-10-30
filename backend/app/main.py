@@ -11,7 +11,7 @@ import shutil
 import stat
 import tempfile
 from typing import Literal
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse
@@ -86,6 +86,7 @@ from app.schemas import (
     WorkerInfo,
     WorkerQueueClearRequest,
     WorkerQueueClearResult,
+    WorkerQueueCapacityRequest,
     WorkerQueueInventory,
     WorkerQueueInfo,
     WorkerState,
@@ -97,6 +98,8 @@ from app.tasks import (
     WORKER_QUEUES,
     WORKER_QUEUE,
     VIDEO_QUEUE,
+    DEFAULT_WORKER_CAPACITIES,
+    WORKER_CAPACITIES_KEY,
     _broker_queue_depth,
     celery_app,
     enqueue_photo_job,
@@ -2781,32 +2784,152 @@ def _active_or_reserved_task_ids() -> set[str]:
     return task_ids
 
 
+WORKER_SLOT_LIMIT = 10
+WORKER_QUEUE_ROLE = {
+    "traversal": "traversal",
+    "processing": "processing",
+    "matching": "matching",
+    "video": "video",
+}
+WORKER_QUEUE_NAME = {
+    "traversal": TRAVERSAL_QUEUE,
+    "processing": WORKER_QUEUE,
+    "matching": MATCHING_QUEUE,
+    "video": VIDEO_QUEUE,
+}
+
+
+def _configured_queue_capacities() -> dict[str, int]:
+    capacities = DEFAULT_WORKER_CAPACITIES.copy()
+    for queue, value in control_redis.hgetall(WORKER_CAPACITIES_KEY).items():
+        if queue not in capacities:
+            raise ValueError(f"Unknown worker queue capacity setting: {queue}")
+        try:
+            capacity = int(value)
+        except ValueError as error:
+            raise ValueError(
+                f"Invalid configured capacity for queue {queue}: {value}"
+            ) from error
+        if capacity < 1 or capacity > 7:
+            raise ValueError(
+                f"Configured capacity for queue {queue} is out of range: {capacity}"
+            )
+        capacities[queue] = capacity
+    capacities[TRAVERSAL_QUEUE] = 1
+    if sum(capacities.values()) > WORKER_SLOT_LIMIT:
+        raise ValueError("Configured worker capacities exceed the combined slot limit")
+    return capacities
+
+
+def _worker_heartbeat_for_queue(queue: str) -> dict[str, str] | None:
+    expected_role = WORKER_QUEUE_ROLE[queue]
+    for key in control_redis.scan_iter("workers:heartbeat:*"):
+        heartbeat = control_redis.hgetall(key)
+        if heartbeat.get("role") != expected_role:
+            continue
+        try:
+            heartbeat_at = datetime.fromisoformat(heartbeat["heartbeat_at"])
+        except (KeyError, ValueError):
+            continue
+        if heartbeat_at.tzinfo is None:
+            heartbeat_at = heartbeat_at.replace(tzinfo=timezone.utc)
+        if utc_now() - heartbeat_at <= timedelta(seconds=30):
+            return heartbeat
+    return None
+
+
+def _effective_queue_capacities(
+    configured_capacities: dict[str, int],
+) -> dict[str, int]:
+    effective_capacities = {}
+    for queue, configured_capacity in configured_capacities.items():
+        heartbeat = _worker_heartbeat_for_queue(queue)
+        reported_capacity = (
+            int(heartbeat["current_capacity"])
+            if heartbeat and heartbeat.get("current_capacity", "").isdecimal()
+            else configured_capacity
+        )
+        effective_capacities[queue] = max(configured_capacity, reported_capacity)
+    return effective_capacities
+
+
+def _worker_queue_info(
+    queue: str,
+    label: str,
+    pending: int,
+    configured_capacity: int,
+    maximum_capacity: int,
+) -> WorkerQueueInfo:
+    heartbeat = _worker_heartbeat_for_queue(queue)
+    current_capacity = (
+        int(heartbeat["current_capacity"])
+        if heartbeat and heartbeat.get("current_capacity", "").isdecimal()
+        else None
+    )
+    capacity_error = (
+        heartbeat.get("capacity_error") if heartbeat else None
+    ) or (
+        None
+        if heartbeat
+        else f"No live {WORKER_QUEUE_ROLE[queue]} worker is reporting."
+    )
+    if heartbeat is None:
+        capacity_status = "unavailable"
+    elif capacity_error:
+        capacity_status = "error"
+    elif current_capacity is None:
+        capacity_status = "adjusting"
+    elif current_capacity > configured_capacity:
+        capacity_status = "draining"
+    elif current_capacity < configured_capacity:
+        capacity_status = "adjusting"
+    else:
+        capacity_status = "ready"
+    return WorkerQueueInfo(
+        queue=queue,
+        label=label,
+        pending=pending,
+        current_capacity=current_capacity,
+        configured_capacity=configured_capacity,
+        minimum_capacity=1,
+        maximum_capacity=maximum_capacity,
+        capacity_status=capacity_status,
+        capacity_error=capacity_error,
+    )
+
+
 @app.get("/api/queues", response_model=WorkerQueueInventory)
 def worker_queue_inventory() -> WorkerQueueInventory:
     try:
         paused = control_redis.get("workers:paused") == "1"
         active_or_reserved = len(_active_or_reserved_task_ids())
+        capacities = _configured_queue_capacities()
+        effective_capacities = _effective_queue_capacities(capacities)
+        queue_labels = {
+            "traversal": "Library and Inbox traversal",
+            "processing": "Library files, Inbox analysis, and photo processing",
+            "matching": "Inbox matching",
+            "video": "Video analysis and processing",
+        }
         queue_items = [
-            WorkerQueueInfo(
-                queue="traversal",
-                label="Library and Inbox traversal",
-                pending=_broker_queue_depth(TRAVERSAL_QUEUE),
-            ),
-            WorkerQueueInfo(
-                queue="processing",
-                label="Library files, Inbox analysis, and photo processing",
-                pending=_broker_queue_depth(WORKER_QUEUE),
-            ),
-            WorkerQueueInfo(
-                queue="matching",
-                label="Inbox matching",
-                pending=_broker_queue_depth(MATCHING_QUEUE),
-            ),
-            WorkerQueueInfo(
-                queue="video",
-                label="Video analysis and processing",
-                pending=_broker_queue_depth(VIDEO_QUEUE),
-            ),
+            _worker_queue_info(
+                queue,
+                queue_labels[queue],
+                _broker_queue_depth(WORKER_QUEUE_NAME[queue]),
+                capacities[queue],
+                1
+                if queue == "traversal"
+                else min(
+                    7,
+                    max(
+                        1,
+                        WORKER_SLOT_LIMIT
+                        - sum(effective_capacities.values())
+                        + effective_capacities[queue],
+                    ),
+                ),
+            )
+            for queue in ("traversal", "processing", "matching", "video")
         ]
     except Exception as error:
         raise HTTPException(
@@ -2818,6 +2941,64 @@ def worker_queue_inventory() -> WorkerQueueInventory:
         clear_ready=paused and active_or_reserved == 0,
         queues=queue_items,
     )
+
+
+@app.put("/api/queues/capacity", response_model=WorkerQueueInventory)
+def set_worker_queue_capacity(
+    request: WorkerQueueCapacityRequest,
+) -> WorkerQueueInventory:
+    lock_key = "workers:capacity:lock"
+    lock_token = str(uuid4())
+    try:
+        if not control_redis.set(lock_key, lock_token, nx=True, ex=30):
+            raise HTTPException(
+                status_code=409,
+                detail="Another worker-capacity change is already in progress.",
+            )
+        if _worker_heartbeat_for_queue(request.queue) is None:
+            raise HTTPException(
+                status_code=503,
+                detail=f"No live {WORKER_QUEUE_ROLE[request.queue]} worker is reporting.",
+            )
+        capacities = _configured_queue_capacities()
+        updated_capacities = {**capacities, request.queue: request.capacity}
+        effective_capacities = _effective_queue_capacities(updated_capacities)
+        total_capacity = sum(effective_capacities.values())
+        if (
+            request.capacity > capacities[request.queue]
+            and total_capacity > WORKER_SLOT_LIMIT
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"This change would require up to {total_capacity} worker slots "
+                    "while existing pools drain; "
+                    f"the combined limit is {WORKER_SLOT_LIMIT}."
+                ),
+            )
+        control_redis.hset(
+            WORKER_CAPACITIES_KEY,
+            mapping={request.queue: request.capacity},
+        )
+    except HTTPException:
+        raise
+    except Exception as error:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Could not update worker capacity: {error}",
+        ) from error
+    finally:
+        try:
+            control_redis.eval(
+                "if redis.call('get', KEYS[1]) == ARGV[1] then "
+                "return redis.call('del', KEYS[1]) else return 0 end",
+                1,
+                lock_key,
+                lock_token,
+            )
+        except Exception:
+            logger.exception("Could not release worker capacity lock")
+    return worker_queue_inventory()
 
 
 def _mark_queued_scan_items_interrupted(

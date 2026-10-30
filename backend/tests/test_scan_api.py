@@ -45,11 +45,14 @@ def queue_services(monkeypatch: pytest.MonkeyPatch):
     class FakeRedis:
         def __init__(self) -> None:
             self.values = {"workers:paused": "1"}
+            self.hashes = {}
 
         def get(self, key):
             return self.values.get(key)
 
-        def set(self, key, value, ex=None):
+        def set(self, key, value, ex=None, nx=False):
+            if nx and key in self.values:
+                return False
             self.values[key] = value
             return True
 
@@ -57,10 +60,28 @@ def queue_services(monkeypatch: pytest.MonkeyPatch):
             self.values.pop(key, None)
 
         def scan_iter(self, pattern):
-            return [key for key in self.values if key.startswith(pattern.rstrip("*"))]
+            prefix = pattern.rstrip("*")
+            return sorted({
+                key
+                for key in (*self.values, *self.hashes)
+                if key.startswith(prefix)
+            })
 
         def hget(self, key, field):
-            return self.values.get(f"{key}:{field}", self.values.get(key))
+            return self.hashes.get(key, {}).get(field, self.values.get(key))
+
+        def hgetall(self, key):
+            return self.hashes.get(key, {})
+
+        def hset(self, key, field=None, value=None, mapping=None):
+            updates = mapping or {field: value}
+            self.hashes.setdefault(key, {}).update(
+                {name: str(item) for name, item in updates.items()}
+            )
+
+        def eval(self, _script, _key_count, key, token):
+            if self.values.get(key) == token:
+                self.values.pop(key, None)
 
     class FakeBoundQueue:
         def __init__(self, purge_count: int) -> None:
@@ -145,7 +166,7 @@ def test_queue_inventory_reports_pause_and_pending_queue_depths(
 
     response = client.get("/api/queues")
 
-    assert response.status_code == 200
+    assert response.status_code == 200, response.json()
     result = response.json()
     assert result["paused"] is True
     assert result["active_or_reserved_tasks"] == 0
@@ -157,6 +178,185 @@ def test_queue_inventory_reports_pause_and_pending_queue_depths(
         "video",
     ]
     assert [queue["pending"] for queue in result["queues"]] == [7, 7, 7, 7]
+    assert [queue["configured_capacity"] for queue in result["queues"]] == [1, 2, 1, 1]
+    assert [queue["maximum_capacity"] for queue in result["queues"]] == [1, 7, 6, 6]
+
+
+def _register_capacity_workers(queue_services) -> None:
+    roles = {
+        "traversal": ("traversal", 1),
+        "processing": ("processing", 2),
+        "matching": ("matching", 1),
+        "video": ("video", 1),
+    }
+    heartbeat_at = datetime.now(timezone.utc).isoformat()
+    for role, (queue_role, capacity) in roles.items():
+        queue_services.hset(
+            f"workers:heartbeat:{role}@worker",
+            mapping={
+                "role": queue_role,
+                "heartbeat_at": heartbeat_at,
+                "current_capacity": capacity,
+                "configured_capacity": capacity,
+                "capacity_error": "",
+            },
+        )
+
+
+def test_queue_capacity_can_change_independently_and_persists(
+    test_client, queue_services
+) -> None:
+    client, _ = test_client
+    _register_capacity_workers(queue_services)
+
+    response = client.put(
+        "/api/queues/capacity",
+        json={"queue": "video", "capacity": 2},
+    )
+
+    assert response.status_code == 200
+    capacities = {
+        queue["queue"]: queue["configured_capacity"]
+        for queue in response.json()["queues"]
+    }
+    assert capacities == {
+        "traversal": 1,
+        "processing": 2,
+        "matching": 1,
+        "video": 2,
+    }
+    assert queue_services.hget("workers:capacities", "video") == "2"
+    assert client.get("/api/queues").json()["queues"][3]["configured_capacity"] == 2
+
+
+def test_queue_capacity_shrink_waits_for_current_workers_to_drain(
+    test_client, queue_services
+) -> None:
+    client, _ = test_client
+    _register_capacity_workers(queue_services)
+
+    response = client.put(
+        "/api/queues/capacity",
+        json={"queue": "processing", "capacity": 1},
+    )
+    processing = next(
+        queue for queue in response.json()["queues"]
+        if queue["queue"] == "processing"
+    )
+
+    assert response.status_code == 200
+    assert processing["configured_capacity"] == 1
+    assert processing["current_capacity"] == 2
+    assert processing["capacity_status"] == "draining"
+
+
+def test_queue_capacity_enforces_combined_limit(
+    test_client, queue_services
+) -> None:
+    client, _ = test_client
+    _register_capacity_workers(queue_services)
+
+    processing_response = client.put(
+        "/api/queues/capacity",
+        json={"queue": "processing", "capacity": 7},
+    )
+    matching_response = client.put(
+        "/api/queues/capacity",
+        json={"queue": "matching", "capacity": 2},
+    )
+
+    assert processing_response.status_code == 200
+    assert matching_response.status_code == 409
+    assert "combined limit is 10" in matching_response.json()["detail"]
+    matching = next(
+        queue for queue in processing_response.json()["queues"]
+        if queue["queue"] == "matching"
+    )
+    assert matching["maximum_capacity"] == 1
+    assert queue_services.hget("workers:capacities", "processing") == "7"
+    assert queue_services.hget("workers:capacities", "matching") is None
+
+
+def test_queue_capacity_does_not_overcommit_while_another_queue_drains(
+    test_client, queue_services
+) -> None:
+    client, _ = test_client
+    _register_capacity_workers(queue_services)
+
+    shrink = client.put(
+        "/api/queues/capacity",
+        json={"queue": "processing", "capacity": 1},
+    )
+    increase = client.put(
+        "/api/queues/capacity",
+        json={"queue": "matching", "capacity": 7},
+    )
+
+    assert shrink.status_code == 200
+    assert increase.status_code == 409
+    assert "while existing pools drain" in increase.json()["detail"]
+    assert queue_services.hget("workers:capacities", "processing") == "1"
+    assert queue_services.hget("workers:capacities", "matching") is None
+
+
+def test_queue_capacity_requires_a_live_worker_and_valid_queue_bounds(
+    test_client, queue_services
+) -> None:
+    client, _ = test_client
+
+    unavailable = client.put(
+        "/api/queues/capacity",
+        json={"queue": "video", "capacity": 2},
+    )
+    too_large = client.put(
+        "/api/queues/capacity",
+        json={"queue": "video", "capacity": 8},
+    )
+    traversal = client.put(
+        "/api/queues/capacity",
+        json={"queue": "traversal", "capacity": 2},
+    )
+
+    assert unavailable.status_code == 503
+    assert "No live video worker" in unavailable.json()["detail"]
+    assert too_large.status_code == 422
+    assert traversal.status_code == 422
+    assert queue_services.hget("workers:capacities", "video") is None
+
+
+def test_worker_capacity_reconciliation_uses_celery_autoscaler(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FakeRedis:
+        def __init__(self) -> None:
+            self.values = {"workers:capacities:processing": "4"}
+
+        def hget(self, key, field):
+            return self.values.get(f"{key}:{field}")
+
+    class FakeAutoscaler:
+        max_concurrency = 1
+        min_concurrency = 1
+
+        def __init__(self) -> None:
+            self.updates = []
+
+        def update(self, max, min):
+            self.updates.append((max, min))
+            self.max_concurrency = max
+            self.min_concurrency = min
+
+    autoscaler = FakeAutoscaler()
+    sender = SimpleNamespace(
+        autoscaler=autoscaler,
+        pool=SimpleNamespace(num_processes=4),
+    )
+    monkeypatch.setattr(tasks, "control_redis", FakeRedis())
+
+    current, configured = tasks._sync_worker_capacity(sender, tasks.WORKER_QUEUE)
+
+    assert (current, configured) == (4, 4)
+    assert autoscaler.updates == [(4, 4)]
 
 
 @pytest.mark.parametrize(

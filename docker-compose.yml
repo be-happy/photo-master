@@ -70,9 +70,7 @@ services:
     build:
       context: ./backend
       target: runtime
-    command: ["celery", "-A", "app.tasks.celery_app", "worker", "--loglevel=INFO", "--hostname=processing@%h", "--concurrency=1", "--queues=celery"]
-    deploy:
-      replicas: 4
+    command: ["celery", "-A", "app.tasks.celery_app", "worker", "--loglevel=INFO", "--hostname=processing@%h", "--autoscale=10,1", "--queues=celery"]
     environment:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-photo_master}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-photo_master}
       REDIS_URL: redis://redis:6379/0
@@ -82,6 +80,69 @@ services:
       PHOTO_LIBRARY_SYMLINK_ROOT_2: ${PHOTO_LIBRARY_SYMLINK_ROOT_2:-}
       INBOX_ROOT: /inbox
       PREVIEW_ROOT: /app-data/previews
+      WORKER_ROLE: processing
+    volumes:
+      - ${PHOTO_LIBRARY_PATH:-./data/photos}:/photos:ro
+      - type: bind
+        source: ${PHOTO_LIBRARY_SYMLINK_ROOT:-./data/photos}
+        target: ${PHOTO_LIBRARY_SYMLINK_ROOT:-/photo-master-unconfigured-symlink-root}
+        read_only: true
+      - type: bind
+        source: ${PHOTO_LIBRARY_SYMLINK_ROOT_2:-./data/photos}
+        target: ${PHOTO_LIBRARY_SYMLINK_ROOT_2:-/photo-master-unconfigured-symlink-root-2}
+        read_only: true
+      - ${PHOTO_INBOX_PATH:-./data/inbox}:/inbox:ro
+      - ${PHOTO_CACHE_PATH:-./data/cache}:/app-data
+    depends_on:
+      api:
+        condition: service_healthy
+
+  traversal-worker:
+    build:
+      context: ./backend
+      target: runtime
+    command: ["celery", "-A", "app.tasks.celery_app", "worker", "--loglevel=INFO", "--hostname=traversal@%h", "--autoscale=10,1", "--queues=traversal"]
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-photo_master}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-photo_master}
+      REDIS_URL: redis://redis:6379/0
+      CONTROL_REDIS_URL: redis://redis:6379/1
+      PHOTO_ROOT: /photos
+      PHOTO_LIBRARY_SYMLINK_ROOT: ${PHOTO_LIBRARY_SYMLINK_ROOT:-}
+      PHOTO_LIBRARY_SYMLINK_ROOT_2: ${PHOTO_LIBRARY_SYMLINK_ROOT_2:-}
+      INBOX_ROOT: /inbox
+      PREVIEW_ROOT: /app-data/previews
+      WORKER_ROLE: traversal
+    volumes:
+      - ${PHOTO_LIBRARY_PATH:-./data/photos}:/photos:ro
+      - type: bind
+        source: ${PHOTO_LIBRARY_SYMLINK_ROOT:-./data/photos}
+        target: ${PHOTO_LIBRARY_SYMLINK_ROOT:-/photo-master-unconfigured-symlink-root}
+        read_only: true
+      - type: bind
+        source: ${PHOTO_LIBRARY_SYMLINK_ROOT_2:-./data/photos}
+        target: ${PHOTO_LIBRARY_SYMLINK_ROOT_2:-/photo-master-unconfigured-symlink-root-2}
+        read_only: true
+      - ${PHOTO_INBOX_PATH:-./data/inbox}:/inbox:ro
+      - ${PHOTO_CACHE_PATH:-./data/cache}:/app-data
+    depends_on:
+      api:
+        condition: service_healthy
+
+  matching-worker:
+    build:
+      context: ./backend
+      target: runtime
+    command: ["celery", "-A", "app.tasks.celery_app", "worker", "--loglevel=INFO", "--hostname=matching@%h", "--autoscale=10,1", "--queues=matching"]
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-photo_master}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-photo_master}
+      REDIS_URL: redis://redis:6379/0
+      CONTROL_REDIS_URL: redis://redis:6379/1
+      PHOTO_ROOT: /photos
+      PHOTO_LIBRARY_SYMLINK_ROOT: ${PHOTO_LIBRARY_SYMLINK_ROOT:-}
+      PHOTO_LIBRARY_SYMLINK_ROOT_2: ${PHOTO_LIBRARY_SYMLINK_ROOT_2:-}
+      INBOX_ROOT: /inbox
+      PREVIEW_ROOT: /app-data/previews
+      WORKER_ROLE: matching
     volumes:
       - ${PHOTO_LIBRARY_PATH:-./data/photos}:/photos:ro
       - type: bind
