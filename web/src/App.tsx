@@ -1010,6 +1010,7 @@ function App() {
   const refresh = useCallback(async (
     loadPhotos = true,
     checkTrashFiles = false,
+    preserveNotice = false,
   ) => {
     try {
       const inboxParams = new URLSearchParams({
@@ -1084,7 +1085,7 @@ function App() {
       setWorkers(workerResult);
       setLibrary(libraryResult);
       setQueueInventory(queueResult);
-      setNotice("");
+      if (!preserveNotice) setNotice("");
     } catch (error) {
       setNotice(error instanceof Error ? error.message : "Could not load the catalog.");
     }
@@ -1835,18 +1836,18 @@ function App() {
     setBusy(true);
     try {
       await api<TrashItem>(`/inbox/items/${item.id}/trash`, { method: "POST" });
-      await refresh(false);
+      let successMessage: string;
       if (inboxReviewSession?.items[inboxReviewSession.index]?.id === item.id) {
         const finished = advanceInboxReview();
-        setNotice(
-          finished
-            ? `Moved ${item.relative_path} to Trash. Comparison session complete.`
-            : `Moved ${item.relative_path} to Trash.`,
-        );
+        successMessage = finished
+          ? `Moved ${item.relative_path} to Trash. Comparison session complete.`
+          : `Moved ${item.relative_path} to Trash.`;
       } else {
         setSelectedInboxItem(null);
-        setNotice(`Moved ${item.relative_path} to Trash.`);
+        successMessage = `Moved ${item.relative_path} to Trash.`;
       }
+      setNotice(successMessage);
+      void refresh(false, false, true);
     } catch (error) {
       setNotice(error instanceof Error ? error.message : "Could not move the inbox file to Trash.");
     } finally {
