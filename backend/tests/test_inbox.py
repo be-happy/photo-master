@@ -2673,6 +2673,96 @@ def test_visual_candidates_are_ranked_by_hash_distance(
     assert [distance for _, distance in candidates] == [0, 1]
 
 
+def test_full_frame_candidates_are_verified_before_regional_candidates(
+    inbox_client, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _, test_session, photo_root, _ = inbox_client
+    query_hash = ":".join(["0000000000000000"] * 8)
+    color_hash = "ff" * 24
+
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        db.add(source)
+        db.flush()
+        regional_photos = [
+            Photo(
+                source_id=source.id,
+                file_path=str(photo_root / f"a-regional-{index:02}.jpg"),
+                file_name=f"a-regional-{index:02}.jpg",
+                availability="available",
+            )
+            for index in range(tasks._MAX_VISUAL_CANDIDATES_TO_VERIFY + 1)
+        ]
+        target = Photo(
+            source_id=source.id,
+            file_path=str(photo_root / "z-full-frame.jpg"),
+            file_name="z-full-frame.jpg",
+            availability="available",
+        )
+        db.add_all([*regional_photos, target])
+        db.flush()
+        target_preview = library_preview_path(tasks.settings.preview_root, target.id)
+        for photo in [*regional_photos, target]:
+            preview_path = library_preview_path(tasks.settings.preview_root, photo.id)
+            preview_path.parent.mkdir(parents=True, exist_ok=True)
+            preview_path.write_bytes(b"preview")
+        for photo in regional_photos:
+            fingerprint = ":".join(["ffffffffffffffff"] * 8)
+            regions = ["0000000000000000", "0000000000000001"]
+            db.add(
+                PhotoFingerprint(
+                    photo_id=photo.id,
+                    file_size=1,
+                    modified_ns=1,
+                    sha256="0" * 64,
+                    visual_hash=fingerprint,
+                    visual_color_hash=color_hash,
+                    visual_region_hashes=json.dumps(regions),
+                )
+            )
+            tasks._index_visual_fingerprint(db, photo.id, fingerprint, regions)
+        db.add(
+            PhotoFingerprint(
+                photo_id=target.id,
+                file_size=1,
+                modified_ns=1,
+                sha256="1" * 64,
+                visual_hash=query_hash,
+                visual_color_hash=color_hash,
+                visual_region_hashes=json.dumps([]),
+            )
+        )
+        tasks._index_visual_fingerprint(db, target.id, query_hash, [])
+        db.flush()
+
+        verified_paths: list[Path] = []
+
+        def verify(_query_path: Path, catalog_path: Path) -> bool:
+            verified_paths.append(catalog_path)
+            return catalog_path == target_preview
+
+        monkeypatch.setattr(tasks, "images_are_geometric_matches", verify)
+        metrics = {}
+        candidates = tasks._visual_candidates(
+            db,
+            query_hash,
+            color_hash,
+            [],
+            tmp_path / "query.jpg",
+            metrics,
+        )
+
+    assert [photo.file_name for photo, _ in candidates] == ["z-full-frame.jpg"]
+    assert verified_paths[0] == target_preview
+    assert metrics["visual_ranked_candidates"] == (
+        tasks._MAX_VISUAL_CANDIDATES_TO_VERIFY + 2
+    )
+    assert metrics["geometric_verification_count"] == (
+        tasks._MAX_VISUAL_CANDIDATES_TO_VERIFY
+    )
+    assert metrics["verified_candidates"] == 1
+
+
 def test_visual_candidate_lookup_keeps_corroborated_regions_and_rejects_sparse_bucket_hits(
     inbox_client, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

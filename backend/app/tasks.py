@@ -1178,7 +1178,7 @@ def _visual_candidates(
     query_path: Path,
     metrics: dict[str, int | float] | None = None,
 ) -> list[tuple[Photo, int]]:
-    candidates: list[tuple[UUID, int, str]] = []
+    candidates: list[tuple[bool, UUID, int, str]] = []
     query_hash = visual_hash_values(value)
     query_region_values = tuple(
         visual_hash_values(region) for region in set(region_hashes or [])
@@ -1217,7 +1217,7 @@ def _visual_candidates(
                 visual_color_similarity(color_value, color_fingerprint)
                 >= _MIN_VISUAL_COLOR_SIMILARITY
             ):
-                candidates.append((photo_id, full_frame_distance, file_path))
+                candidates.append((False, photo_id, full_frame_distance, file_path))
         else:
             catalog_region_values = tuple(
                 visual_hash_values(region)
@@ -1230,7 +1230,7 @@ def _visual_candidates(
                 catalog_region_values,
             )
             if regional_distance is not None:
-                candidates.append((photo_id, regional_distance, file_path))
+                candidates.append((True, photo_id, regional_distance, file_path))
         scoring_ms += (time.perf_counter() - scoring_started) * 1000
 
     if metrics is not None:
@@ -1239,7 +1239,8 @@ def _visual_candidates(
         metrics["visual_candidate_scoring_ms"] = scoring_ms
     sorting_started = time.perf_counter()
     ranked_candidates = sorted(
-        candidates, key=lambda candidate: (candidate[1], candidate[2])
+        candidates,
+        key=lambda candidate: (candidate[0], candidate[2], candidate[3]),
     )
     if metrics is not None:
         metrics["visual_candidate_scoring_ms"] += (
@@ -1255,7 +1256,10 @@ def _visual_candidates(
             for photo in db.scalars(
                 select(Photo).where(
                     Photo.id.in_(
-                        [photo_id for photo_id, _, _ in verification_candidates]
+                        [
+                            photo_id
+                            for _, photo_id, _, _ in verification_candidates
+                        ]
                     )
                 )
             ).all()
@@ -1267,7 +1271,7 @@ def _visual_candidates(
     verified = []
     verification_started = time.perf_counter()
     verification_count = len(verification_candidates)
-    for photo_id, distance, _file_path in verification_candidates:
+    for _is_regional, photo_id, distance, _file_path in verification_candidates:
         photo = photos_by_id[photo_id]
         verification_path = library_preview_path(settings.preview_root, photo.id)
         try:
