@@ -11,6 +11,10 @@ import {
   type SourceFolderStatus,
   type SourcePhotoFilters,
 } from "./sourceFolders";
+import {
+  SourceInventoryCache,
+  sourceInventoryCacheKey,
+} from "./sourceInventoryCache";
 
 type Photo = {
   id: string;
@@ -967,6 +971,10 @@ function App() {
   const [sourceOffset, setSourceOffset] = useState(0);
   const [sourceReload, setSourceReload] = useState(0);
   const [sourceLoading, setSourceLoading] = useState(false);
+  const sourceInventoryCacheRef = useRef<SourceInventoryCache<LibrarySourceInventory> | null>(null);
+  if (!sourceInventoryCacheRef.current) {
+    sourceInventoryCacheRef.current = new SourceInventoryCache<LibrarySourceInventory>(12);
+  }
   const [previewIssues, setPreviewIssues] = useState<PreviewIssueReport | null>(null);
   const [previewIssueOffset, setPreviewIssueOffset] = useState(0);
   const [unsupportedInventory, setUnsupportedInventory] = useState<UnsupportedFileInventory | null>(null);
@@ -1164,6 +1172,16 @@ function App() {
     let cancelled = false;
     let requestInProgress = false;
     const controller = new AbortController();
+    const cacheKey = sourceInventoryCacheKey(sourceFolder, sourceOffset, sourcePhotoFilters);
+    const cachedInventory = sourceInventoryCacheRef.current?.get(cacheKey);
+    if (cachedInventory) {
+      setSourceInventory({
+        ...cachedInventory,
+        refresh_pending: true,
+        counts_stale: cachedInventory.counts_known,
+      });
+    }
+    setSourceLoading(true);
     const params = new URLSearchParams({
       folder: sourceFolder,
       limit: "100",
@@ -1189,6 +1207,7 @@ function App() {
           { signal: controller.signal },
         );
         if (!cancelled) {
+          sourceInventoryCacheRef.current?.set(cacheKey, result);
           setSourceInventory(result);
           setNotice("");
         }
@@ -1213,7 +1232,6 @@ function App() {
     }
 
     async function loadSavedInventory() {
-      setSourceLoading(true);
       const savedParams = new URLSearchParams(params);
       savedParams.set("include_live", "false");
       try {
@@ -1222,6 +1240,7 @@ function App() {
           { signal: controller.signal },
         );
         if (cancelled) return;
+        sourceInventoryCacheRef.current?.set(cacheKey, result);
         setSourceInventory(result);
         setSourceLoading(false);
         setNotice("");
@@ -1233,6 +1252,13 @@ function App() {
               ? error.message
               : "Could not load the saved Library source inventory.",
           );
+          setSourceInventory((current) => current
+            ? {
+                ...current,
+                refresh_pending: false,
+                counts_stale: current.counts_known,
+              }
+            : current);
         }
       } finally {
         if (!cancelled) setSourceLoading(false);
@@ -2770,10 +2796,10 @@ function App() {
                     )}
                   </div>
                 )}
-                {sourceLoading ? (
-                  <p className="muted-panel">Loading folders…</p>
-                ) : !sourceInventory ? (
-                  <p className="muted-panel">Folder list unavailable.</p>
+                {!sourceInventory ? (
+                  <p className="muted-panel">
+                    {sourceLoading ? "Loading folders…" : "Folder list unavailable."}
+                  </p>
                 ) : sourceInventory.folders.length === 0 && sourceInventory.refresh_pending ? (
                   <p className="muted-panel">Refreshing subfolder list…</p>
                 ) : sourceInventory.folders.length === 0 ? (
@@ -2837,7 +2863,7 @@ function App() {
                             <button
                               className="button quiet source-scan-folder"
                               type="button"
-                              disabled={busy}
+                              disabled={busy || sourceLoading}
                               onClick={() => void startFolderScan(folder.relative_path)}
                             >
                               Scan folder
@@ -2868,6 +2894,14 @@ function App() {
                       counts={sourceInventory.counts}
                       known={sourceInventory.counts_known}
                     />
+                    {sourceLoading && (
+                      <p className="source-refresh-status" role="status">
+                        Updating Source results. Showing previous results for{" "}
+                        {sourceInventory.folder || "Library root"}, page{" "}
+                        {Math.floor(sourceInventory.offset / sourceInventory.limit) + 1}; the
+                        selected folder, page, or filters may not be reflected yet.
+                      </p>
+                    )}
                     {(sourceInventory.refresh_pending || sourceInventory.counts_stale) && (
                       <p className="source-refresh-status" role="status">
                         {sourceInventory.refresh_pending
@@ -2884,7 +2918,7 @@ function App() {
                 className="button quiet"
                 type="button"
                 onClick={() => void startFolderScan()}
-                disabled={busy || !sourceInventory?.folder_available}
+                disabled={busy || sourceLoading || !sourceInventory?.folder_available}
               >
                 Scan this folder
               </button>
@@ -2980,10 +3014,10 @@ function App() {
               </div>
             )}
 
-            {sourceLoading ? (
-              <p className="muted-panel">Loading folder contents…</p>
-            ) : !sourceInventory ? (
-              <p className="muted-panel">Folder inventory is unavailable.</p>
+            {!sourceInventory ? (
+              <p className="muted-panel">
+                {sourceLoading ? "Loading folder contents…" : "Folder inventory is unavailable."}
+              </p>
             ) : (
               <>
                 {!sourceInventory.folder_available && sourceFolder && (
@@ -3070,7 +3104,7 @@ function App() {
                             <button
                               className="button quiet"
                               type="button"
-                              disabled={busy || file.availability !== "available"}
+                              disabled={busy || sourceLoading || file.availability !== "available"}
                               onClick={() => {
                                 if (file.photo_id) void rescanSourcePhoto(file.photo_id);
                               }}

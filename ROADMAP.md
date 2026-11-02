@@ -120,6 +120,14 @@ This document tracks completed and planned work. Checked items are complete. See
   - Preserve selected-folder scoping, pagination, folder discovery rules, exclusions, configured symlink boundaries, read-only originals, current filtering semantics, cache invalidation, and missing-file reconciliation behavior.
   - Add regression coverage for fast initial responses and refresh completion, stale/unknown status filtering, errors during background refresh, and unchanged catalog/source files; update README and run backend, web, and production-build checks.
   - Validation: all 150 backend tests and 4 web tests pass; the production UI and Compose service images build, and the focused fast-response/failed-refresh regression passes.
+- [x] Keep Library Source content visible while browsing and refreshing:
+  - Retain the current saved folder list and file page while a folder, page, or status-filter request is loading instead of replacing both panels with loading messages; use a clear, lightweight refreshing indicator.
+  - Cache a bounded set of recently visited Source responses in the browser, keyed by folder, page, and photo filters, and show cached results immediately on revisit while revalidating in the background.
+  - Mark retained/cached data as refreshing or stale until the current request succeeds. Keep request errors visible without discarding the last usable response, and do not let an older request overwrite data for the newly selected folder or filters.
+  - Preserve pagination, selected-folder context, unknown/stale count semantics, live filesystem discovery, scan actions, and all existing read-only and path-safety behavior.
+  - Measure first entry, cold/stale cache, warm revisits, folder changes, and filter/page changes; verify that browsing no longer blanks already-loaded content and that fresh results replace cached data. Add focused UI tests, update README, and run web tests plus the production build.
+  - Validation: the bounded cache is covered for folder/page/filter key separation, least-recently-used eviction, and invalid capacity; all 7 web tests pass and the TypeScript/Vite production build succeeds.
+
 - [x] Make Source photo status indicators compact and recognizable:
   - Replace the textual Original, Processing, Preview, Exact fingerprint, and Visual fingerprint status facts on catalog photo cards with a compact icon row aligned on the same line as the Catalog photo heading.
   - Use inline SVGs without adding an icon dependency: file/check for Original, gear/check for Processing, image for Preview, hash for Exact fingerprint, and aperture/scan for Visual fingerprint.
