@@ -4,22 +4,27 @@ import { updateInboxItem } from "../src/inboxRetry.ts";
 
 test("updating a queued Inbox retry changes only the matching item", () => {
   const items = [
-    { id: "retry", status: "unmatched", error: "old error" },
+    { id: "retry", status: "unmatched", error: "old error", thumbnail: "/thumbnail/retry" },
     { id: "other", status: "unmatched", error: null },
   ];
 
-  assert.deepEqual(
-    updateInboxItem(items, "retry", (item) => ({
+  const updatedItems = updateInboxItem(items, "retry", (item) => ({
       ...item,
       status: "matching",
       error: null,
-    })),
-    [
-      { id: "retry", status: "matching", error: null },
-      { id: "other", status: "unmatched", error: null },
-    ],
-  );
-  assert.deepEqual(items[0], { id: "retry", status: "unmatched", error: "old error" });
+    }));
+
+  assert.equal(updatedItems.length, items.length);
+  assert.deepEqual(updatedItems, [
+    { id: "retry", status: "matching", error: null, thumbnail: "/thumbnail/retry" },
+    { id: "other", status: "unmatched", error: null },
+  ]);
+  assert.deepEqual(items[0], {
+    id: "retry",
+    status: "unmatched",
+    error: "old error",
+    thumbnail: "/thumbnail/retry",
+  });
 });
 
 test("updating an Inbox retry that is not on the current page is a no-op", () => {

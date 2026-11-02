@@ -1793,9 +1793,7 @@ function App() {
                 items_total: current.scan.items_total + 1,
               }
             : current.scan,
-          items: inboxFilterStatus === "unmatched"
-            ? updatedItems.filter((currentItem) => currentItem.id !== item.id)
-            : updatedItems,
+          items: updatedItems,
         };
       });
       setNotice(result.message);
@@ -4104,6 +4102,11 @@ function App() {
                           ? "Queueing retry…"
                           : "Retry Library matching →"}
                       </button>
+                    )}
+                    {item.status === "matching" && (
+                      <span className="text-button compare-button" role="status">
+                        Matching against Library…
+                      </span>
                     )}
                     {inboxRetryErrors[item.id] && (
                       <span className="scan-error" role="alert">

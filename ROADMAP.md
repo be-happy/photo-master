@@ -59,7 +59,7 @@ This document tracks completed and planned work. Checked items are complete. See
 
 - [x] Keep Inbox browsing responsive during an individual Library-match retry:
   - Keep the existing asynchronous match queue and matching behavior; do not make the user wait for a worker result before continuing to browse.
-  - Replace the global busy lock used by an individual retry with per-item progress. After the retry API confirms the task is queued, update that Inbox item to `matching` locally and leave page navigation available.
+  - Replace the global busy lock used by an individual retry with per-item progress. After the retry API confirms the task is queued, update that Inbox item to `matching` locally, replace its retry link with status text in the same card, retain its thumbnail/card position, and leave page navigation available.
   - Avoid awaiting the broad dashboard refresh after an individual retry; rely on the existing periodic Inbox refresh to reconcile the worker's final result. Report queue/API errors explicitly and keep retry state scoped to the affected item.
   - Preserve retry eligibility, duplicate-task prevention, matching status semantics, pagination, and recovery/error behavior. Do not claim or attempt to reduce visual matcher runtime as part of this UX change.
   - Add focused web regression tests for the optimistic item update and stale/off-page no-op; ensure Next is not disabled by an individual retry, verify queue failures remain visible, update README, and run web tests plus the production build.
