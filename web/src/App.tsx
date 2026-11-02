@@ -15,6 +15,7 @@ import {
   SourceInventoryCache,
   sourceInventoryCacheKey,
 } from "./sourceInventoryCache";
+import { updateInboxItem } from "./inboxRetry";
 
 type Photo = {
   id: string;
@@ -990,6 +991,8 @@ function App() {
   const [reprocessingPhotoId, setReprocessingPhotoId] = useState<string | null>(null);
   const [selectedInboxItem, setSelectedInboxItem] = useState<InboxItem | null>(null);
   const [inboxReviewSession, setInboxReviewSession] = useState<InboxReviewSession | null>(null);
+  const [retryingInboxItemIds, setRetryingInboxItemIds] = useState<Set<string>>(() => new Set());
+  const [inboxRetryErrors, setInboxRetryErrors] = useState<Record<string, string>>({});
   const [query, setQuery] = useState("");
   const [camera, setCamera] = useState("");
   const [cameraBucket, setCameraBucket] = useState("");
@@ -1759,18 +1762,53 @@ function App() {
   }
 
   async function retryInboxItemMatch(item: InboxItem) {
-    setBusy(true);
+    setRetryingInboxItemIds((current) => new Set(current).add(item.id));
+    setInboxRetryErrors((current) => {
+      const { [item.id]: _previousError, ...remaining } = current;
+      return remaining;
+    });
     try {
       const result = await api<InboxMatchRetryResult>(
         `/inbox/items/${item.id}/retry-match`,
         { method: "POST" },
       );
-      await refresh(false);
+      setInbox((current) => {
+        const wasUnmatched = current.items.some(
+          (currentItem) => currentItem.id === item.id && currentItem.status === "unmatched",
+        );
+        if (!wasUnmatched) return current;
+
+        const updatedItems = updateInboxItem<InboxItem>(current.items, item.id, (currentItem) => ({
+          ...currentItem,
+          status: "matching",
+          error: null,
+        }));
+        return {
+          ...current,
+          scan: current.scan
+            ? {
+                ...current.scan,
+                unmatched: Math.max(0, current.scan.unmatched - 1),
+                matching_items: current.scan.matching_items + 1,
+                items_total: current.scan.items_total + 1,
+              }
+            : current.scan,
+          items: inboxFilterStatus === "unmatched"
+            ? updatedItems.filter((currentItem) => currentItem.id !== item.id)
+            : updatedItems,
+        };
+      });
       setNotice(result.message);
     } catch (error) {
-      setNotice(error instanceof Error ? error.message : "Could not retry Inbox matching.");
+      const message = error instanceof Error ? error.message : "Could not retry Inbox matching.";
+      setInboxRetryErrors((current) => ({ ...current, [item.id]: message }));
+      setNotice(message);
     } finally {
-      setBusy(false);
+      setRetryingInboxItemIds((current) => {
+        const remaining = new Set(current);
+        remaining.delete(item.id);
+        return remaining;
+      });
     }
   }
 
@@ -4059,11 +4097,18 @@ function App() {
                       <button
                         className="text-button compare-button"
                         type="button"
-                        disabled={busy}
+                        disabled={busy || retryingInboxItemIds.has(item.id)}
                         onClick={() => void retryInboxItemMatch(item)}
                       >
-                        Retry Library matching →
+                        {retryingInboxItemIds.has(item.id)
+                          ? "Queueing retry…"
+                          : "Retry Library matching →"}
                       </button>
+                    )}
+                    {inboxRetryErrors[item.id] && (
+                      <span className="scan-error" role="alert">
+                        Could not queue Library matching: {inboxRetryErrors[item.id]}
+                      </span>
                     )}
                     <button
                       className="text-button compare-button"
