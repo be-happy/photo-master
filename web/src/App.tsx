@@ -2930,6 +2930,11 @@ function App() {
                     )}
                   </div>
                 )}
+                {visibleSourceFolders.some((folder) => folder.available === null) && (
+                  <p className="source-folder-availability-hint">
+                    Folder availability is checked when opened.
+                  </p>
+                )}
                 {!sourceInventory ? (
                   <p className="muted-panel">
                     {sourceLoading ? "Loading folders…" : "Folder list unavailable."}
@@ -2990,11 +2995,6 @@ function App() {
                             </div>
                             {folder.is_new && <span className="source-folder-new">New / unknown</span>}
                             {folder.available === false && <span className="source-folder-unavailable">Unavailable</span>}
-                            {folder.available === null && (
-                              <span className="source-folder-availability-unchecked">
-                                Availability checked when opened
-                              </span>
-                            )}
                           </div>
                           <div className="source-folder-actions">
                             <button

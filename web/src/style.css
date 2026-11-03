@@ -444,7 +444,7 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
 .source-folder-status-icons .source-status-icon svg { width: 13px; height: 13px; }
 .source-folder-status-icons .state-unknown { color: #a3a597; font-size: 11px; font-weight: 700; }
 .source-folder-unavailable { margin-left: auto; color: #e2bd77; font-size: 9px; }
-.source-folder-availability-unchecked { color: var(--muted); font-size: 9px; }
+.source-folder-availability-hint { margin: 0; color: var(--muted); font-size: 9px; }
 .source-folder-new { color: var(--accent); font-size: 8px; font-weight: 600; }
 .source-folder-row.new { border-bottom-color: #49533a; }
 .source-icon-action { display: inline-grid; flex: 0 0 auto; place-items: center; width: 30px; height: 30px; padding: 0; color: #b6c98a; }
