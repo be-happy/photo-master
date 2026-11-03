@@ -18,6 +18,14 @@ import {
   sourceInventoryPollInterval,
 } from "./sourceInventoryCache";
 import { updateInboxItem } from "./inboxRetry";
+import {
+  addNotification,
+  markNotificationsRead,
+  notificationKindForMessage,
+  unreadNotificationCount,
+  type AppNotification,
+  type NotificationKind,
+} from "./notifications";
 
 type Photo = {
   id: string;
@@ -934,9 +942,6 @@ function App() {
   const [trash, setTrash] = useState<TrashItem[]>([]);
   const [trashOffset, setTrashOffset] = useState(0);
   const [trashTotal, setTrashTotal] = useState(0);
-  const [damagedTrashReport, setDamagedTrashReport] = useState<DamagedTrashResult | null>(null);
-  const [exactTrashReport, setExactTrashReport] = useState<InboxExactTrashResult | null>(null);
-  const [restoreNotice, setRestoreNotice] = useState("");
   const [activeView, setActiveView] = useState<
     "library" | "source" | "inbox" | "trash" | "activity" | "report" | "preview-issues"
   >("library");
@@ -989,7 +994,6 @@ function App() {
   const [unsupportedLoading, setUnsupportedLoading] = useState(false);
   const [library, setLibrary] = useState<LibraryState | null>(null);
   const [selectedPhoto, setSelectedPhoto] = useState<Photo | null>(null);
-  const [previewRescanNotice, setPreviewRescanNotice] = useState("");
   const [previewVersion, setPreviewVersion] = useState(0);
   const [reprocessingPhotoId, setReprocessingPhotoId] = useState<string | null>(null);
   const [selectedInboxItem, setSelectedInboxItem] = useState<InboxItem | null>(null);
@@ -1006,7 +1010,10 @@ function App() {
   const [fileType, setFileType] = useState("");
   const [gps, setGps] = useState<"" | "present" | "missing">("");
   const [includeMissing, setIncludeMissing] = useState(false);
-  const [notice, setNotice] = useState("");
+  const [notifications, setNotifications] = useState<AppNotification[]>([]);
+  const [notificationsOpen, setNotificationsOpen] = useState(false);
+  const notificationsOpenRef = useRef(false);
+  notificationsOpenRef.current = notificationsOpen;
   const [busy, setBusy] = useState(false);
   const [retryingPreviewIssues, setRetryingPreviewIssues] = useState(false);
   const [recoveringPhotoJobs, setRecoveringPhotoJobs] = useState(false);
@@ -1015,6 +1022,27 @@ function App() {
   const [exclusionDraft, setExclusionDraft] = useState("");
   const [exclusionsOpen, setExclusionsOpen] = useState(false);
   const [savingExclusions, setSavingExclusions] = useState(false);
+  const unreadNotifications = unreadNotificationCount(notifications);
+  const notify = useCallback((
+    message: string,
+    kind: NotificationKind = notificationKindForMessage(message),
+    details: string[] = [],
+  ) => {
+    if (!message.trim()) return;
+    setNotifications((current) =>
+      addNotification(
+        current,
+        message,
+        kind,
+        Date.now(),
+        notificationsOpenRef.current,
+        details,
+      ),
+    );
+  }, []);
+  const setNotice = useCallback((message: string) => {
+    if (message) notify(message);
+  }, [notify]);
   const inboxPageTotal = inbox.scan
     ? inboxFilterStatus
       ? inboxStatusCount(inbox.scan, inboxFilterStatus)
@@ -1111,16 +1139,13 @@ function App() {
   }, [refresh]);
 
   useEffect(() => {
-    if (!restoreNotice) return;
-    const timer = window.setTimeout(() => setRestoreNotice(""), 5000);
-    return () => window.clearTimeout(timer);
-  }, [restoreNotice]);
-
-  useEffect(() => {
-    if (!damagedTrashReport) return;
-    const timer = window.setTimeout(() => setDamagedTrashReport(null), 5000);
-    return () => window.clearTimeout(timer);
-  }, [damagedTrashReport]);
+    if (!notificationsOpen) return;
+    function handleNotificationKeyDown(event: KeyboardEvent) {
+      if (event.key === "Escape") setNotificationsOpen(false);
+    }
+    window.addEventListener("keydown", handleNotificationKeyDown);
+    return () => window.removeEventListener("keydown", handleNotificationKeyDown);
+  }, [notificationsOpen]);
 
   useEffect(() => {
     api<ExclusionSettings>("/settings/exclusions")
@@ -1714,7 +1739,7 @@ function App() {
     const scan = inbox.scan;
     if (!scan || inboxStatusCount(scan, status) === 0) return;
 
-    setExactTrashReport(null);
+
     setActiveView("inbox");
     setInboxFilterStatus(null);
     setInboxOffset(0);
@@ -1746,7 +1771,6 @@ function App() {
       }
       setInboxReviewSession({ scanId: scan.id, status, items, index: 0 });
       setSelectedInboxItem(items[0]);
-      setNotice("");
     } catch (error) {
       setNotice(error instanceof Error ? error.message : "Could not load comparison candidates.");
     } finally {
@@ -1971,7 +1995,6 @@ function App() {
       return;
     }
     setBusy(true);
-    setExactTrashReport(null);
     try {
       const result = await api<InboxExactTrashResult>(
         `/inbox/scans/${session.scanId}/exact/trash`,
@@ -1980,12 +2003,13 @@ function App() {
           body: JSON.stringify({ item_ids: session.items.map((item) => item.id) }),
         },
       );
-      setExactTrashReport(result);
       await refresh(false);
       setInboxReviewSession(null);
       setSelectedInboxItem(null);
-      setNotice(
+      notify(
         `Moved ${result.moved.toLocaleString()} exact-match ${result.moved === 1 ? "file" : "files"} to Trash; ${result.failed.length.toLocaleString()} failed. Library originals were not changed.`,
+        result.failed.length > 0 ? "warning" : "success",
+        result.failed.map((item) => `${item.relative_path}: ${item.error}`),
       );
     } catch (error) {
       setNotice(error instanceof Error ? error.message : "Could not move exact matches to Trash.");
@@ -2005,19 +2029,23 @@ function App() {
       return;
     }
     setBusy(true);
-    setDamagedTrashReport(null);
     try {
       const result = await api<DamagedTrashResult>("/inbox/damaged/trash", {
         method: "POST",
       });
-      setDamagedTrashReport(result);
       await refresh(false);
       const moved = result.results.filter((item) => item.status === "trashed").length;
-      const failed = result.results.length - moved;
-      setNotice(
+      const failures = result.results.filter((item) => item.status === "failed");
+      notify(
         result.results.length === 0
           ? "No damaged Inbox files remained to move."
-          : `Moved ${moved} damaged file${moved === 1 ? "" : "s"} to Trash/Damaged; ${failed} failed. See per-file results below.`,
+          : `Moved ${moved} damaged file${moved === 1 ? "" : "s"} to Trash/Damaged; ${failures.length} failed.`,
+        failures.length > 0 ? "warning" : "success",
+        result.results.map((item) =>
+          item.status === "trashed"
+            ? `${item.relative_path} → Trash/${item.trash_relative_path}`
+            : `${item.relative_path}: not moved: ${item.error ?? "unknown error"}`,
+        ),
       );
     } catch (error) {
       setNotice(
@@ -2035,8 +2063,7 @@ function App() {
     try {
       await api<TrashItem>(`/trash/${item.action_id}/restore`, { method: "POST" });
       await refresh(false);
-      setNotice("");
-      setRestoreNotice(`Restored ${item.relative_path} to the inbox.`);
+      notify(`Restored ${item.relative_path} to the Inbox.`, "success");
     } catch (error) {
       const message = error instanceof Error
         ? error.message
@@ -2271,6 +2298,99 @@ function App() {
               {workers.paused ? "Resume" : "Pause"}
             </span>
           </button>
+          <div className="notification-center">
+            <button
+              className={`button quiet notification-toggle ${notificationsOpen ? "active" : ""}`}
+              type="button"
+              aria-label={
+                unreadNotifications
+                  ? `Notifications, ${unreadNotifications} unread`
+                  : "Notifications"
+              }
+              aria-expanded={notificationsOpen}
+              aria-controls="notification-panel"
+              onClick={() => {
+                const willOpen = !notificationsOpen;
+                if (willOpen) {
+                  setNotifications((current) => markNotificationsRead(current));
+                }
+                setNotificationsOpen(willOpen);
+              }}
+            >
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M18 9a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9" />
+                <path d="M10 21h4" />
+              </svg>
+              {unreadNotifications > 0 && (
+                <span className="notification-count">
+                  {unreadNotifications > 99 ? "99+" : unreadNotifications}
+                </span>
+              )}
+            </button>
+            {notificationsOpen && (
+              <section
+                className="notification-panel"
+                id="notification-panel"
+                aria-label="Notifications"
+              >
+                <div className="notification-panel-header">
+                  <div>
+                    <h2>Notifications</h2>
+                    <span>
+                      {notifications.length
+                        ? `${notifications.length} recent · this session only`
+                        : "No notifications"}
+                    </span>
+                  </div>
+                  <button
+                    className="text-button"
+                    type="button"
+                    disabled={notifications.length === 0}
+                    onClick={() => setNotifications([])}
+                  >
+                    Clear all
+                  </button>
+                </div>
+                {notifications.length === 0 ? (
+                  <p className="notification-empty">Updates and errors will appear here.</p>
+                ) : (
+                  <ol className="notification-list">
+                    {notifications.map((notification) => (
+                      <li
+                        className={`notification-item ${notification.kind}${notification.read ? " read" : ""}`}
+                        key={notification.id}
+                      >
+                        <div className="notification-message">
+                          <span className="notification-kind">
+                            {notification.kind}
+                          </span>
+                          {!notification.read && (
+                            <span className="notification-unread">New</span>
+                          )}
+                        </div>
+                        <p>{notification.message}</p>
+                        <time dateTime={new Date(notification.created_at).toISOString()}>
+                          {new Date(notification.created_at).toLocaleString()}
+                        </time>
+                        {notification.details.length > 0 && (
+                          <details className="notification-details">
+                            <summary>
+                              Details ({notification.details.length.toLocaleString()})
+                            </summary>
+                            <ul>
+                              {notification.details.map((detail, index) => (
+                                <li key={`${notification.id}:${index}`}>{detail}</li>
+                              ))}
+                            </ul>
+                          </details>
+                        )}
+                      </li>
+                    ))}
+                  </ol>
+                )}
+              </section>
+            )}
+          </div>
         </div>
       </header>
 
@@ -2375,47 +2495,6 @@ function App() {
             </div>
           </form>
         </section>
-      )}
-
-      {notice && <div className="notice" role="alert">{notice}</div>}
-      {restoreNotice && (
-        <div className="restore-toast" role="status" aria-live="polite">
-          {restoreNotice}
-        </div>
-      )}
-      {damagedTrashReport && (
-        <details className="damaged-trash-report">
-          <summary>
-            Damaged-file move results:{" "}
-            {damagedTrashReport.results.filter((item) => item.status === "trashed").length} moved,{" "}
-            {damagedTrashReport.results.filter((item) => item.status === "failed").length} failed
-          </summary>
-          <ul>
-            {damagedTrashReport.results.map((item) => (
-              <li key={item.inbox_item_id}>
-                <code>{item.relative_path}</code>
-                {item.status === "trashed"
-                  ? ` → Trash/${item.trash_relative_path}`
-                  : ` · not moved: ${item.error ?? "unknown error"}`}
-              </li>
-            ))}
-          </ul>
-        </details>
-      )}
-      {exactTrashReport && exactTrashReport.failed.length > 0 && (
-        <details className="damaged-trash-report" open>
-          <summary>
-            Exact-match move results: {exactTrashReport.moved.toLocaleString()} moved,{" "}
-            {exactTrashReport.failed.length.toLocaleString()} failed
-          </summary>
-          <ul>
-            {exactTrashReport.failed.map((item) => (
-              <li key={item.inbox_item_id}>
-                <code>{item.relative_path}</code> · not moved: {item.error}
-              </li>
-            ))}
-          </ul>
-        </details>
       )}
 
       {activeView === "activity" ? (
@@ -3861,7 +3940,6 @@ function App() {
                     className="photo-frame preview-button"
                     type="button"
                     onClick={() => {
-                      setPreviewRescanNotice("");
                       setPreviewVersion(0);
                       setSelectedPhoto(photo);
                     }}
@@ -4265,17 +4343,12 @@ function App() {
                   disabled={reprocessingPhotoId === selectedPhoto.id || busy}
                   onClick={() => void rescanSourcePhoto(
                     selectedPhoto.id,
-                    setPreviewRescanNotice,
+                    setNotice,
                     () => setPreviewVersion(Date.now()),
                   )}
                 >
                   {reprocessingPhotoId === selectedPhoto.id ? "Reprocessing…" : "Reprocess photo"}
                 </button>
-              )}
-              {previewRescanNotice && (
-                <p className="preview-rescan-notice" role="status" aria-live="polite">
-                  {previewRescanNotice}
-                </p>
               )}
               {selectedPhoto.availability === "missing" && (
                 <p className="missing-detail">The original is unavailable; this cached preview remains in the catalog.</p>

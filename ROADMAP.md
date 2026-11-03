@@ -28,6 +28,14 @@ This document tracks completed and planned work. Checked items are complete. See
 
 ## Near term
 
+- [x] Collect application notifications in a floating panel and keep navigation visible while scrolling:
+  - Route existing application notices, errors, and action results—including Inbox damaged-file moves and Trash restores—into one notification center instead of showing separate transient panels.
+  - Add a notification control to the shared top bar with an unread-count badge. Opening the panel marks current entries read; provide a clear-all action and timestamps. Keep the latest 100 entries in page-session memory only; do not persist across reloads.
+  - Deduplicate identical notifications repeated by background polling so refresh loops do not flood the panel. Keep actionable errors visible until the user reviews or clears them.
+  - Make the shared header and page navigation sticky at the top during scroll, with an opaque background and appropriate stacking order. Preserve existing control positions, equal-width tabs, and horizontal tab scrolling on narrow screens.
+  - Add focused UI tests for notification creation, unread state, mark-read, clearing, deduplication, and session-only lifecycle. Verify sticky behavior and no content overlap at desktop and mobile widths. Update README and run web tests and the production build.
+  - Validation: all 18 web tests pass and the production web image builds. Browser checks confirm the notification panel opens within the viewport, the header stays fixed while scrolling, and the navigation and notification control do not overlap at mobile width.
+
 - [x] Keep top navigation controls consistent across pages:
   - Keep the shared header in normal document flow; do not make it sticky or fixed.
   - Give every page-navigation tab the same width and stable position across views. Show changing item counts in compact badges that do not resize tabs.
