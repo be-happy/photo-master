@@ -2987,20 +2987,29 @@ function App() {
                           </div>
                           <div className="source-folder-actions">
                             <button
-                              className="button quiet source-scan-folder"
+                              className="button quiet source-icon-action"
                               type="button"
+                              aria-label={`Calculate counts for ${folder.relative_path}`}
+                              title="Calculate folder counts"
                               disabled={busy || sourceLoading || sourceInventory.refresh_pending}
                               onClick={() => void recalculateSourceCounts(folder.relative_path)}
                             >
-                              Calculate counts
+                              <svg viewBox="0 0 24 24" aria-hidden="true">
+                                <path d="M4 19.5h16M7 16v-5m5 5V5m5 11v-8" />
+                              </svg>
                             </button>
                             <button
-                              className="button quiet source-scan-folder"
+                              className="button quiet source-icon-action"
                               type="button"
+                              aria-label={`Scan folder ${folder.relative_path}`}
+                              title="Scan folder"
                               disabled={busy || sourceLoading || folder.available === false}
                               onClick={() => void startFolderScan(folder.relative_path)}
                             >
-                              Scan folder
+                              <svg viewBox="0 0 24 24" aria-hidden="true">
+                                <path d="M3.5 7h6l2 2h9a1.5 1.5 0 0 1 1.5 1.5v7a1.5 1.5 0 0 1-1.5 1.5h-17A1.5 1.5 0 0 1 2 17.5v-9A1.5 1.5 0 0 1 3.5 7Z" />
+                                <path d="M15.5 12v5m-2.5-2.5h5" />
+                              </svg>
                             </button>
                           </div>
                         </div>
@@ -3061,21 +3070,30 @@ function App() {
               </div>
               {sourceFolder && (
                 <button
-                  className="button quiet"
+                  className="button quiet source-icon-action"
                   type="button"
+                  aria-label={`Calculate counts for ${sourceFolder}`}
+                  title="Calculate folder counts"
                   disabled={sourceLoading || sourceInventory?.refresh_pending}
                   onClick={() => void recalculateSourceCounts(sourceFolder)}
                 >
-                  Calculate folder counts
+                  <svg viewBox="0 0 24 24" aria-hidden="true">
+                    <path d="M4 19.5h16M7 16v-5m5 5V5m5 11v-8" />
+                  </svg>
                 </button>
               )}
               <button
-                className="button quiet"
+                className="button quiet source-icon-action"
                 type="button"
+                aria-label={`Scan ${sourceFolder || "Library root"} folder`}
+                title="Scan this folder"
                 onClick={() => void startFolderScan()}
                 disabled={busy || sourceLoading || !sourceInventory?.folder_available}
               >
-                Scan this folder
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M3.5 7h6l2 2h9a1.5 1.5 0 0 1 1.5 1.5v7a1.5 1.5 0 0 1-1.5 1.5h-17A1.5 1.5 0 0 1 2 17.5v-9A1.5 1.5 0 0 1 3.5 7Z" />
+                  <path d="M15.5 12v5m-2.5-2.5h5" />
+                </svg>
               </button>
             </div>
 
