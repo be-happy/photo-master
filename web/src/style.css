@@ -429,7 +429,7 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
 .source-scan-state.failed { border-color: #6a463b; background: #382923; }
 .source-scan-state.failed strong, .source-scan-state.failed span { color: #ffd9c8; }
 .source-folder-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 240px), 1fr)); align-items: start; gap: 4px 18px; }
-.source-folder-row { display: grid; gap: 6px; padding: 8px 0; border-bottom: 1px solid #30312c; }
+.source-folder-row { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; padding: 8px 0; border-bottom: 1px solid #30312c; }
 .source-folder-row-main { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 6px; }
 .source-folder-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 5px; }
 .source-folder-title { display: grid; gap: 4px; min-width: 0; }
@@ -451,7 +451,7 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
 .source-icon-action svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
 .source-current-folder > .source-icon-action { width: 36px; height: 36px; }
 .source-current-folder > .source-icon-action svg { width: 18px; height: 18px; }
-.source-folder-counts { display: flex; align-items: center; width: max-content; color: var(--muted); font-size: 10px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.source-folder-counts { display: flex; align-items: center; justify-content: center; width: 100%; color: var(--muted); font-size: 10px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .source-folder-counts strong { color: #d1d4c9; font-weight: 600; }
 .source-folder-counts .stale { position: relative; }
 .source-folder-counts .stale::before { position: absolute; right: 100%; margin-right: 2px; color: var(--muted); content: "~"; }
@@ -525,7 +525,7 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
  .source-status { text-align: left; }
  .source-folder-row-main { grid-template-columns: minmax(0, 1fr); }
  .source-folder-filters { grid-template-columns: repeat(2, minmax(100px, 1fr)); }
- .source-folder-actions { justify-content: flex-start; }
+ .source-folder-actions { justify-content: flex-end; }
  .source-folder-unavailable { margin-left: 0; }
  .source-metadata { grid-template-columns: repeat(2, minmax(0, 1fr)); }
  .source-pagination { align-items: flex-start; flex-direction: column; }
