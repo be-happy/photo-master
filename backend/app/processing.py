@@ -438,6 +438,17 @@ def visual_fingerprints(path: Path) -> tuple[str, str]:
         image.close()
 
 
+def storyboard_visual_fingerprints(
+    frame_paths: list[Path],
+) -> list[dict[str, str]]:
+    return [
+        {"hash": visual_hash, "color": color_hash}
+        for visual_hash, color_hash in (
+            visual_fingerprints(frame_path) for frame_path in frame_paths
+        )
+    ]
+
+
 def visual_analysis_fingerprints(path: Path) -> tuple[str, str, list[str]]:
     image, _ = _source_image_and_metadata(path)
     try:

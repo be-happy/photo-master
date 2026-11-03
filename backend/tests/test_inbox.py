@@ -20,6 +20,7 @@ from app.processing import (
     analyze_photo as analyze_regular_photo,
     create_thumbnail,
     extract_metadata,
+    storyboard_visual_fingerprints,
     visual_analysis_fingerprints,
 )
 from app.db import Base
@@ -1003,6 +1004,13 @@ def test_video_inbox_uses_dedicated_queue_and_matches_exact_bytes_only(
         scan_id = scan.id
         db.commit()
 
+    hash_file = tasks._sha256_file
+
+    def hash_inbox_only(path: Path) -> str:
+        assert not path.is_relative_to(photo_root)
+        return hash_file(path)
+
+    monkeypatch.setattr(tasks, "_sha256_file", hash_inbox_only)
     tasks.scan_inbox.run(str(scan_id))
 
     assert queued_options == [{"queue": tasks.VIDEO_QUEUE}]
@@ -1098,8 +1106,184 @@ def test_video_photo_jobs_use_dedicated_queue_and_store_exact_fingerprint(
         assert fingerprint.visual_hash is None
         assert fingerprint.visual_color_hash is None
         assert fingerprint.visual_region_hashes is None
+        assert fingerprint.storyboard_fingerprints is not None
+        assert len(fingerprint.storyboard_fingerprints) < 700
+        assert len(json.loads(fingerprint.storyboard_fingerprints)) == 3
         assert db.scalar(select(PhotoVisualBucket.photo_id)) is None
     assert source_path.read_bytes() == original_bytes
+
+
+def test_video_storyboard_fingerprints_suggest_possible_match(
+    inbox_client, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    client, test_session, photo_root, inbox_root = inbox_client
+    _mock_video_analysis(monkeypatch)
+    original_path = photo_root / "library.mov"
+    incoming_path = inbox_root / "reencoded.mov"
+    original_bytes = b"library video bytes"
+    incoming_bytes = b"re-encoded video bytes"
+    original_path.write_bytes(original_bytes)
+    incoming_path.write_bytes(incoming_bytes)
+
+    storyboard_dir = tmp_path / "library-storyboard"
+    storyboard_dir.mkdir()
+    frame_paths = []
+    for frame_index in range(3):
+        frame_path = storyboard_dir / f"{frame_index}.jpg"
+        _visual_fixture().save(frame_path, format="JPEG")
+        frame_paths.append(frame_path)
+    library_storyboard_fingerprints = json.dumps(
+        storyboard_visual_fingerprints(frame_paths)
+    )
+
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        db.add(source)
+        db.flush()
+        photo = Photo(
+            source_id=source.id,
+            file_path=str(original_path),
+            file_name=original_path.name,
+            file_size=len(original_bytes),
+            availability="available",
+            is_video=True,
+            video_frame_count=3,
+        )
+        scan = InboxScan(status="queued")
+        db.add_all([photo, scan])
+        db.flush()
+        db.add(
+            PhotoFingerprint(
+                photo_id=photo.id,
+                file_size=len(original_bytes),
+                modified_ns=original_path.stat().st_mtime_ns,
+                sha256=tasks._sha256_file(original_path),
+                storyboard_fingerprints=library_storyboard_fingerprints,
+            )
+        )
+        photo_id = photo.id
+        scan_id = scan.id
+        db.commit()
+
+    hash_file = tasks._sha256_file
+
+    def hash_inbox_only(path: Path) -> str:
+        assert not path.is_relative_to(photo_root)
+        return hash_file(path)
+
+    monkeypatch.setattr(tasks, "_sha256_file", hash_inbox_only)
+    tasks.scan_inbox.run(str(scan_id))
+
+    result = client.get(f"/api/inbox?scan_id={scan_id}").json()
+    item_result = result["items"][0]
+    assert item_result["status"] == "possible_match"
+    assert [
+        match["photo"]["id"] for match in item_result["visual_matches"]
+    ] == [str(photo_id)]
+    assert original_path.read_bytes() == original_bytes
+    assert incoming_path.read_bytes() == incoming_bytes
+    with test_session() as db:
+        item = db.scalar(select(InboxItem).where(InboxItem.scan_id == scan_id))
+        assert item is not None
+        assert item.storyboard_fingerprints is not None
+        assert len(item.storyboard_fingerprints) < 700
+        assert len(json.loads(item.storyboard_fingerprints)) == 3
+
+
+def test_video_storyboard_match_requires_two_supporting_frames() -> None:
+    matching_frame = {"hash": "0000000000000000", "color": "11" * 24}
+    different_frame = {"hash": "ffffffffffffffff", "color": "ff" * 24}
+    query = json.dumps([matching_frame] * 3)
+
+    assert tasks._video_storyboard_distance(
+        query, json.dumps([matching_frame, matching_frame, different_frame])
+    ) == (2, 0)
+    assert (
+        tasks._video_storyboard_distance(
+            query, json.dumps([matching_frame, different_frame, different_frame])
+        )
+        is None
+    )
+    assert (
+        tasks._video_storyboard_distance(
+            query, json.dumps([matching_frame, matching_frame])
+        )
+        is None
+    )
+
+
+def test_video_visual_candidates_are_available_video_only_and_limited(
+    inbox_client,
+) -> None:
+    _client, test_session, photo_root, _inbox_root = inbox_client
+    original_bytes = b"library clip"
+    storyboard_fingerprints = json.dumps(
+        [
+            {"hash": "0000000000000000", "color": "11" * 24},
+            {"hash": "1111111111111111", "color": "22" * 24},
+            {"hash": "2222222222222222", "color": "33" * 24},
+        ]
+    )
+    candidates = []
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        db.add(source)
+        db.flush()
+        for index in range(7):
+            path = photo_root / f"video-{index}.mov"
+            path.write_bytes(original_bytes)
+            photo = Photo(
+                source_id=source.id,
+                file_path=str(path),
+                file_name=path.name,
+                availability="available" if index < 6 else "offline",
+                is_video=True,
+            )
+            db.add(photo)
+            db.flush()
+            db.add(
+                PhotoFingerprint(
+                    photo_id=photo.id,
+                    file_size=len(original_bytes),
+                    modified_ns=path.stat().st_mtime_ns,
+                    sha256=tasks._sha256_file(path),
+                    storyboard_fingerprints=storyboard_fingerprints,
+                )
+            )
+            candidates.append(photo.id)
+        image_path = photo_root / "still.jpg"
+        image_path.write_bytes(original_bytes)
+        still = Photo(
+            source_id=source.id,
+            file_path=str(image_path),
+            file_name=image_path.name,
+            availability="available",
+            is_video=False,
+        )
+        db.add(still)
+        db.flush()
+        db.add(
+            PhotoFingerprint(
+                photo_id=still.id,
+                file_size=len(original_bytes),
+                modified_ns=image_path.stat().st_mtime_ns,
+                sha256=tasks._sha256_file(image_path),
+                storyboard_fingerprints=storyboard_fingerprints,
+            )
+        )
+        db.commit()
+
+        metrics: dict[str, int | float] = {}
+        matches = tasks._video_visual_candidates(
+            db, storyboard_fingerprints, metrics
+        )
+
+    assert [photo.id for photo, _distance in matches] == candidates[:5]
+    assert metrics["visual_fingerprint_rows"] == 6
+    assert metrics["visual_ranked_candidates"] == 6
+    assert metrics["visual_fingerprint_scan_ms"] >= 0
+    assert metrics["visual_candidate_scoring_ms"] >= 0
+    assert metrics["visual_candidate_photo_load_ms"] >= 0
 
 
 def test_incomplete_inbox_scan_does_not_reconcile_unsupported_files(

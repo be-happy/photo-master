@@ -29,6 +29,7 @@ def init_db() -> None:
     ensure_scan_pipeline_columns(engine)
     ensure_scan_scope_column(engine)
     ensure_video_metadata_columns(engine)
+    ensure_video_storyboard_fingerprint_columns(engine)
 
 
 def ensure_photo_processing_error_column(bind: Engine) -> None:
@@ -145,3 +146,16 @@ def ensure_video_metadata_columns(bind: Engine) -> None:
                             f"{column_name} {column_type}"
                         )
                     )
+
+
+def ensure_video_storyboard_fingerprint_columns(bind: Engine) -> None:
+    for table_name in ("photo_fingerprints", "inbox_items"):
+        columns = {column["name"] for column in inspect(bind).get_columns(table_name)}
+        if "storyboard_fingerprints" not in columns:
+            with bind.begin() as connection:
+                connection.execute(
+                    text(
+                        f"ALTER TABLE {table_name} "
+                        "ADD COLUMN storyboard_fingerprints TEXT"
+                    )
+                )

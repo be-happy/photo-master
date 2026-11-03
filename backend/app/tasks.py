@@ -70,6 +70,7 @@ from app.processing import (
     analyze_photo,
     is_video_path,
     visual_analysis_fingerprints,
+    storyboard_visual_fingerprints,
     visual_hash_bands,
     visual_hash_distance_values,
     visual_hash_values,
@@ -154,6 +155,10 @@ _MIN_VISUAL_COLOR_SIMILARITY = 0.65
 _MAX_REGIONAL_VISUAL_DISTANCE = 4
 _MIN_REGIONAL_VISUAL_SUPPORT = 2
 _MAX_VISUAL_CANDIDATES_TO_VERIFY = 20
+_MAX_VIDEO_FRAME_HASH_DISTANCE = 8
+_MIN_VIDEO_FRAME_COLOR_SIMILARITY = 0.7
+_MIN_VIDEO_FRAME_SUPPORT = 2
+_MAX_VIDEO_MATCH_RESULTS = 5
 
 
 def _worker_key(hostname: str, kind: str) -> str:
@@ -1295,6 +1300,136 @@ def _visual_candidates(
         metrics["geometric_verification_count"] = verification_count
         metrics["verified_candidates"] = len(verified)
     return verified[:5]
+
+
+def _decode_storyboard_fingerprints(
+    value: str | None,
+) -> list[tuple[str, str]] | None:
+    if value is None:
+        return None
+    try:
+        frames = json.loads(value)
+        if not isinstance(frames, list) or len(frames) != 3:
+            return None
+        decoded = []
+        for frame in frames:
+            if not isinstance(frame, dict):
+                return None
+            visual_hash = frame.get("hash")
+            color_hash = frame.get("color")
+            if (
+                not isinstance(visual_hash, str)
+                or not visual_hash
+                or not isinstance(color_hash, str)
+                or len(bytes.fromhex(color_hash)) != 24
+            ):
+                return None
+            visual_hash_values(visual_hash)
+            decoded.append((visual_hash, color_hash))
+        return decoded
+    except (TypeError, ValueError):
+        logger.warning("Ignoring malformed video storyboard fingerprints")
+        return None
+
+
+def _video_storyboard_distance(
+    query_value: str | None, catalog_value: str | None
+) -> tuple[int, int] | None:
+    query_frames = _decode_storyboard_fingerprints(query_value)
+    catalog_frames = _decode_storyboard_fingerprints(catalog_value)
+    if query_frames is None or catalog_frames is None:
+        return None
+
+    distances = []
+    for (query_hash, query_color), (catalog_hash, catalog_color) in zip(
+        query_frames, catalog_frames, strict=True
+    ):
+        distance = visual_hash_distance_values(
+            visual_hash_values(query_hash),
+            visual_hash_values(catalog_hash),
+        )
+        if (
+            distance <= _MAX_VIDEO_FRAME_HASH_DISTANCE
+            and visual_color_similarity(query_color, catalog_color)
+            >= _MIN_VIDEO_FRAME_COLOR_SIMILARITY
+        ):
+            distances.append(distance)
+
+    if len(distances) < _MIN_VIDEO_FRAME_SUPPORT:
+        return None
+    average_distance = sum(distances) / len(distances)
+    if average_distance > 6:
+        return None
+    return len(distances), round(average_distance)
+
+
+def _video_visual_candidates(
+    db,
+    storyboard_fingerprints: str | None,
+    metrics: dict[str, int | float] | None = None,
+) -> list[tuple[Photo, int]]:
+    if _decode_storyboard_fingerprints(storyboard_fingerprints) is None:
+        return []
+    fingerprint_scan_started = time.perf_counter()
+    rows = db.execute(
+        select(
+            Photo.id,
+            Photo.file_path,
+            PhotoFingerprint.storyboard_fingerprints,
+        )
+        .join(PhotoFingerprint, PhotoFingerprint.photo_id == Photo.id)
+        .where(
+            Photo.is_video.is_(True),
+            Photo.availability == "available",
+            PhotoFingerprint.storyboard_fingerprints.is_not(None),
+        )
+    ).all()
+    if metrics is not None:
+        metrics["visual_fingerprint_scan_ms"] = (
+            time.perf_counter() - fingerprint_scan_started
+        ) * 1000
+        metrics["visual_fingerprint_rows"] = len(rows)
+
+    scoring_started = time.perf_counter()
+    ranked_candidates = []
+    for photo_id, file_path, catalog_fingerprints in rows:
+        score = _video_storyboard_distance(
+            storyboard_fingerprints, catalog_fingerprints
+        )
+        if score is not None:
+            support, distance = score
+            ranked_candidates.append((-support, distance, file_path, photo_id))
+    ranked_candidates.sort()
+    if metrics is not None:
+        metrics["visual_candidate_scoring_ms"] = (
+            time.perf_counter() - scoring_started
+        ) * 1000
+        metrics["visual_ranked_candidates"] = len(ranked_candidates)
+
+    candidate_rows = ranked_candidates[:_MAX_VIDEO_MATCH_RESULTS]
+    photo_load_started = time.perf_counter()
+    if candidate_rows:
+        photos_by_id = {
+            photo.id: photo
+            for photo in db.scalars(
+                select(Photo).where(
+                    Photo.id.in_(
+                        [photo_id for _, _, _, photo_id in candidate_rows]
+                    )
+                )
+            ).all()
+        }
+    else:
+        photos_by_id = {}
+    if metrics is not None:
+        metrics["visual_candidate_photo_load_ms"] = (
+            time.perf_counter() - photo_load_started
+        ) * 1000
+    return [
+        (photos_by_id[photo_id], distance)
+        for _, distance, _, photo_id in candidate_rows
+        if photo_id in photos_by_id
+    ]
 
 
 def _scan_exclusion_patterns(db, scan_type: str, scan_id: UUID) -> list[str]:
@@ -2494,6 +2629,7 @@ def process_inbox_item(self, item_id: str, scan_id_text: str) -> None:
                 inbox_item.visual_hash = None
                 inbox_item.visual_color_hash = None
                 inbox_item.visual_region_hashes = None
+                inbox_item.storyboard_fingerprints = None
                 inbox_item.status = "processing"
                 db.execute(
                     delete(InboxMatch).where(InboxMatch.inbox_item_id == inbox_item.id)
@@ -2518,6 +2654,9 @@ def process_inbox_item(self, item_id: str, scan_id_text: str) -> None:
                         inbox_item.visual_hash = None
                         inbox_item.visual_color_hash = None
                         inbox_item.visual_region_hashes = None
+                        inbox_item.storyboard_fingerprints = json.dumps(
+                            storyboard_visual_fingerprints(storyboard_paths)
+                        )
                     else:
                         (
                             metadata,
@@ -2526,6 +2665,7 @@ def process_inbox_item(self, item_id: str, scan_id_text: str) -> None:
                             region_hashes,
                         ) = analyze_photo(resolved_path, thumbnail_path)
                         inbox_item.visual_region_hashes = json.dumps(region_hashes)
+                        inbox_item.storyboard_fingerprints = None
                     final_stat = resolved_path.stat()
                     if (final_stat.st_size, final_stat.st_mtime_ns) != (
                         file_stat.st_size,
@@ -2544,6 +2684,7 @@ def process_inbox_item(self, item_id: str, scan_id_text: str) -> None:
                     inbox_item.visual_hash = None
                     inbox_item.visual_color_hash = None
                     inbox_item.visual_region_hashes = None
+                    inbox_item.storyboard_fingerprints = None
                     inbox_item.status = "damaged"
                     inbox_item.error = truncate_error_message(
                         f"Image could not be analyzed: {error}"
@@ -2653,18 +2794,23 @@ def process_inbox_match(self, item_id: str, scan_id_text: str) -> None:
                     for matched_photo_id in exact_photo_ids
                 )
             else:
-                candidates = (
-                    _visual_candidates(
-                        db,
-                        inbox_item.visual_hash,
-                        inbox_item.visual_color_hash,
-                        _decode_region_hashes(inbox_item.visual_region_hashes),
-                        resolved_path,
-                        match_metrics,
+                if inbox_item.is_video:
+                    candidates = _video_visual_candidates(
+                        db, inbox_item.storyboard_fingerprints, match_metrics
                     )
-                    if inbox_item.visual_hash and inbox_item.visual_color_hash
-                    else []
-                )
+                else:
+                    candidates = (
+                        _visual_candidates(
+                            db,
+                            inbox_item.visual_hash,
+                            inbox_item.visual_color_hash,
+                            _decode_region_hashes(inbox_item.visual_region_hashes),
+                            resolved_path,
+                            match_metrics,
+                        )
+                        if inbox_item.visual_hash and inbox_item.visual_color_hash
+                        else []
+                    )
                 inbox_item.status = "possible_match" if candidates else "unmatched"
                 db.add_all(
                     InboxMatch(
@@ -2778,6 +2924,9 @@ def process_photo(self, job_id: str) -> None:
             visual_hash = None
             visual_color_hash = None
             region_hashes: list[str] = []
+            storyboard_fingerprints = json.dumps(
+                storyboard_visual_fingerprints(storyboard_paths)
+            )
         else:
             (
                 metadata,
@@ -2785,6 +2934,7 @@ def process_photo(self, job_id: str) -> None:
                 visual_color_hash,
                 region_hashes,
             ) = analyze_photo(photo_path, thumbnail_path)
+            storyboard_fingerprints = None
         sha256 = _sha256_file(photo_path)
         final_stat = photo_path.stat()
         if (initial_stat.st_size, initial_stat.st_mtime_ns) != (
@@ -2804,6 +2954,10 @@ def process_photo(self, job_id: str) -> None:
             if photo:
                 photo.processing_status = "failed"
                 photo.processing_error = str(error)
+                if is_video:
+                    fingerprint = db.get(PhotoFingerprint, photo.id)
+                    if fingerprint is not None:
+                        fingerprint.storyboard_fingerprints = None
             if is_video:
                 for preview_path in storyboard_paths:
                     preview_path.unlink(missing_ok=True)
@@ -2857,6 +3011,7 @@ def process_photo(self, job_id: str) -> None:
                 visual_region_hashes=(
                     None if is_video else json.dumps(region_hashes)
                 ),
+                storyboard_fingerprints=storyboard_fingerprints,
             )
             db.add(fingerprint)
         else:
@@ -2868,6 +3023,7 @@ def process_photo(self, job_id: str) -> None:
             fingerprint.visual_region_hashes = (
                 None if is_video else json.dumps(region_hashes)
             )
+            fingerprint.storyboard_fingerprints = storyboard_fingerprints
         if is_video:
             db.execute(delete(PhotoVisualBucket).where(PhotoVisualBucket.photo_id == photo_id))
         else:

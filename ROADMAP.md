@@ -16,6 +16,15 @@ This document tracks completed and planned work. Checked items are complete. See
   - Report the scan as partial with an explicit warning, while allowing reachable paths to be scanned and reconciled normally.
   - Prefer preserving entries when availability is ambiguous, even if a genuinely empty external root may retain stale records until a later verified scan.
   - Cover unavailable, partially accessible, and recovered external roots, including the empty bind-path case, with tests.
+- [x] Match re-encoded duplicate videos using storyboard fingerprints:
+  - During Library video processing and Inbox video analysis, compute and persist compact visual fingerprints for the three generated storyboard frames.
+  - Compare videos only with other videos, using corresponding normalized storyboard positions and conservative aggregate thresholds to rank candidates. Reuse persisted Library fingerprints; do not read Library originals during Inbox matching.
+  - Existing Library videos require explicit reprocessing to populate storyboard fingerprints; do not backfill them from cached previews during an Inbox match.
+  - Keep original-byte SHA-256 matches as the only definitive exact duplicates. Report storyboard matches only as possible matches for manual review; never automatically move files to Trash or treat visual similarity as proof of identity.
+  - Keep photo matching unchanged. Do not add playback or broad temporal sequence alignment in this step; clips with different edits or timing may remain unmatched.
+  - Test identical and re-encoded copies, weak/partial frame support, missing storyboard frames, Library availability, candidate limits, and read-only source preservation. Store three frame fingerprints in under 700 characters and log fingerprint-scan, scoring, candidate-loading, and total match times.
+  - Validation: all 183 backend tests and 10 web tests pass; the production web image builds.
+  - Evidence motivating this item: `ROOT/i00088.mov` and `/photos/2008/2008.08.23 - Denis birthday/P8230278.MOV` have matching metadata, and all three generated storyboard JPEGs were byte-identical, but the Inbox item remained unmatched because video visual fingerprints were not computed.
 
 ## Near term
 

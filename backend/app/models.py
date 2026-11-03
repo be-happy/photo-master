@@ -155,6 +155,7 @@ class PhotoFingerprint(Base):
     visual_hash: Mapped[str | None] = mapped_column(String(135))
     visual_color_hash: Mapped[str | None] = mapped_column(String(48))
     visual_region_hashes: Mapped[str | None] = mapped_column(Text)
+    storyboard_fingerprints: Mapped[str | None] = mapped_column(Text)
 
 
 class PhotoVisualBucket(Base):
@@ -217,6 +218,7 @@ class InboxItem(Base):
     visual_hash: Mapped[str | None] = mapped_column(String(135))
     visual_color_hash: Mapped[str | None] = mapped_column(String(48))
     visual_region_hashes: Mapped[str | None] = mapped_column(Text)
+    storyboard_fingerprints: Mapped[str | None] = mapped_column(Text)
     status: Mapped[str] = mapped_column(String(24), default="unmatched", index=True)
     error: Mapped[str | None] = mapped_column(Text)
     thumbnail_path: Mapped[str | None] = mapped_column(String(4096))
