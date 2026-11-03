@@ -1190,6 +1190,98 @@ def test_video_storyboard_fingerprints_suggest_possible_match(
         assert len(json.loads(item.storyboard_fingerprints)) == 3
 
 
+def test_video_match_retry_fingerprints_saved_inbox_storyboards(
+    inbox_client, tmp_path: Path
+) -> None:
+    client, test_session, photo_root, inbox_root = inbox_client
+    library_path = photo_root / "library.mov"
+    inbox_path = inbox_root / "ROOT" / "i00088.mov"
+    library_path.write_bytes(b"library video bytes")
+    inbox_path.parent.mkdir()
+    inbox_path.write_bytes(b"re-encoded video bytes")
+    storyboard_dir = tmp_path / "legacy-storyboard"
+    storyboard_dir.mkdir()
+    storyboard_fingerprints = []
+    for frame_index in range(3):
+        frame_path = storyboard_dir / f"{frame_index}.jpg"
+        _visual_fixture().save(frame_path, format="JPEG")
+        storyboard_fingerprints.append(frame_path)
+
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        db.add(source)
+        db.flush()
+        photo = Photo(
+            source_id=source.id,
+            file_path=str(library_path),
+            file_name=library_path.name,
+            availability="available",
+            is_video=True,
+        )
+        scan = InboxScan(status="completed", traversal_complete=True)
+        db.add_all([photo, scan])
+        db.flush()
+        db.add(
+            PhotoFingerprint(
+                photo_id=photo.id,
+                file_size=library_path.stat().st_size,
+                modified_ns=library_path.stat().st_mtime_ns,
+                sha256=tasks._sha256_file(library_path),
+                storyboard_fingerprints=json.dumps(
+                    storyboard_visual_fingerprints(storyboard_fingerprints)
+                ),
+            )
+        )
+        item = InboxItem(
+            scan_id=scan.id,
+            relative_path="ROOT/i00088.mov",
+            file_name=inbox_path.name,
+            file_size=inbox_path.stat().st_size,
+            modified_ns=inbox_path.stat().st_mtime_ns,
+            sha256=tasks._sha256_file(inbox_path),
+            status="matching",
+            is_video=True,
+        )
+        db.add(item)
+        db.flush()
+        scan_item = ScanItem(
+            scan_type="inbox",
+            scan_id=scan.id,
+            item_kind="match_retry",
+            relative_path=item.relative_path,
+            file_path=str(inbox_path),
+            status="queued",
+        )
+        db.add(scan_item)
+        db.flush()
+        for frame_index, source_frame in enumerate(storyboard_fingerprints):
+            cached_frame = inbox_storyboard_preview_path(
+                tasks.settings.preview_root, item.id, frame_index
+            )
+            cached_frame.parent.mkdir(parents=True, exist_ok=True)
+            cached_frame.write_bytes(source_frame.read_bytes())
+        item_id = item.id
+        scan_item_id = scan_item.id
+        scan_id = scan.id
+        photo_id = photo.id
+        db.commit()
+
+    tasks.process_inbox_match.run(str(scan_item_id), str(scan_id))
+
+    result = client.get(f"/api/inbox?scan_id={scan_id}").json()
+    item_result = next(
+        item for item in result["items"] if item["id"] == str(item_id)
+    )
+    assert item_result["status"] == "possible_match"
+    assert [
+        match["photo"]["id"] for match in item_result["visual_matches"]
+    ] == [str(photo_id)]
+    with test_session() as db:
+        item = db.get(InboxItem, item_id)
+        assert item is not None
+        assert item.storyboard_fingerprints is not None
+
+
 def test_video_storyboard_match_requires_two_supporting_frames() -> None:
     matching_frame = {"hash": "0000000000000000", "color": "11" * 24}
     different_frame = {"hash": "ffffffffffffffff", "color": "ff" * 24}

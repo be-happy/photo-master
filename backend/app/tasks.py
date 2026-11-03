@@ -2806,8 +2806,31 @@ def process_inbox_match(self, item_id: str, scan_id_text: str) -> None:
                 )
             else:
                 if inbox_item.is_video:
+                    storyboard_fingerprints = inbox_item.storyboard_fingerprints
+                    if not storyboard_fingerprints:
+                        storyboard_paths = [
+                            inbox_storyboard_preview_path(
+                                settings.preview_root, inbox_item.id, frame_index
+                            )
+                            for frame_index in range(VIDEO_FRAME_COUNT)
+                        ]
+                        missing_frames = [
+                            str(frame_path)
+                            for frame_path in storyboard_paths
+                            if not frame_path.is_file()
+                        ]
+                        if missing_frames:
+                            raise FileNotFoundError(
+                                "Saved Inbox video storyboard frames are missing; "
+                                "analyze this Inbox item again before retrying. "
+                                f"Missing: {', '.join(missing_frames)}"
+                            )
+                        storyboard_fingerprints = json.dumps(
+                            storyboard_visual_fingerprints(storyboard_paths)
+                        )
+                        inbox_item.storyboard_fingerprints = storyboard_fingerprints
                     candidates = _video_visual_candidates(
-                        db, inbox_item.storyboard_fingerprints, match_metrics
+                        db, storyboard_fingerprints, match_metrics
                     )
                 else:
                     candidates = (
