@@ -1116,6 +1116,12 @@ function App() {
   }, [restoreNotice]);
 
   useEffect(() => {
+    if (!damagedTrashReport) return;
+    const timer = window.setTimeout(() => setDamagedTrashReport(null), 5000);
+    return () => window.clearTimeout(timer);
+  }, [damagedTrashReport]);
+
+  useEffect(() => {
     api<ExclusionSettings>("/settings/exclusions")
       .then(({ patterns }) => {
         setExclusionPatterns(patterns);
