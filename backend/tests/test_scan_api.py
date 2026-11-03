@@ -1495,6 +1495,9 @@ def test_bulk_preview_retry_surfaces_enqueue_errors(
         photo_id = photo.id
 
     class EmptyActiveTaskRedis:
+        def __init__(self):
+            self.values = {}
+
         def scan_iter(self, _pattern):
             return []
 
@@ -1503,6 +1506,11 @@ def test_bulk_preview_retry_surfaces_enqueue_errors(
 
         def delete(self, _key):
             return 0
+
+        def incr(self, key):
+            value = int(self.values.get(key, "0")) + 1
+            self.values[key] = str(value)
+            return value
 
     def fail_enqueue(*_args, **_kwargs):
         raise OSError("broker unavailable")
@@ -1754,6 +1762,9 @@ def test_recover_processing_jobs_reports_enqueue_failures(
         old_job_id = old_job.id
 
     class EmptyWorkerRedis:
+        def __init__(self):
+            self.values = {}
+
         def scan_iter(self, _pattern):
             return []
 
@@ -1762,6 +1773,11 @@ def test_recover_processing_jobs_reports_enqueue_failures(
 
         def delete(self, _key):
             return 0
+
+        def incr(self, key):
+            value = int(self.values.get(key, "0")) + 1
+            self.values[key] = str(value)
+            return value
 
     def fail_enqueue(*_args, **_kwargs):
         raise OSError("broker unavailable")

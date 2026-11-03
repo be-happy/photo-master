@@ -5,13 +5,14 @@ from uuid import UUID, uuid4
 
 import pytest
 from celery.exceptions import Retry
+from fastapi import BackgroundTasks
 from fastapi.testclient import TestClient
 from PIL import Image
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from app import main, tasks
+from app import main, source_inventory_cache, tasks
 from app.db import Base
 from app.exclusions import is_excluded
 from app.models import (
@@ -56,12 +57,19 @@ def exclusion_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         def get(self, key):
             return self.values.get(key)
 
-        def set(self, key, value, ex=None):
+        def set(self, key, value, ex=None, nx=False):
+            if nx and key in self.values:
+                return False
             self.values[key] = value
             return True
 
         def delete(self, key):
             self.values.pop(key, None)
+
+        def incr(self, key):
+            value = int(self.values.get(key, "0")) + 1
+            self.values[key] = str(value)
+            return value
 
         def scan_iter(self, _pattern):
             prefix = _pattern.removesuffix("*")
@@ -491,6 +499,7 @@ def test_library_source_inventory_lists_folders_and_saved_file_details(
         )
         db.commit()
 
+    client.get("/api/library/source")
     root_response = client.get("/api/library/source")
     assert root_response.status_code == 200
     assert root_response.json()["source_status"] == "online"
@@ -582,24 +591,45 @@ def test_fast_source_inventory_returns_saved_rows_before_live_refresh(
         )
         db.commit()
 
+    scheduled = []
+
+    def capture_background_task(self, func, *args, **kwargs):
+        scheduled.append((func, args, kwargs))
+
     def fail_if_summary_is_built(*_args, **_kwargs):
-        raise AssertionError("fast Source response must not rebuild the full summary")
+        raise RuntimeError("summary refresh failed")
 
     with monkeypatch.context() as patch:
-        patch.setattr(main, "_library_source_summary", fail_if_summary_is_built)
-        fast_response = client.get("/api/library/source?include_live=false")
-        with TestClient(main.app, raise_server_exceptions=False) as refresh_client:
-            failed_refresh = refresh_client.get("/api/library/source")
+        patch.setattr(main, "_build_library_source_summary", fail_if_summary_is_built)
+        patch.setattr(BackgroundTasks, "add_task", capture_background_task)
+        patch.setattr(source_inventory_cache, "time", SimpleNamespace(time=lambda: 0))
+        fast_response = client.get("/api/library/source")
+        assert len(scheduled) == 1
+        func, args, kwargs = scheduled[0]
+        func(*args, **kwargs)
 
     assert fast_response.status_code == 200
-    assert failed_refresh.status_code == 500
     fast_result = fast_response.json()
     assert fast_result["refresh_pending"] is True
     assert fast_result["counts_stale"] is False
     assert fast_result["counts_known"] is False
-    assert fast_result["total"] == 1
-    assert [file["relative_path"] for file in fast_result["files"]] == ["saved.jpg"]
+    assert fast_result["total"] == 2
+    assert {file["relative_path"] for file in fast_result["files"]} == {
+        "new.jpg",
+        "saved.jpg",
+    }
+    failed_result = client.get(
+        "/api/library/source?include_live=false"
+    ).json()
+    assert failed_result["refresh_pending"] is False
+    assert "summary refresh failed" in failed_result["refresh_error"]
+    assert saved_path.read_bytes() == b"saved catalog file"
+    assert new_path.read_bytes() == b"not cataloged yet"
+    with test_session() as db:
+        assert db.query(Photo).count() == 1
+        assert db.query(UnsupportedFile).count() == 0
 
+    client.get("/api/library/source")
     refreshed_response = client.get("/api/library/source")
     assert refreshed_response.status_code == 200
     refreshed_result = refreshed_response.json()
@@ -676,6 +706,7 @@ def test_source_inventory_marks_reported_nested_folder_counts_known(
         )
         db.commit()
 
+    client.get("/api/library/source")
     result = client.get(
         "/api/library/source?folder=2005/2005.08.27"
     ).json()
@@ -957,6 +988,7 @@ def test_source_summary_cache_skips_repeated_catalog_and_preview_checks(
 
     monkeypatch.setattr(main, "library_preview_path", track_preview_check)
 
+    client.get("/api/library/source")
     first_result = client.get("/api/library/source").json()
     second_result = client.get("/api/library/source").json()
     assert first_result["counts"] == second_result["counts"]
@@ -964,9 +996,10 @@ def test_source_summary_cache_skips_repeated_catalog_and_preview_checks(
     assert checked_photo_ids == [photo_id]
 
     main.invalidate_source_inventory_summary(main.control_redis)
+    client.get("/api/library/source")
     refreshed_result = client.get("/api/library/source").json()
 
-    assert refreshed_result["counts"] == first_result["counts"]
+    assert refreshed_result["counts"] == second_result["counts"]
     assert checked_photo_ids == [photo_id, photo_id]
 
 
@@ -1092,6 +1125,7 @@ def test_source_inventory_discovers_empty_folders_and_starts_scoped_scan(
         "/api/settings/exclusions", json={"patterns": ["excluded-folder"]}
     ).status_code == 200
 
+    client.get("/api/library/source")
     root_result = client.get("/api/library/source").json()
     folders = {folder["relative_path"]: folder for folder in root_result["folders"]}
     assert set(folders) == {"empty-folder", "known-empty", "new-parent"}
@@ -1310,6 +1344,7 @@ def test_unavailable_library_folder_collapses_to_top_level_counts(
         lambda root, folder: False if folder == "album" else is_accessible(root, folder),
     )
 
+    client.get("/api/library/source")
     root_result = client.get("/api/library/source").json()
     assert root_result["folders"] == [
         {

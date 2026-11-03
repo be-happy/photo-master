@@ -13,7 +13,7 @@ import tempfile
 from typing import Literal
 from uuid import UUID, uuid4
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse
 from redis import Redis
 from sqlalchemy import and_, case, delete, func, literal, not_, or_, select, union_all, update
@@ -46,8 +46,12 @@ from app.previews import (
     storyboard_preview_path,
 )
 from app.source_inventory_cache import (
+    claim_source_inventory_refresh,
+    finish_source_inventory_refresh,
     get_source_inventory_summary,
+    get_source_inventory_refresh_state,
     invalidate_source_inventory_summary,
+    source_inventory_generation,
     set_source_inventory_summary,
 )
 from app.schemas import (
@@ -1008,11 +1012,7 @@ def library_status() -> dict[str, str | None]:
         }
 
 
-def _library_source_summary(source_id: UUID, root: Path) -> dict:
-    cached = get_source_inventory_summary(control_redis, str(source_id))
-    if cached is not None:
-        return cached
-
+def _build_library_source_summary(source_id: UUID, root: Path) -> dict:
     folder_counts: dict[str, dict[str, int]] = {}
     folders: dict[str, str] = {}
     source_counts = {
@@ -1087,12 +1087,47 @@ def _library_source_summary(source_id: UUID, root: Path) -> dict:
         "folder_counts": folder_counts,
         "folders": folders,
     }
-    set_source_inventory_summary(control_redis, str(source_id), summary)
     return summary
+
+
+def _refresh_library_source_summary(
+    source_id: UUID,
+    root: Path,
+    generation: str,
+    token: str,
+) -> None:
+    source_id_value = str(source_id)
+    try:
+        summary = _build_library_source_summary(source_id, root)
+        if not set_source_inventory_summary(
+            control_redis, source_id_value, summary, generation
+        ):
+            finish_source_inventory_refresh(
+                control_redis,
+                source_id_value,
+                generation,
+                token,
+                "Could not save the refreshed Library Source summary.",
+            )
+            return
+        finish_source_inventory_refresh(
+            control_redis, source_id_value, generation, token
+        )
+    except Exception as error:
+        logger.exception("Could not refresh the Library Source summary")
+        finish_source_inventory_refresh(
+            control_redis,
+            source_id_value,
+            generation,
+            token,
+            "Could not refresh the Library Source summary: "
+            f"{truncate_error_message(str(error))}",
+        )
 
 
 @app.get("/api/library/source", response_model=LibrarySourceInventory)
 def library_source_inventory(
+    background_tasks: BackgroundTasks,
     folder: str = Query(default=""),
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
@@ -1129,7 +1164,9 @@ def library_source_inventory(
         source_status = source.status if source else "not_scanned"
         last_scan_at = source.last_scan_at if source else None
 
+    generation = source_inventory_generation(control_redis)
     summary_cached = False
+    refresh_token: str | None = None
     if source_id is None:
         summary = {
             "source_counts": {
@@ -1142,8 +1179,6 @@ def library_source_inventory(
             "folder_counts": {},
             "folders": {},
         }
-    elif include_live:
-        summary = _library_source_summary(source_id, root)
     else:
         summary = get_source_inventory_summary(control_redis, str(source_id))
         summary_cached = summary is not None
@@ -1159,6 +1194,25 @@ def library_source_inventory(
                 "folder_counts": {},
                 "folders": {},
             }
+            if include_live:
+                refresh_token, _ = claim_source_inventory_refresh(
+                    control_redis, str(source_id), generation
+                )
+                if refresh_token is not None:
+                    background_tasks.add_task(
+                        _refresh_library_source_summary,
+                        source_id,
+                        root,
+                        generation,
+                        refresh_token,
+                    )
+
+    refresh_pending = False
+    refresh_error = None
+    if source_id is not None and not summary_cached:
+        refresh_pending, refresh_error = get_source_inventory_refresh_state(
+            control_redis, str(source_id), generation
+        )
 
     folders = {
         folder_path: name
@@ -1185,12 +1239,13 @@ def library_source_inventory(
     saved_folder_paths = set(summary["folders"])
     counts_known = bool(
         source_id is not None
-        and (include_live or summary_cached)
+        and summary_cached
         and (not normalized_folder or normalized_folder in saved_folder_paths)
     )
     folder_is_new = bool(
         normalized_folder
         and folder_available
+        and summary_cached
         and normalized_folder not in saved_folder_paths
     )
     discovered_folder_paths: set[str] = set()
@@ -1253,7 +1308,7 @@ def library_source_inventory(
                     ):
                         continue
                     folders.setdefault(child_path, entry.name)
-                    if child_path not in saved_folder_paths:
+                    if summary_cached and child_path not in saved_folder_paths:
                         discovered_folder_paths.add(child_path)
         except OSError:
             pass
@@ -1606,8 +1661,9 @@ def library_source_inventory(
         root=str(root),
         source_status=source_status,
         last_scan_at=last_scan_at,
-        refresh_pending=not include_live,
-        counts_stale=not include_live and summary_cached,
+        refresh_pending=refresh_pending,
+        counts_stale=refresh_pending and summary_cached,
+        refresh_error=refresh_error,
         folder=normalized_folder,
         folder_available=folder_available,
         folder_is_new=folder_is_new,

@@ -38,3 +38,7 @@ export function sourceInventoryCacheKey(
     left.localeCompare(right),
   )]);
 }
+
+export function sourceInventoryPollInterval(refreshPending: boolean): number {
+  return refreshPending ? 1500 : 30000;
+}

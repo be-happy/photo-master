@@ -122,12 +122,12 @@ This document tracks completed and planned work. Checked items are complete. See
   - Test new supported and unsupported files, already inventoried files, exclusions, symlink boundaries, inaccessible folders, pagination, and unchanged catalog/missing state; update README and validate the web production build.
   - Validation: the full backend suite passes (134 tests), and the web production image builds successfully.
 - [x] Load Library Source promptly with two-phase inventory updates:
-  - Return the selected folder's saved catalog inventory and paged file details without waiting for a full-catalog summary rebuild or live filesystem discovery.
-  - Refresh immediate filesystem discoveries and expensive recursive folder/status counts in the background, then update the Source view when fresh results are available.
+  - Return the selected folder's saved catalog inventory promptly without waiting for a full-catalog recursive folder/status summary rebuild.
+  - Keep immediate accessible filesystem discovery in the live request, but refresh expensive recursive folder/status counts in the background and update the Source view when fresh counts are available.
   - Keep unknown and stale count/status values explicit while refresh is pending; do not treat unknown as empty or let status filters silently hide folders whose counts are unknown.
   - Preserve selected-folder scoping, pagination, folder discovery rules, exclusions, configured symlink boundaries, read-only originals, current filtering semantics, cache invalidation, and missing-file reconciliation behavior.
   - Add regression coverage for fast initial responses and refresh completion, stale/unknown status filtering, errors during background refresh, and unchanged catalog/source files; update README and run backend, web, and production-build checks.
-  - Validation: all 150 backend tests and 4 web tests pass; the production UI and Compose service images build, and the focused fast-response/failed-refresh regression passes.
+  - Validation: all 179 backend tests and 10 web tests pass, and the TypeScript/Vite production build succeeds. Focused backend regressions verify the endpoint returns files before the summary task, publishes eventual counts, deduplicates refreshes, reports failures, preserves source files/catalog rows, and prevents stale summaries from repopulating an invalidated cache. A cold-cache timing on the full live catalog was not captured because that would require invalidating the running app's cache; the non-blocking response behavior is covered deterministically in tests.
 - [x] Keep Library Source content visible while browsing and refreshing:
   - Retain the current saved folder list and file page while a folder, page, or status-filter request is loading instead of replacing both panels with loading messages; use a clear, lightweight refreshing indicator.
   - Cache a bounded set of recently visited Source responses in the browser, keyed by folder, page, and photo filters, and show cached results immediately on revisit while revalidating in the background.
@@ -135,7 +135,12 @@ This document tracks completed and planned work. Checked items are complete. See
   - Preserve pagination, selected-folder context, unknown/stale count semantics, live filesystem discovery, scan actions, and all existing read-only and path-safety behavior.
   - Measure first entry, cold/stale cache, warm revisits, folder changes, and filter/page changes; verify that browsing no longer blanks already-loaded content and that fresh results replace cached data. Add focused UI tests, update README, and run web tests plus the production build.
   - Validation: the bounded cache is covered for folder/page/filter key separation, least-recently-used eviction, and invalid capacity; all 7 web tests pass and the TypeScript/Vite production build succeeds.
-
+- [x] Keep Source browsing responsive when recursive summary cache is cold:
+  - Return the selected folder's saved file inventory and immediate filesystem discovery without waiting for a full-catalog recursive folder/status summary rebuild.
+  - Refresh an expired or invalidated recursive summary asynchronously, expose pending/stale state and errors explicitly, and publish fresh folder counts when the refresh completes. Do not treat unknown or stale counts as empty or let status filters hide folders with unknown counts.
+  - Poll at a short bounded interval only while summary refresh is pending; return to the existing normal refresh interval after completion or error.
+  - Preserve saved-first rendering, selected-folder scoping, pagination, exclusions, configured symlink boundaries, read-only originals, current filtering, cache invalidation, and missing-file reconciliation semantics.
+  - Record warm response measurements and test time-to-usable content and summary completion. Measure cold-cache latency on the full catalog only when this can be done without disrupting the running app's cache. Add regression coverage proving initial content does not wait on full summary computation, eventual counts refresh, failures remain visible, and catalog/source files remain unchanged. Update README and run backend/web tests plus production builds.
 - [x] Make Source photo status indicators compact and recognizable:
   - Replace the textual Original, Processing, Preview, Exact fingerprint, and Visual fingerprint status facts on catalog photo cards with a compact icon row aligned on the same line as the Catalog photo heading.
   - Use inline SVGs without adding an icon dependency: file/check for Original, gear/check for Processing, image for Preview, hash for Exact fingerprint, and aperture/scan for Visual fingerprint.

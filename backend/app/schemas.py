@@ -212,6 +212,7 @@ class LibrarySourceInventory(BaseModel):
     last_scan_at: datetime | None
     refresh_pending: bool = False
     counts_stale: bool = False
+    refresh_error: str | None = None
     folder: str
     folder_available: bool
     folder_is_new: bool = False

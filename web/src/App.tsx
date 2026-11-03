@@ -14,6 +14,7 @@ import {
 import {
   SourceInventoryCache,
   sourceInventoryCacheKey,
+  sourceInventoryPollInterval,
 } from "./sourceInventoryCache";
 import { updateInboxItem } from "./inboxRetry";
 
@@ -284,6 +285,7 @@ type LibrarySourceInventory = {
   last_scan_at: string | null;
   refresh_pending: boolean;
   counts_stale: boolean;
+  refresh_error: string | null;
   folder: string;
   folder_available: boolean;
   folder_is_new: boolean;
@@ -1268,16 +1270,20 @@ function App() {
       }
     }
     void loadSavedInventory();
-    const timer = window.setInterval(
-      () => void refreshLiveInventory(),
-      30000,
-    );
     return () => {
       cancelled = true;
       controller.abort();
-      window.clearInterval(timer);
     };
   }, [activeView, sourceFolder, sourceOffset, sourceReload, sourcePhotoFilters]);
+
+  useEffect(() => {
+    if (activeView !== "source") return;
+    const timer = window.setInterval(
+      () => setSourceReload((current) => current + 1),
+      sourceInventoryPollInterval(sourceInventory?.refresh_pending ?? false),
+    );
+    return () => window.clearInterval(timer);
+  }, [activeView, sourceInventory?.refresh_pending]);
 
   async function showUnsupportedFiles(
     selection: { location: "library" | "inbox"; extension: string | null },
@@ -2945,6 +2951,11 @@ function App() {
                             ? "Refreshing live folder details; saved status counts may be out of date."
                             : "Refreshing live folder details and status counts…"
                           : "Live refresh failed; saved status counts may be out of date."}
+                      </p>
+                    )}
+                    {sourceInventory.refresh_error && (
+                      <p className="source-refresh-error" role="alert">
+                        {sourceInventory.refresh_error}
                       </p>
                     )}
                   </>

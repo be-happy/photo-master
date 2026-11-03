@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   SourceInventoryCache,
   sourceInventoryCacheKey,
+  sourceInventoryPollInterval,
 } from "../src/sourceInventoryCache.ts";
 import { defaultSourcePhotoFilters } from "../src/sourceFolders.ts";
 
@@ -30,4 +31,9 @@ test("source inventory cache refreshes recency and evicts the least recently use
 
 test("source inventory cache rejects invalid capacities", () => {
   assert.throws(() => new SourceInventoryCache<string>(0), RangeError);
+});
+
+test("source inventory polls quickly only while a summary refresh is pending", () => {
+  assert.equal(sourceInventoryPollInterval(true), 1500);
+  assert.equal(sourceInventoryPollInterval(false), 30000);
 });
