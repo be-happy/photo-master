@@ -451,10 +451,9 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
 .source-icon-action svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
 .source-current-folder > .source-icon-action { width: 36px; height: 36px; }
 .source-current-folder > .source-icon-action svg { width: 18px; height: 18px; }
-.source-folder-counts { display: flex; align-items: center; flex-wrap: nowrap; color: var(--muted); font-size: 10px; font-variant-numeric: tabular-nums; white-space: nowrap; }
-.source-folder-counts strong { color: #d1d4c9; font-weight: 600; }
-.source-folder-count-separator { margin: 0 1px; color: #777a70; }
-.source-folder-count-separator.primary { margin: 0 5px; }
+.source-folder-counts { display: grid; grid-template-columns: 8ch 2ch 6ch 2ch 6ch 2ch 6ch 2ch 6ch; align-items: center; width: max-content; color: var(--muted); font-size: 10px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.source-folder-counts strong { color: #d1d4c9; font-weight: 600; text-align: right; }
+.source-folder-count-separator { color: #777a70; text-align: center; }
 .source-refresh-status { margin: 5px 0 0; color: var(--muted); font-size: 9px; }
 .source-refresh-error { margin: 5px 0 0; color: #ffd9c8; font-size: 9px; }
 .source-file-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 430px), 1fr)); align-items: start; gap: 8px; }

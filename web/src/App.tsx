@@ -839,7 +839,9 @@ function LibrarySourceCountsView({
   return (
     <div className="source-folder-counts" role="group" aria-label="Catalog photo counts">
       {countItems.map(([label, count], index) => {
-        const value = known ? `${count.toLocaleString()}${stale ? "~" : ""}` : "?";
+        const value = known
+          ? `${index === 0 && stale ? "~" : ""}${count.toLocaleString()}`
+          : "?";
         const tooltip = `${label}${stale && known ? " — Previous count; recalculate to update" : ""}`;
         return (
           <Fragment key={label}>
