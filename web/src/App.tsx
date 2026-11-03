@@ -1,4 +1,4 @@
-import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
+import { FormEvent, Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { buildCameraReportTree, type CameraReportNode } from "./cameraReport";
 import {
   defaultSourceFolderFilters,
@@ -837,15 +837,26 @@ function LibrarySourceCountsView({
     ["Visual fingerprint missing", counts.visual_fingerprint_missing],
   ] as const;
   return (
-    <div className="source-folder-counts">
-      {countItems.map(([label, count]) => (
-        <span key={label}>
-          {label}:{" "}
-          <strong title={stale && known ? "Previous count; recalculate to update" : undefined}>
-            {known ? `${count.toLocaleString()}${stale ? "~" : ""}` : "?"}
-          </strong>
-        </span>
-      ))}
+    <div className="source-folder-counts" role="group" aria-label="Catalog photo counts">
+      {countItems.map(([label, count], index) => {
+        const value = known ? `${count.toLocaleString()}${stale ? "~" : ""}` : "?";
+        const tooltip = `${label}${stale && known ? " — Previous count; recalculate to update" : ""}`;
+        return (
+          <Fragment key={label}>
+            {index > 0 && (
+              <span
+                className={`source-folder-count-separator${index === 1 ? " primary" : ""}`}
+                aria-hidden="true"
+              >
+                {index === 1 ? "::" : "|"}
+              </span>
+            )}
+            <strong title={tooltip} aria-label={`${label}: ${value}`}>
+              {value}
+            </strong>
+          </Fragment>
+        );
+      })}
     </div>
   );
 }
