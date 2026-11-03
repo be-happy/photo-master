@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  defaultSourceFolderFilters,
+  defaultSourceStatusFilters,
   filterSourceFolders,
   sourceFolderStatus,
   type SourceFolderStatusCounts,
@@ -49,17 +49,38 @@ test("combines selected folder status filters and keeps unknown folders visible"
 
   assert.deepEqual(
     filterSourceFolders(folders, {
-      ...defaultSourceFolderFilters,
+      ...defaultSourceStatusFilters,
       preview_unavailable: "missing",
       visual_fingerprint_missing: "present",
     }).map(({ name }) => name),
     ["needs-preview", "unknown"],
   );
+});
+
+test("shared status filters keep empty folders only when all metrics are unfiltered", () => {
+  const folders = [
+    folder("healthy"),
+    folder("needs-preview", { preview_unavailable: 1 }),
+    folder("empty", { cataloged_photos: 0 }),
+    folder("unknown", {}, false),
+  ];
+
+  assert.deepEqual(
+    filterSourceFolders(folders, defaultSourceStatusFilters).map(({ name }) => name),
+    ["healthy", "needs-preview", "empty", "unknown"],
+  );
   assert.deepEqual(
     filterSourceFolders(folders, {
-      ...defaultSourceFolderFilters,
-      visual_fingerprint_missing: "none",
+      ...defaultSourceStatusFilters,
+      preview_unavailable: "present",
     }).map(({ name }) => name),
-    ["empty", "unknown"],
+    ["healthy", "unknown"],
+  );
+  assert.deepEqual(
+    filterSourceFolders(folders, {
+      ...defaultSourceStatusFilters,
+      preview_unavailable: "missing",
+    }).map(({ name }) => name),
+    ["needs-preview", "unknown"],
   );
 });

@@ -1,4 +1,4 @@
-import type { SourcePhotoFilters } from "./sourceFolders";
+import type { SourceStatusFilters } from "./sourceFolders";
 
 export class SourceInventoryCache<T> {
   private readonly entries = new Map<string, T>();
@@ -32,7 +32,7 @@ export class SourceInventoryCache<T> {
 export function sourceInventoryCacheKey(
   folder: string,
   offset: number,
-  filters: SourcePhotoFilters,
+  filters: SourceStatusFilters,
 ): string {
   return JSON.stringify([folder, offset, Object.entries(filters).sort(([left], [right]) =>
     left.localeCompare(right),

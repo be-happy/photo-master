@@ -122,6 +122,14 @@ This document tracks completed and planned work. Checked items are complete. See
   - Apply photo filters before pagination and calculate totals from filtered catalog photos so pages and result counts stay consistent.
   - Add frontend/backend coverage for leaf-folder filtering, mixed file kinds, combined filters, and filtered pagination; update README and run focused checks.
 
+- [x] Unify Source folder and photo status filters:
+  - Replace the separate folder-list and selected-folder photo filter controls with one shared filter bar above both the folder cards and file list.
+  - Apply the same Processing, Preview, Exact fingerprint, and Visual fingerprint selections to folder cards and catalog photos. Combine active metric filters with AND, preserving the existing aggregate folder status and per-photo status semantics.
+  - Use the shared `all`, `present`, and `missing` states. Keep empty folders visible under `all`; exclude them when any metric is filtered to `present` or `missing`. Keep folders with unknown saved counts visible, and keep unsupported or newly discovered files visible regardless of the photo filters.
+  - Apply photo filters before pagination and calculate totals from filtered catalog photos. Preserve navigation, counts, folder availability behavior, and existing filter-clear behavior.
+  - Add or update frontend coverage for shared filter state across folders and photos, empty and unknown folders, combined filters, mixed file kinds, and filtered pagination. Update README and run focused checks and the production web build.
+  - Validation: all 16 web tests pass and the production web image builds. Browser checks confirmed one shared filter bar, a `Preview: missing` selection filters folder cards and catalog photos together, and the matching photo remains in filtered results; the filter bar fits at mobile width without page-wide horizontal overflow.
+
 - [x] Add status icons and filters to the Library Source folder view:
   - Show compact status icons beside each folder name for processing completeness, preview availability, exact fingerprint availability, and visual fingerprint availability.
   - For each icon, use `none` when the folder subtree has no cataloged photos, `present` when it has cataloged photos and all satisfy that status, and `missing` when one or more cataloged photos do not. Keep the existing recursive counts available in the folder view.

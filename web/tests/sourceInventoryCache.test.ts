@@ -4,14 +4,14 @@ import {
   SourceInventoryCache,
   sourceInventoryCacheKey,
 } from "../src/sourceInventoryCache.ts";
-import { defaultSourcePhotoFilters } from "../src/sourceFolders.ts";
+import { defaultSourceStatusFilters } from "../src/sourceFolders.ts";
 
 test("source inventory cache keys separate folder, page, and photo filters", () => {
-  const first = sourceInventoryCacheKey("", 0, defaultSourcePhotoFilters);
-  assert.notEqual(sourceInventoryCacheKey("Family", 0, defaultSourcePhotoFilters), first);
-  assert.notEqual(sourceInventoryCacheKey("", 100, defaultSourcePhotoFilters), first);
+  const first = sourceInventoryCacheKey("", 0, defaultSourceStatusFilters);
+  assert.notEqual(sourceInventoryCacheKey("Family", 0, defaultSourceStatusFilters), first);
+  assert.notEqual(sourceInventoryCacheKey("", 100, defaultSourceStatusFilters), first);
   assert.notEqual(
-    sourceInventoryCacheKey("", 0, { ...defaultSourcePhotoFilters, preview_unavailable: "missing" }),
+    sourceInventoryCacheKey("", 0, { ...defaultSourceStatusFilters, preview_unavailable: "missing" }),
     first,
   );
 });

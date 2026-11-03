@@ -1,15 +1,13 @@
 import { FormEvent, Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { buildCameraReportTree, type CameraReportNode } from "./cameraReport";
 import {
-  defaultSourceFolderFilters,
-  defaultSourcePhotoFilters,
+  defaultSourceStatusFilters,
   filterSourceFolders,
   sourceFolderMetricDefinitions,
   sourceFolderStatus,
-  type SourceFolderFilterState,
   type SourceFolderMetric,
   type SourceFolderStatus,
-  type SourcePhotoFilters,
+  type SourceStatusFilters,
 } from "./sourceFolders";
 import {
   SourceInventoryCache,
@@ -993,9 +991,8 @@ function App() {
   const [report, setReport] = useState<LibraryReport | null>(null);
   const [sourceInventory, setSourceInventory] = useState<LibrarySourceInventory | null>(null);
   const [sourceFolder, setSourceFolder] = useState("");
-  const [sourceFolderFilters, setSourceFolderFilters] = useState(defaultSourceFolderFilters);
-  const [sourcePhotoFilters, setSourcePhotoFilters] =
-    useState<SourcePhotoFilters>(defaultSourcePhotoFilters);
+  const [sourceStatusFilters, setSourceStatusFilters] =
+    useState<SourceStatusFilters>(defaultSourceStatusFilters);
   const [sourceOffset, setSourceOffset] = useState(0);
   const [sourceReload, setSourceReload] = useState(0);
   const [sourceLoading, setSourceLoading] = useState(false);
@@ -1245,7 +1242,7 @@ function App() {
     if (activeView !== "source") return;
     let cancelled = false;
     const controller = new AbortController();
-    const cacheKey = sourceInventoryCacheKey(sourceFolder, sourceOffset, sourcePhotoFilters);
+    const cacheKey = sourceInventoryCacheKey(sourceFolder, sourceOffset, sourceStatusFilters);
     const cachedInventory = sourceInventoryCacheRef.current?.get(cacheKey);
     if (cachedInventory) {
       setSourceInventory(cachedInventory);
@@ -1256,7 +1253,7 @@ function App() {
       limit: "100",
       offset: String(sourceOffset),
     });
-    for (const [key, value] of Object.entries(sourcePhotoFilters)) {
+    for (const [key, value] of Object.entries(sourceStatusFilters)) {
       params.set(`${key}_filter`, value);
     }
 
@@ -1288,7 +1285,7 @@ function App() {
       cancelled = true;
       controller.abort();
     };
-  }, [activeView, sourceFolder, sourceOffset, sourceReload, sourcePhotoFilters]);
+  }, [activeView, sourceFolder, sourceOffset, sourceReload, sourceStatusFilters]);
 
   useEffect(() => {
     if (activeView !== "source" || !sourceInventory?.refresh_pending) return;
@@ -2191,13 +2188,10 @@ function App() {
     (scan) => scan.scope_path === (sourceFolder || null),
   );
   const visibleSourceFolders = sourceInventory
-    ? filterSourceFolders(sourceInventory.folders, sourceFolderFilters)
+    ? filterSourceFolders(sourceInventory.folders, sourceStatusFilters)
     : [];
-  const sourceFolderFiltersActive = sourceFolderMetricDefinitions.some(
-    ({ key }) => sourceFolderFilters[key] !== "all",
-  );
-  const sourcePhotoFiltersActive = sourceFolderMetricDefinitions.some(
-    ({ key }) => sourcePhotoFilters[key] !== "all",
+  const sourceStatusFiltersActive = sourceFolderMetricDefinitions.some(
+    ({ key }) => sourceStatusFilters[key] !== "all",
   );
 
   return (
@@ -2869,71 +2863,77 @@ function App() {
                 );
               })}
             </div>
+            {sourceInventory && (
+              <div className="source-shared-filters" aria-label="Filter folders and catalog photos">
+                <strong>Filter folders and photos</strong>
+                <div className="source-folder-filters">
+                  {sourceFolderMetricDefinitions.map(({ key, label, icon }) => (
+                    <div
+                      className="source-folder-filter"
+                      key={key}
+                      role="group"
+                      aria-label={`${label} folder and photo status filter`}
+                    >
+                      <span>{label}</span>
+                      <div className="source-folder-filter-options">
+                        {(["all", "present", "missing"] as const).map((state) => {
+                          const selected = sourceStatusFilters[key] === state;
+                          const stateLabel = state === "all" ? "All states" : state;
+                          return (
+                            <button
+                              className={`source-folder-filter-option ${selected ? "selected" : ""}`}
+                              type="button"
+                              key={state}
+                              aria-label={`${label}: ${stateLabel}`}
+                              aria-pressed={selected}
+                              title={`${label}: ${stateLabel}`}
+                              onClick={() => {
+                                setSourceStatusFilters((current) => ({
+                                  ...current,
+                                  [key]: state,
+                                }));
+                                setSourceOffset(0);
+                              }}
+                            >
+                              <SourceStatusIcon
+                                name={icon}
+                                label=""
+                                active={state === "present"}
+                                error={state === "missing"}
+                                state={state === "all" ? undefined : state}
+                                decorative
+                              />
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+                {sourceStatusFiltersActive && (
+                  <button
+                    className="text-button source-folder-filter-clear"
+                    type="button"
+                    onClick={() => {
+                      setSourceStatusFilters(defaultSourceStatusFilters);
+                      setSourceOffset(0);
+                    }}
+                  >
+                    Clear filters
+                  </button>
+                )}
+              </div>
+            )}
             <div className="source-layout">
               <aside className="source-folder-nav" aria-label="Subfolders">
                 <div className="source-folder-nav-heading">
                   <h3>Folders</h3>
                   <span>
-                    {sourceFolderFiltersActive && sourceInventory
+                    {sourceStatusFiltersActive && sourceInventory
                       ? `${visibleSourceFolders.length} / ${sourceInventory.folders.length}`
                       : sourceInventory?.folders.length ?? 0}
                   </span>
                 </div>
-                {sourceInventory && sourceInventory.folders.length > 0 && (
-                  <div className="source-folder-filters" aria-label="Filter folders by status">
-                    {sourceFolderMetricDefinitions.map(({ key, label, icon }) => (
-                      <div
-                        className="source-folder-filter"
-                        key={key}
-                        role="group"
-                        aria-label={`${label} folder status filter`}
-                      >
-                        <span>{label}</span>
-                        <div className="source-folder-filter-options">
-                          {(["all", "none", "present", "missing"] as const).map((state) => {
-                            const selected = sourceFolderFilters[key] === state;
-                            const stateLabel =
-                              state === "all" ? "All states" : state;
-                            return (
-                              <button
-                                className={`source-folder-filter-option ${selected ? "selected" : ""}`}
-                                type="button"
-                                key={state}
-                                aria-label={`${label}: ${stateLabel}`}
-                                aria-pressed={selected}
-                                title={`${label}: ${stateLabel}`}
-                                onClick={() =>
-                                  setSourceFolderFilters((current) => ({
-                                    ...current,
-                                    [key]: state,
-                                  }))
-                                }
-                              >
-                                <SourceStatusIcon
-                                  name={icon}
-                                  label=""
-                                  active={state === "present"}
-                                  error={state === "missing"}
-                                  state={state === "all" ? undefined : state}
-                                  decorative
-                                />
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    ))}
-                    {sourceFolderFiltersActive && (
-                      <button
-                        className="text-button source-folder-filter-clear"
-                        type="button"
-                        onClick={() => setSourceFolderFilters(defaultSourceFolderFilters)}
-                      >
-                        Clear filters
-                      </button>
-                    )}
-                  </div>
-                )}
                 {visibleSourceFolders.some((folder) => folder.available === null) && (
                   <p className="source-folder-availability-hint">
                     Folder availability is checked when opened.
@@ -3142,66 +3142,6 @@ function App() {
               </div>
             )}
 
-            {sourceInventory?.folder_available && (
-              <div className="source-photo-filters" aria-label="Filter catalog photos">
-                <strong>Filter catalog photos</strong>
-                {sourceFolderMetricDefinitions.map(({ key, label, icon }) => (
-                  <div
-                    className="source-folder-filter"
-                    key={key}
-                    role="group"
-                    aria-label={`${label} photo status filter`}
-                  >
-                    <span>{label}</span>
-                    <div className="source-folder-filter-options">
-                      {(["all", "present", "missing"] as const).map((state) => {
-                        const selected = sourcePhotoFilters[key] === state;
-                        const stateLabel = state === "all" ? "All states" : state;
-                        return (
-                          <button
-                            className={`source-folder-filter-option ${selected ? "selected" : ""}`}
-                            type="button"
-                            key={state}
-                            aria-label={`${label} photos: ${stateLabel}`}
-                            aria-pressed={selected}
-                            title={`${label} photos: ${stateLabel}`}
-                            onClick={() => {
-                              setSourcePhotoFilters((current) => ({
-                                ...current,
-                                [key]: state,
-                              }));
-                              setSourceOffset(0);
-                            }}
-                          >
-                            <SourceStatusIcon
-                              name={icon}
-                              label=""
-                              active={state === "present"}
-                              error={state === "missing"}
-                              state={state === "all" ? undefined : state}
-                              decorative
-                            />
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-                ))}
-                {sourcePhotoFiltersActive && (
-                  <button
-                    className="text-button source-folder-filter-clear"
-                    type="button"
-                    onClick={() => {
-                      setSourcePhotoFilters(defaultSourcePhotoFilters);
-                      setSourceOffset(0);
-                    }}
-                  >
-                    Clear photo filters
-                  </button>
-                )}
-              </div>
-            )}
-
             {!sourceInventory ? (
               <p className="muted-panel">
                 {sourceLoading ? "Loading folder contents…" : "Folder inventory is unavailable."}
@@ -3227,8 +3167,8 @@ function App() {
                 )}
                 {sourceInventory.folder_available && sourceInventory.files.length === 0 ? (
                   <p className="muted-panel source-empty">
-                    {sourcePhotoFiltersActive
-                      ? "No catalog photos match these filters."
+                    {sourceStatusFiltersActive
+                      ? "No catalog photos match the selected filters."
                       : "No files found in this folder. Scan this folder to discover current files and update its inventory."}
                   </p>
                 ) : sourceInventory.folder_available && (

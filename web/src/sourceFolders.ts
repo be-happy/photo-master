@@ -23,9 +23,11 @@ export const sourceFolderMetricDefinitions = [
 
 export type SourceFolderMetric =
   (typeof sourceFolderMetricDefinitions)[number]["key"];
-export type SourceFolderFilterState = "all" | "none" | "present" | "missing";
-export type SourceFolderStatus = Exclude<SourceFolderFilterState, "all"> | "unknown";
-export type SourcePhotoFilterState = Exclude<SourceFolderFilterState, "none">;
+export type SourceFilterState = "all" | "present" | "missing";
+export type SourceFolderStatus =
+  | Exclude<SourceFilterState, "all">
+  | "none"
+  | "unknown";
 
 export type SourceFolderStatusCounts = Record<SourceFolderMetric, number> & {
   cataloged_photos: number;
@@ -36,20 +38,9 @@ export type SourceFolderStatusRecord = {
   counts_known: boolean;
 };
 
-export type SourceFolderFilters = Record<
-  SourceFolderMetric,
-  SourceFolderFilterState
->;
-export type SourcePhotoFilters = Record<SourceFolderMetric, SourcePhotoFilterState>;
+export type SourceStatusFilters = Record<SourceFolderMetric, SourceFilterState>;
 
-export const defaultSourceFolderFilters: SourceFolderFilters = {
-  processing_incomplete: "all",
-  preview_unavailable: "all",
-  exact_fingerprint_missing: "all",
-  visual_fingerprint_missing: "all",
-};
-
-export const defaultSourcePhotoFilters: SourcePhotoFilters = {
+export const defaultSourceStatusFilters: SourceStatusFilters = {
   processing_incomplete: "all",
   preview_unavailable: "all",
   exact_fingerprint_missing: "all",
@@ -67,7 +58,7 @@ export function sourceFolderStatus(
 
 export function filterSourceFolders<T extends SourceFolderStatusRecord>(
   folders: T[],
-  filters: SourceFolderFilters,
+  filters: SourceStatusFilters,
 ): T[] {
   return folders.filter((folder) => {
     if (!folder.counts_known) return true;
