@@ -1017,6 +1017,7 @@ function App() {
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const notificationsOpenRef = useRef(false);
+  const notifiedScanErrors = useRef(new Set<string>());
   notificationsOpenRef.current = notificationsOpen;
   const [busy, setBusy] = useState(false);
   const [retryingPreviewIssues, setRetryingPreviewIssues] = useState(false);
@@ -1141,6 +1142,23 @@ function App() {
     const timer = window.setInterval(() => void refresh(false), 5000);
     return () => window.clearInterval(timer);
   }, [refresh]);
+
+  useEffect(() => {
+    for (const scan of scans) {
+      if (!scan.error) continue;
+      const errorKey = `${scan.id}:${scan.error}`;
+      if (notifiedScanErrors.current.has(errorKey)) continue;
+      notifiedScanErrors.current.add(errorKey);
+      notify(
+        `Library scan failed: ${scan.error}`,
+        "error",
+        [
+          `Scope: ${scan.scope_path || "Library root"}`,
+          ...(scan.current_path ? [`Current file: ${scan.current_path}`] : []),
+        ],
+      );
+    }
+  }, [notify, scans]);
 
   useEffect(() => {
     if (!notificationsOpen) return;
@@ -3912,12 +3930,9 @@ function App() {
                 This older empty scan is treated as unavailable; catalog entries were left unchanged.
               </p>
             </div>
-          ) : scans[0]?.warning || scans[0]?.error ? (
+          ) : scans[0]?.warning ? (
             <div role="status">
-              {scans[0].warning && (
-                <p className="scan-warning">{scans[0].warning}</p>
-              )}
-              {scans[0].error && <p className="scan-error">{scans[0].error}</p>}
+              <p className="scan-warning">{scans[0].warning}</p>
             </div>
           ) : null}
 
