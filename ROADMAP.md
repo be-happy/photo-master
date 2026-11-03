@@ -28,6 +28,15 @@ This document tracks completed and planned work. Checked items are complete. See
 
 ## Near term
 
+- [x] Keep Library Source counts stable until explicitly recalculated:
+  - Show the last saved count summary without automatically rebuilding it on Source navigation, polling, or cache expiry. Keep the saved values visible while recalculation is running or after a failure, and report unknown counts when no saved summary exists.
+  - Limit filesystem availability checks and immediate discovery to the folder currently being viewed. Do not probe child-folder availability or recursively inspect the Library during ordinary browsing; continue to show stored file and folder information for other paths.
+  - Add explicit actions to calculate counts for the whole Library and for an individual folder. Run calculations on demand, show pending/completed/error state, and replace saved counts only when the requested calculation succeeds.
+  - When catalog or preview state changes beneath a top-level folder, retain the previous counts and append a visible `~` to the displayed counts for that top-level folder and all its descendants. Keep the marker on those displayed counts until that top-level folder is recalculated; a whole-Library calculation clears all such markers. Recalculating a nested folder updates its own saved counts but does not clear the shared top-level marker.
+  - Preserve folder navigation, filters, pagination, source availability handling, configured symlink/exclusion boundaries, and read-only originals. Do not change missing-file reconciliation; only an explicit scan may reconcile missing entries.
+  - Add regression coverage proving ordinary Source browsing does not schedule recursive count work or poll, live availability/discovery is scoped to the current folder, explicit whole-Library and per-folder calculations update only their intended summaries, and stale markers propagate and clear at the specified scope. Update README and run focused backend/web tests and the production web build.
+  - Validation: all 184 backend tests and 15 web tests pass; the web and API production images build. Browser checks confirmed whole-Library calculation (131,661 photos), scoped calculation for `collections` (2,879 photos), and child-folder availability remains unchecked until that folder is opened.
+
 - [x] Collect application notifications in a floating panel and keep navigation visible while scrolling:
   - Route existing application notices, errors, and action results—including Inbox damaged-file moves and Trash restores—into one notification center instead of showing separate transient panels.
   - Add a notification control to the shared top bar with an unread-count badge. Opening the panel marks current entries read; provide a clear-all action and timestamps. Keep the latest 100 entries in page-session memory only; do not persist across reloads.

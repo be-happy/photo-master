@@ -38,24 +38,3 @@ export function sourceInventoryCacheKey(
     left.localeCompare(right),
   )]);
 }
-
-export function retainKnownSourceSummary<
-  T extends {
-    counts_known: boolean;
-    counts_stale: boolean;
-    counts: unknown;
-    folders: unknown[];
-  },
->(result: T, cached: T | undefined): T {
-  if (!cached?.counts_known || result.counts_known) return result;
-  return Object.assign({}, result, {
-    counts: cached.counts,
-    counts_known: true,
-    counts_stale: true,
-    folders: cached.folders,
-  });
-}
-
-export function sourceInventoryPollInterval(refreshPending: boolean): number {
-  return refreshPending ? 1500 : 30000;
-}

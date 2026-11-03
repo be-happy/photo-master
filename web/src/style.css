@@ -392,6 +392,7 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
 .source-shell .topbar { width: min(calc(100vw - 108px), 1404px); margin: 0 auto; padding: 0; }
 .source-shell .intro { padding-top: 25px; padding-bottom: 20px; }
 .source-shell h1 { font-size: 28px; }
+.source-header-actions { display: flex; align-items: flex-end; gap: 12px; }
 .source-status { display: grid; gap: 5px; color: var(--muted); font-size: 10px; text-align: right; }
 .source-location { display: grid; gap: 7px; }
 .source-location code, .source-file-heading code { color: #d1d4c9; overflow-wrap: anywhere; }
@@ -430,6 +431,7 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
 .source-folder-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 240px), 1fr)); align-items: start; gap: 4px 18px; }
 .source-folder-row { display: grid; gap: 6px; padding: 8px 0; border-bottom: 1px solid #30312c; }
 .source-folder-row-main { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 6px; }
+.source-folder-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 5px; }
 .source-folder-title { display: grid; gap: 4px; min-width: 0; }
 .source-folder-title-line { display: flex; align-items: center; gap: 5px; min-width: 0; }
 .source-folder-link { display: flex; align-items: center; gap: 9px; min-width: 0; padding: 0; border: 0; color: #d1d4c9; background: transparent; text-align: left; }
@@ -442,6 +444,7 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
 .source-folder-status-icons .source-status-icon svg { width: 13px; height: 13px; }
 .source-folder-status-icons .state-unknown { color: #a3a597; font-size: 11px; font-weight: 700; }
 .source-folder-unavailable { margin-left: auto; color: #e2bd77; font-size: 9px; }
+.source-folder-availability-unchecked { color: var(--muted); font-size: 9px; }
 .source-folder-new { color: var(--accent); font-size: 8px; font-weight: 600; }
 .source-folder-row.new { border-bottom-color: #49533a; }
 .source-scan-folder { padding: 6px 8px; font-size: 9px; white-space: nowrap; }
@@ -510,9 +513,12 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
   .unsupported-file-path time { grid-column: 1 / -1; }
   .unsupported-file-pagination { align-items: flex-start; flex-direction: column; }
  .source-current-folder, .source-file-heading, .source-scan-state { align-items: flex-start; flex-direction: column; }
+ .source-header-actions { width: 100%; align-items: flex-start; flex-direction: column; }
+ .source-status { text-align: left; }
  .source-folder-row-main { grid-template-columns: minmax(0, 1fr); }
  .source-folder-filters { grid-template-columns: repeat(2, minmax(100px, 1fr)); }
  .source-scan-folder { justify-self: start; }
+ .source-folder-actions { justify-content: flex-start; }
  .source-folder-unavailable { margin-left: 0; }
  .source-metadata { grid-template-columns: repeat(2, minmax(0, 1fr)); }
  .source-pagination { align-items: flex-start; flex-direction: column; }

@@ -46,11 +46,14 @@ from app.previews import (
     storyboard_preview_path,
 )
 from app.source_inventory_cache import (
+    LIBRARY_STALE_MARKER,
+    clear_source_inventory_stale_folders,
     claim_source_inventory_refresh,
     finish_source_inventory_refresh,
     get_source_inventory_summary,
     get_source_inventory_refresh_state,
-    invalidate_source_inventory_summary,
+    get_source_inventory_stale_folders,
+    mark_source_inventory_stale,
     source_inventory_generation,
     set_source_inventory_summary,
 )
@@ -1012,7 +1015,9 @@ def library_status() -> dict[str, str | None]:
         }
 
 
-def _build_library_source_summary(source_id: UUID, root: Path) -> dict:
+def _build_library_source_summary(
+    source_id: UUID, root: Path, folder: str = ""
+) -> dict:
     folder_counts: dict[str, dict[str, int]] = {}
     folders: dict[str, str] = {}
     source_counts = {
@@ -1023,7 +1028,18 @@ def _build_library_source_summary(source_id: UUID, root: Path) -> dict:
         "visual_fingerprint_missing": 0,
     }
     root_prefix = f"{root.as_posix().rstrip('/')}/"
+    folder_prefix = f"{folder}/" if folder else ""
+    photo_prefix = f"{root_prefix}{folder_prefix}"
+    zero_counts = {key: 0 for key in source_counts}
     with SessionLocal() as db:
+        photo_conditions = [
+            Photo.source_id == source_id,
+            func.substr(Photo.file_path, 1, len(root_prefix)) == root_prefix,
+        ]
+        if folder:
+            photo_conditions.append(
+                func.substr(Photo.file_path, 1, len(photo_prefix)) == photo_prefix
+            )
         photos = db.execute(
             select(
                 Photo.id,
@@ -1035,10 +1051,7 @@ def _build_library_source_summary(source_id: UUID, root: Path) -> dict:
                 PhotoFingerprint.visual_color_hash,
             )
             .outerjoin(PhotoFingerprint, PhotoFingerprint.photo_id == Photo.id)
-            .where(
-                Photo.source_id == source_id,
-                func.substr(Photo.file_path, 1, len(root_prefix)) == root_prefix,
-            )
+            .where(*photo_conditions)
             .execution_options(yield_per=1000)
         )
         for row in photos:
@@ -1071,10 +1084,16 @@ def _build_library_source_summary(source_id: UUID, root: Path) -> dict:
                 for key, value in photo_counts.items():
                     counts[key] += value
 
-        unsupported_paths = db.scalars(
-            select(UnsupportedFile.relative_path).where(
-                UnsupportedFile.location == "library"
+        unsupported_conditions = [UnsupportedFile.location == "library"]
+        if folder:
+            unsupported_conditions.append(
+                func.substr(
+                    UnsupportedFile.relative_path, 1, len(folder_prefix)
+                )
+                == folder_prefix
             )
+        unsupported_paths = db.scalars(
+            select(UnsupportedFile.relative_path).where(*unsupported_conditions)
         ).yield_per(1000)
         for relative_path in unsupported_paths:
             folder_parts = relative_path.split("/")[:-1]
@@ -1082,7 +1101,12 @@ def _build_library_source_summary(source_id: UUID, root: Path) -> dict:
                 folder_path = "/".join(folder_parts[:index])
                 folders.setdefault(folder_path, folder_parts[index - 1])
 
+    if folder:
+        folders.setdefault(folder, PurePosixPath(folder).name)
+        folder_counts.setdefault(folder, zero_counts.copy())
+
     summary = {
+        "library_counts_known": not bool(folder),
         "source_counts": source_counts,
         "folder_counts": folder_counts,
         "folders": folders,
@@ -1090,15 +1114,43 @@ def _build_library_source_summary(source_id: UUID, root: Path) -> dict:
     return summary
 
 
+def _merge_library_source_summary(
+    saved: dict | None, refreshed: dict, folder: str
+) -> dict:
+    if not folder:
+        return refreshed
+    result = {
+        "library_counts_known": bool(
+            saved and saved.get("library_counts_known", False)
+        ),
+        "source_counts": dict(saved.get("source_counts", {})) if saved else {},
+        "folder_counts": dict(saved.get("folder_counts", {})) if saved else {},
+        "folders": dict(saved.get("folders", {})) if saved else {},
+    }
+    prefix = f"{folder}/"
+    for path in list(result["folder_counts"]):
+        if path == folder or path.startswith(prefix):
+            del result["folder_counts"][path]
+    for path in list(result["folders"]):
+        if path == folder or path.startswith(prefix):
+            del result["folders"][path]
+    result["folder_counts"].update(refreshed["folder_counts"])
+    result["folders"].update(refreshed["folders"])
+    return result
+
+
 def _refresh_library_source_summary(
     source_id: UUID,
     root: Path,
     generation: str,
     token: str,
+    folder: str,
 ) -> None:
     source_id_value = str(source_id)
     try:
-        summary = _build_library_source_summary(source_id, root)
+        saved = get_source_inventory_summary(control_redis, source_id_value)
+        refreshed = _build_library_source_summary(source_id, root, folder)
+        summary = _merge_library_source_summary(saved, refreshed, folder)
         if not set_source_inventory_summary(
             control_redis, source_id_value, summary, generation
         ):
@@ -1110,6 +1162,10 @@ def _refresh_library_source_summary(
                 "Could not save the refreshed Library Source summary.",
             )
             return
+        if not folder or "/" not in folder:
+            clear_source_inventory_stale_folders(
+                control_redis, folder if folder else None
+            )
         finish_source_inventory_refresh(
             control_redis, source_id_value, generation, token
         )
@@ -1125,13 +1181,57 @@ def _refresh_library_source_summary(
         )
 
 
+@app.post("/api/library/source/counts", status_code=202)
+def refresh_library_source_counts(
+    background_tasks: BackgroundTasks,
+    folder: str = Query(default=""),
+) -> dict[str, str]:
+    normalized_folder = _normalized_library_folder(folder)
+    root = settings.photo_root.resolve()
+    with SessionLocal() as db:
+        source = db.scalar(select(Source).where(Source.root_path == str(root)))
+    if source is None:
+        raise HTTPException(
+            status_code=409,
+            detail="Scan the Library before calculating Source counts.",
+        )
+    generation = source_inventory_generation(control_redis)
+    token, pending = claim_source_inventory_refresh(
+        control_redis, str(source.id), generation
+    )
+    if token is None:
+        if pending:
+            raise HTTPException(
+                status_code=409,
+                detail="A Library Source count calculation is already running.",
+            )
+        raise HTTPException(
+            status_code=503,
+            detail="Could not start the Library Source count calculation.",
+        )
+    background_tasks.add_task(
+        _refresh_library_source_summary,
+        source.id,
+        root,
+        generation,
+        token,
+        normalized_folder,
+    )
+    return {
+        "folder": normalized_folder,
+        "message": (
+            "Calculating whole-Library Source counts."
+            if not normalized_folder
+            else f"Calculating Source counts for {normalized_folder}."
+        ),
+    }
+
+
 @app.get("/api/library/source", response_model=LibrarySourceInventory)
 def library_source_inventory(
-    background_tasks: BackgroundTasks,
     folder: str = Query(default=""),
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
-    include_live: bool = Query(default=True),
     processing_incomplete_filter: Literal["all", "present", "missing"] = Query(
         default="all"
     ),
@@ -1166,7 +1266,6 @@ def library_source_inventory(
 
     generation = source_inventory_generation(control_redis)
     summary_cached = False
-    refresh_token: str | None = None
     if source_id is None:
         summary = {
             "source_counts": {
@@ -1194,22 +1293,10 @@ def library_source_inventory(
                 "folder_counts": {},
                 "folders": {},
             }
-            if include_live:
-                refresh_token, _ = claim_source_inventory_refresh(
-                    control_redis, str(source_id), generation
-                )
-                if refresh_token is not None:
-                    background_tasks.add_task(
-                        _refresh_library_source_summary,
-                        source_id,
-                        root,
-                        generation,
-                        refresh_token,
-                    )
 
     refresh_pending = False
     refresh_error = None
-    if source_id is not None and not summary_cached:
+    if source_id is not None:
         refresh_pending, refresh_error = get_source_inventory_refresh_state(
             control_redis, str(source_id), generation
         )
@@ -1240,7 +1327,11 @@ def library_source_inventory(
     counts_known = bool(
         source_id is not None
         and summary_cached
-        and (not normalized_folder or normalized_folder in saved_folder_paths)
+        and (
+            summary.get("library_counts_known", False)
+            if not normalized_folder
+            else normalized_folder in saved_folder_paths
+        )
     )
     folder_is_new = bool(
         normalized_folder
@@ -1250,7 +1341,7 @@ def library_source_inventory(
     )
     discovered_folder_paths: set[str] = set()
     discovered_file_metadata: dict[str, tuple[int, datetime]] = {}
-    if include_live and folder_available:
+    if folder_available:
         current_path = root.joinpath(*PurePosixPath(normalized_folder).parts)
         resolved_current = current_path.resolve(strict=True)
         allowed_roots = (root,) + tuple(
@@ -1657,12 +1748,23 @@ def library_source_inventory(
                     )
                 )
 
+    stale_folders = get_source_inventory_stale_folders(control_redis)
+    folder_stale = (
+        "*" in stale_folders
+        or (
+            bool(normalized_folder)
+            and normalized_folder.split("/", 1)[0] in stale_folders
+        )
+    )
+    library_counts_stale = (
+        "*" in stale_folders or LIBRARY_STALE_MARKER in stale_folders
+    )
     return LibrarySourceInventory(
         root=str(root),
         source_status=source_status,
         last_scan_at=last_scan_at,
         refresh_pending=refresh_pending,
-        counts_stale=refresh_pending and summary_cached,
+        counts_stale=folder_stale if normalized_folder else library_counts_stale,
         refresh_error=refresh_error,
         folder=normalized_folder,
         folder_available=folder_available,
@@ -1673,12 +1775,13 @@ def library_source_inventory(
             LibrarySourceFolder(
                 name=name,
                 relative_path=relative_path,
-                available=(
-                    root_available
-                    and _library_folder_is_accessible(root, relative_path)
-                ),
+                available=None,
                 is_new=relative_path in discovered_folder_paths,
                 counts_known=relative_path in saved_folder_paths,
+                counts_stale=(
+                    "*" in stale_folders
+                    or relative_path.split("/", 1)[0] in stale_folders
+                ),
                 counts=LibrarySourceCounts(
                     **folder_counts.get(
                         relative_path,
@@ -3555,7 +3658,14 @@ def retry_library_preview_issues() -> PreviewRetryResult:
             queued += 1
 
     if enqueue:
-        invalidate_source_inventory_summary(control_redis)
+        relative_paths = [
+            _relative_catalog_path(photo.file_path, settings.photo_root.resolve())
+            for _, photo, _ in enqueue
+        ]
+        mark_source_inventory_stale(
+            control_redis,
+            None if any(path is None for path in relative_paths) else relative_paths,
+        )
 
     return PreviewRetryResult(
         queued=queued,
@@ -3748,7 +3858,16 @@ def recover_processing_photo_jobs() -> PhotoJobRecoveryResult:
                 scan.jobs_finished += count
         db.commit()
         if candidate_jobs:
-            invalidate_source_inventory_summary(control_redis)
+            relative_paths = [
+                _relative_catalog_path(photo.file_path, settings.photo_root.resolve())
+                for _, photo, _ in queued_jobs
+            ]
+            mark_source_inventory_stale(
+                control_redis,
+                None
+                if any(path is None for path in relative_paths)
+                else relative_paths,
+            )
 
         for job, photo, scan in queued_jobs:
             try:
@@ -4069,7 +4188,12 @@ def rescan_photo(photo_id: UUID) -> ScanResult:
         )
         db.commit()
         db.refresh(scan)
-        invalidate_source_inventory_summary(control_redis)
+        relative_path = _relative_catalog_path(
+            photo.file_path, settings.photo_root.resolve()
+        )
+        mark_source_inventory_stale(
+            control_redis, [relative_path] if relative_path else None
+        )
         try:
             enqueue_photo_job(job, photo)
         except Exception as error:

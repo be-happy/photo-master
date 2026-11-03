@@ -62,7 +62,7 @@ from app.previews import (
     inbox_storyboard_preview_path,
     storyboard_preview_path,
 )
-from app.source_inventory_cache import invalidate_source_inventory_summary
+from app.source_inventory_cache import mark_source_inventory_stale
 from app.processing import (
     VIDEO_EXTENSIONS,
     SUPPORTED_EXTENSIONS,
@@ -1814,7 +1814,10 @@ def _finalize_library_scan(scan_id: UUID) -> None:
             source.status = "error"
             scan.finished_at = utc_now()
             db.commit()
-            invalidate_source_inventory_summary(control_redis)
+            mark_source_inventory_stale(
+                control_redis,
+                [scan.scope_path] if scan.scope_path else None,
+            )
             return
         root = settings.photo_root.resolve()
         patterns = _scan_exclusion_patterns(db, "library", scan_id)
@@ -1897,7 +1900,9 @@ def _finalize_library_scan(scan_id: UUID) -> None:
         if scan.status in {"failed", "completed", "partial"}:
             scan.finished_at = utc_now()
         db.commit()
-        invalidate_source_inventory_summary(control_redis)
+        mark_source_inventory_stale(
+            control_redis, [scan.scope_path] if scan.scope_path else None
+        )
 
 
 def _finalize_inbox_scan(scan_id: UUID) -> None:
@@ -2203,7 +2208,9 @@ def scan_library(self, scan_id: str, source_id: str) -> None:
                 source.status = "error"
             db.commit()
             _finalize_library_scan(scan_uuid)
-            invalidate_source_inventory_summary(control_redis)
+            mark_source_inventory_stale(
+                control_redis, [scope_path] if scope_path else None
+            )
     except OSError as error:
         with SessionLocal() as db:
             scan = db.get(Scan, scan_uuid)
@@ -2214,7 +2221,9 @@ def scan_library(self, scan_id: str, source_id: str) -> None:
                 scan.error = f"Folder scan was incomplete; missing-file reconciliation was skipped: {error}"
                 scan.finished_at = utc_now()
                 db.commit()
-        invalidate_source_inventory_summary(control_redis)
+        mark_source_inventory_stale(
+            control_redis, [scope_path] if scope_path else None
+        )
     except Exception as error:
         with SessionLocal() as db:
             scan = db.get(Scan, scan_uuid)
@@ -2223,7 +2232,9 @@ def scan_library(self, scan_id: str, source_id: str) -> None:
                 scan.error = truncate_error_message(str(error))
                 scan.finished_at = utc_now()
                 db.commit()
-        invalidate_source_inventory_summary(control_redis)
+        mark_source_inventory_stale(
+            control_redis, [scope_path] if scope_path else None
+        )
         raise
 
 
@@ -2903,6 +2914,9 @@ def process_photo(self, job_id: str) -> None:
         db.commit()
         photo_id = photo.id
         photo_path = Path(photo.file_path)
+        relative_photo_path = _relative_catalog_path(
+            photo.file_path, settings.photo_root.resolve()
+        )
         thumbnail_path = library_preview_path(settings.preview_root, photo.id)
         is_video = photo.is_video
         storyboard_paths = [
@@ -2980,7 +2994,10 @@ def process_photo(self, job_id: str) -> None:
                 invalidate_summary = False
             db.commit()
         if invalidate_summary:
-            invalidate_source_inventory_summary(control_redis)
+            mark_source_inventory_stale(
+                control_redis,
+                [relative_photo_path] if relative_photo_path else None,
+            )
         raise
 
     _set_active_task_stage(job_id, self, "Saving catalog details")
@@ -3057,4 +3074,7 @@ def process_photo(self, job_id: str) -> None:
             invalidate_summary = False
         db.commit()
     if invalidate_summary:
-        invalidate_source_inventory_summary(control_redis)
+        mark_source_inventory_stale(
+            control_redis,
+            [relative_photo_path] if relative_photo_path else None,
+        )

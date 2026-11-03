@@ -12,7 +12,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from app import main, source_inventory_cache, tasks
+from app import main, tasks
 from app.db import Base
 from app.exclusions import is_excluded
 from app.models import (
@@ -89,6 +89,14 @@ def exclusion_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     with TestClient(main.app) as client:
         yield client, test_session, photo_root
     engine.dispose()
+
+
+def calculate_source_counts(client, folder: str = ""):
+    response = client.post(
+        "/api/library/source/counts", params={"folder": folder}
+    )
+    assert response.status_code == 202
+    return response
 
 
 def test_scan_start_snapshots_shared_exclusions(exclusion_app, monkeypatch) -> None:
@@ -499,7 +507,7 @@ def test_library_source_inventory_lists_folders_and_saved_file_details(
         )
         db.commit()
 
-    client.get("/api/library/source")
+    calculate_source_counts(client)
     root_response = client.get("/api/library/source")
     assert root_response.status_code == 200
     assert root_response.json()["source_status"] == "online"
@@ -507,9 +515,10 @@ def test_library_source_inventory_lists_folders_and_saved_file_details(
         {
             "name": "album",
             "relative_path": "album",
-            "available": True,
+            "available": None,
             "is_new": False,
             "counts_known": True,
+            "counts_stale": False,
             "counts": {
                 "cataloged_photos": 2,
                 "processing_incomplete": 1,
@@ -540,9 +549,10 @@ def test_library_source_inventory_lists_folders_and_saved_file_details(
         {
             "name": "nested",
             "relative_path": "album/nested",
-            "available": True,
+            "available": None,
             "is_new": False,
             "counts_known": True,
+            "counts_stale": False,
             "counts": {
                 "cataloged_photos": 1,
                 "processing_incomplete": 1,
@@ -568,7 +578,7 @@ def test_library_source_inventory_lists_folders_and_saved_file_details(
     assert photo_result["visual_fingerprint_available"] is True
 
 
-def test_fast_source_inventory_returns_saved_rows_before_live_refresh(
+def test_source_browsing_does_not_schedule_automatic_count_refresh(
     exclusion_app, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     client, test_session, photo_root = exclusion_app
@@ -597,49 +607,41 @@ def test_fast_source_inventory_returns_saved_rows_before_live_refresh(
         scheduled.append((func, args, kwargs))
 
     def fail_if_summary_is_built(*_args, **_kwargs):
-        raise RuntimeError("summary refresh failed")
+        raise AssertionError("Browsing must not calculate Source counts")
 
     with monkeypatch.context() as patch:
         patch.setattr(main, "_build_library_source_summary", fail_if_summary_is_built)
         patch.setattr(BackgroundTasks, "add_task", capture_background_task)
-        patch.setattr(source_inventory_cache, "time", SimpleNamespace(time=lambda: 0))
-        fast_response = client.get("/api/library/source")
-        assert len(scheduled) == 1
-        func, args, kwargs = scheduled[0]
-        func(*args, **kwargs)
+        result = client.get("/api/library/source")
 
-    assert fast_response.status_code == 200
-    fast_result = fast_response.json()
-    assert fast_result["refresh_pending"] is True
-    assert fast_result["counts_stale"] is False
-    assert fast_result["counts_known"] is False
-    assert fast_result["total"] == 2
-    assert {file["relative_path"] for file in fast_result["files"]} == {
+    assert result.status_code == 200
+    result = result.json()
+    assert scheduled == []
+    assert result["refresh_pending"] is False
+    assert result["counts_known"] is False
+    assert result["total"] == 2
+    assert {file["relative_path"] for file in result["files"]} == {
         "new.jpg",
         "saved.jpg",
     }
-    failed_result = client.get(
-        "/api/library/source?include_live=false"
-    ).json()
-    assert failed_result["refresh_pending"] is False
-    assert "summary refresh failed" in failed_result["refresh_error"]
     assert saved_path.read_bytes() == b"saved catalog file"
     assert new_path.read_bytes() == b"not cataloged yet"
     with test_session() as db:
         assert db.query(Photo).count() == 1
         assert db.query(UnsupportedFile).count() == 0
 
-    client.get("/api/library/source")
-    refreshed_response = client.get("/api/library/source")
-    assert refreshed_response.status_code == 200
-    refreshed_result = refreshed_response.json()
-    assert refreshed_result["refresh_pending"] is False
-    assert refreshed_result["counts_known"] is True
-    assert refreshed_result["total"] == 2
-    assert [file["kind"] for file in refreshed_result["files"]] == [
-        "new",
-        "photo",
-    ]
+    with monkeypatch.context() as patch:
+        patch.setattr(main, "_build_library_source_summary", fail_if_summary_is_built)
+        patch.setattr(BackgroundTasks, "add_task", capture_background_task)
+        refresh_response = client.post("/api/library/source/counts")
+        assert refresh_response.status_code == 202
+        assert len(scheduled) == 1
+        func, args, kwargs = scheduled[0]
+        func(*args, **kwargs)
+        assert "must not calculate Source counts" in (
+            client.get("/api/library/source").json()["refresh_error"]
+        )
+
 
 
 def test_source_inventory_marks_reported_nested_folder_counts_known(
@@ -706,7 +708,7 @@ def test_source_inventory_marks_reported_nested_folder_counts_known(
         )
         db.commit()
 
-    client.get("/api/library/source")
+    calculate_source_counts(client)
     result = client.get(
         "/api/library/source?folder=2005/2005.08.27"
     ).json()
@@ -734,6 +736,76 @@ def test_source_inventory_marks_reported_nested_folder_counts_known(
     )
     assert video_file["is_video"] is True
     assert video_file["visual_fingerprint_available"] is False
+
+
+def test_source_counts_recalculate_for_selected_scope_and_preserve_stale_markers(
+    exclusion_app,
+) -> None:
+    client, test_session, photo_root = exclusion_app
+    photo_paths = [
+        photo_root / "album" / "nested" / "photo.jpg",
+        photo_root / "album" / "other" / "photo.jpg",
+        photo_root / "archive" / "photo.jpg",
+    ]
+    for path in photo_paths:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (20, 20), "#74839a").save(path)
+
+    with test_session() as db:
+        source = Source(root_path=str(photo_root), status="online")
+        db.add(source)
+        db.flush()
+        photos = [
+            Photo(
+                source_id=source.id,
+                file_path=str(path),
+                file_name=path.name,
+                processing_status="complete",
+            )
+            for path in photo_paths
+        ]
+        db.add_all(photos)
+        db.commit()
+        nested_photo_id = photos[0].id
+
+    calculate_source_counts(client)
+    with test_session() as db:
+        db.get(Photo, nested_photo_id).processing_status = "failed"
+        db.commit()
+    main.mark_source_inventory_stale(
+        main.control_redis, ["album/nested/photo.jpg"]
+    )
+
+    stale_root = client.get("/api/library/source").json()
+    assert stale_root["counts_stale"] is True
+    root_folders = {folder["relative_path"]: folder for folder in stale_root["folders"]}
+    assert root_folders["album"]["counts_stale"] is True
+    assert root_folders["archive"]["counts_stale"] is False
+    assert root_folders["album"]["counts"]["processing_incomplete"] == 0
+
+    calculate_source_counts(client, "album/nested")
+    nested = client.get(
+        "/api/library/source?folder=album/nested"
+    ).json()
+    assert nested["counts"]["processing_incomplete"] == 1
+    assert nested["counts_stale"] is True
+
+    calculate_source_counts(client, "album")
+    album = client.get("/api/library/source?folder=album").json()
+    assert album["counts"]["cataloged_photos"] == 2
+    assert album["counts"]["processing_incomplete"] == 1
+    assert album["counts_stale"] is False
+    assert {
+        folder["relative_path"]: folder["counts_stale"]
+        for folder in album["folders"]
+    } == {
+        "album/nested": False,
+        "album/other": False,
+    }
+    assert client.get("/api/library/source").json()["counts_stale"] is True
+
+    calculate_source_counts(client)
+    assert client.get("/api/library/source").json()["counts_stale"] is False
 
 
 def test_source_inventory_filters_catalog_photos_before_pagination(
@@ -988,18 +1060,25 @@ def test_source_summary_cache_skips_repeated_catalog_and_preview_checks(
 
     monkeypatch.setattr(main, "library_preview_path", track_preview_check)
 
-    client.get("/api/library/source")
+    calculate_source_counts(client)
     first_result = client.get("/api/library/source").json()
     second_result = client.get("/api/library/source").json()
     assert first_result["counts"] == second_result["counts"]
     assert first_result["folders"] == second_result["folders"]
     assert checked_photo_ids == [photo_id]
 
-    main.invalidate_source_inventory_summary(main.control_redis)
-    client.get("/api/library/source")
-    refreshed_result = client.get("/api/library/source").json()
+    main.mark_source_inventory_stale(
+        main.control_redis, ["album/photo.jpg"]
+    )
+    stale_result = client.get("/api/library/source").json()
+    assert stale_result["counts"] == second_result["counts"]
+    assert stale_result["counts_stale"] is True
+    assert checked_photo_ids == [photo_id]
 
+    calculate_source_counts(client)
+    refreshed_result = client.get("/api/library/source").json()
     assert refreshed_result["counts"] == second_result["counts"]
+    assert refreshed_result["counts_stale"] is False
     assert checked_photo_ids == [photo_id, photo_id]
 
 
@@ -1023,15 +1102,15 @@ def test_finalized_library_scan_invalidates_source_summary(
     invalidations = []
     monkeypatch.setattr(
         tasks,
-        "invalidate_source_inventory_summary",
-        lambda redis: invalidations.append(redis),
+        "mark_source_inventory_stale",
+        lambda redis, paths=None: invalidations.append((redis, paths)),
     )
 
     tasks._finalize_library_scan(scan_id)
 
     with test_session() as db:
         assert db.get(Scan, scan_id).status == "completed"
-    assert invalidations == [tasks.control_redis]
+    assert invalidations == [(tasks.control_redis, None)]
 
 
 def test_completed_photo_job_invalidates_source_summary(
@@ -1075,8 +1154,8 @@ def test_completed_photo_job_invalidates_source_summary(
     invalidations = []
     monkeypatch.setattr(
         tasks,
-        "invalidate_source_inventory_summary",
-        lambda redis: invalidations.append(redis),
+        "mark_source_inventory_stale",
+        lambda redis, paths=None: invalidations.append((redis, paths)),
     )
 
     tasks.process_photo.run(str(job_id))
@@ -1084,7 +1163,7 @@ def test_completed_photo_job_invalidates_source_summary(
     with test_session() as db:
         assert db.get(Photo, photo_id).processing_status == "complete"
         assert db.get(PhotoJob, job_id).status == "complete"
-    assert invalidations == [tasks.control_redis]
+    assert invalidations == [(tasks.control_redis, ["photo.jpg"])]
 
 
 def test_source_inventory_discovers_empty_folders_and_starts_scoped_scan(
@@ -1125,12 +1204,12 @@ def test_source_inventory_discovers_empty_folders_and_starts_scoped_scan(
         "/api/settings/exclusions", json={"patterns": ["excluded-folder"]}
     ).status_code == 200
 
-    client.get("/api/library/source")
+    calculate_source_counts(client)
     root_result = client.get("/api/library/source").json()
     folders = {folder["relative_path"]: folder for folder in root_result["folders"]}
     assert set(folders) == {"empty-folder", "known-empty", "new-parent"}
     assert folders["empty-folder"]["is_new"] is True
-    assert folders["empty-folder"]["available"] is True
+    assert folders["empty-folder"]["available"] is None
     assert folders["empty-folder"]["counts_known"] is False
     assert folders["empty-folder"]["counts"] == {
         "cataloged_photos": 0,
@@ -1153,9 +1232,10 @@ def test_source_inventory_discovers_empty_folders_and_starts_scoped_scan(
         {
             "name": "nested-empty",
             "relative_path": "new-parent/nested-empty",
-            "available": True,
+            "available": None,
             "is_new": True,
             "counts_known": False,
+            "counts_stale": False,
             "counts": {
                 "cataloged_photos": 0,
                 "processing_incomplete": 0,
@@ -1338,21 +1418,26 @@ def test_unavailable_library_folder_collapses_to_top_level_counts(
         db.commit()
 
     is_accessible = main._library_folder_is_accessible
-    monkeypatch.setattr(
-        main,
-        "_library_folder_is_accessible",
-        lambda root, folder: False if folder == "album" else is_accessible(root, folder),
-    )
+    checked_folders = []
 
-    client.get("/api/library/source")
+    def check_folder(root, folder):
+        checked_folders.append(folder)
+        return False if folder == "album" else is_accessible(root, folder)
+
+    monkeypatch.setattr(main, "_library_folder_is_accessible", check_folder)
+
+    root_result = client.get("/api/library/source").json()
+    assert "album" not in checked_folders
+    calculate_source_counts(client)
     root_result = client.get("/api/library/source").json()
     assert root_result["folders"] == [
         {
             "name": "album",
             "relative_path": "album",
-            "available": False,
+            "available": None,
             "is_new": False,
             "counts_known": True,
+            "counts_stale": False,
             "counts": {
                 "cataloged_photos": 1,
                 "processing_incomplete": 1,
@@ -1363,6 +1448,7 @@ def test_unavailable_library_folder_collapses_to_top_level_counts(
         }
     ]
     unavailable_result = client.get("/api/library/source?folder=album").json()
+    assert "album" in checked_folders
     assert unavailable_result["folder_available"] is False
     assert unavailable_result["folders"] == []
     assert unavailable_result["files"] == []

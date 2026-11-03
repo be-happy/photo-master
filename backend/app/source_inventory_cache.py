@@ -1,7 +1,7 @@
 import json
 import logging
-import time
-from typing import Any
+from pathlib import PurePosixPath
+from typing import Any, Iterable
 from uuid import uuid4
 
 from redis import Redis
@@ -9,13 +9,13 @@ from redis.exceptions import RedisError
 
 logger = logging.getLogger(__name__)
 
-_CACHE_KEY_PREFIX = "library:source-inventory:summary:v3"
+_CACHE_KEY_PREFIX = "library:source-inventory:summary:v4"
 _GENERATION_KEY = "library:source-inventory:generation"
+_STALE_KEY = "library:source-inventory:stale-top-levels:v1"
 _REFRESH_KEY_PREFIX = "library:source-inventory:refresh"
-_CACHE_TTL_SECONDS = 120
 _REFRESH_TTL_SECONDS = 1800
-_REFRESH_RETRY_DELAY_SECONDS = 30
 _MAX_CACHE_BYTES = 4 * 1024 * 1024
+LIBRARY_STALE_MARKER = "/__library__"
 
 
 def source_inventory_generation(redis: Redis) -> str:
@@ -38,7 +38,9 @@ def _refresh_state_key(source_id: str, generation: str) -> str:
     return f"{_REFRESH_KEY_PREFIX}:{source_id}:{generation}:state"
 
 
-def get_source_inventory_summary(redis: Redis, source_id: str) -> dict[str, Any] | None:
+def get_source_inventory_summary(
+    redis: Redis, source_id: str | None
+) -> dict[str, Any] | None:
     generation = source_inventory_generation(redis)
     try:
         cached = redis.get(_summary_key(generation))
@@ -51,9 +53,12 @@ def get_source_inventory_summary(redis: Redis, source_id: str) -> dict[str, Any]
         summary = json.loads(cached)
     except (TypeError, ValueError):
         logger.exception("Ignoring invalid Library Source summary cache data")
-        invalidate_source_inventory_summary(redis)
+        try:
+            redis.delete(_summary_key(generation))
+        except RedisError:
+            logger.exception("Could not remove invalid Library Source summary cache")
         return None
-    if summary.get("source_id") != source_id:
+    if source_id is not None and summary.get("source_id") != source_id:
         return None
     return summary
 
@@ -73,7 +78,7 @@ def set_source_inventory_summary(
         )
         return False
     try:
-        redis.set(_summary_key(generation), value, ex=_CACHE_TTL_SECONDS)
+        redis.set(_summary_key(generation), value)
         return True
     except RedisError:
         logger.exception("Could not write the Library Source summary cache")
@@ -88,27 +93,14 @@ def claim_source_inventory_refresh(
     try:
         if redis.get(lock_key) is not None:
             return None, True
-        state_value = redis.get(_refresh_state_key(source_id, generation))
-        if state_value is not None:
-            try:
-                state = json.loads(state_value)
-            except (TypeError, ValueError):
-                logger.exception("Ignoring invalid Library Source refresh state")
-                state = {}
-            if not isinstance(state, dict):
-                logger.warning("Ignoring invalid Library Source refresh state")
-                state = {}
-            retry_after = state.get("retry_after")
-            if (
-                state.get("error")
-                and isinstance(retry_after, (int, float))
-                and retry_after > time.time()
-            ):
-                return None, False
         acquired = redis.set(
             lock_key, token, ex=_REFRESH_TTL_SECONDS, nx=True
         )
         if acquired:
+            try:
+                redis.delete(_refresh_state_key(source_id, generation))
+            except RedisError:
+                logger.exception("Could not clear previous Library Source refresh status")
             return token, True
         return None, redis.get(lock_key) is not None
     except RedisError:
@@ -158,11 +150,6 @@ def finish_source_inventory_refresh(
             json.dumps(
                 {
                     "error": error,
-                    "retry_after": (
-                        time.time() + _REFRESH_RETRY_DELAY_SECONDS
-                        if error
-                        else None
-                    ),
                 }
             ),
             ex=_REFRESH_TTL_SECONDS,
@@ -172,8 +159,82 @@ def finish_source_inventory_refresh(
         logger.exception("Could not save Library Source summary refresh status")
 
 
-def invalidate_source_inventory_summary(redis: Redis) -> None:
+def get_source_inventory_stale_folders(redis: Redis) -> set[str]:
     try:
-        redis.incr(_GENERATION_KEY)
+        stale = redis.get(_STALE_KEY)
     except RedisError:
-        logger.exception("Could not invalidate the Library Source summary cache")
+        logger.exception("Could not read stale Library Source folder counts")
+        return {"*"}
+    if stale is None:
+        return set()
+    try:
+        result = json.loads(stale)
+    except (TypeError, ValueError):
+        logger.exception("Ignoring invalid stale Library Source folder counts")
+        return {"*"}
+    if not isinstance(result, list) or not all(
+        isinstance(folder, str) for folder in result
+    ):
+        logger.warning("Ignoring invalid stale Library Source folder counts")
+        return {"*"}
+    return set(result)
+
+
+def _top_level_folders(summary: dict[str, Any] | None) -> set[str]:
+    if not summary:
+        return set()
+    folders = summary.get("folders")
+    if not isinstance(folders, dict):
+        return set()
+    return {
+        folder.split("/", 1)[0]
+        for folder in folders
+        if isinstance(folder, str) and folder
+    }
+
+
+def mark_source_inventory_stale(
+    redis: Redis, relative_paths: Iterable[str] | None = None
+) -> None:
+    stale = get_source_inventory_stale_folders(redis)
+    stale.add(LIBRARY_STALE_MARKER)
+    if relative_paths is None:
+        summary = get_source_inventory_summary(redis, None)
+        top_levels = _top_level_folders(summary)
+        stale.update(top_levels or {"*"})
+    else:
+        for relative_path in relative_paths:
+            path = PurePosixPath(relative_path)
+            if (
+                path.is_absolute()
+                or not path.parts
+                or "\\" in relative_path
+                or any(part in {"", ".", ".."} for part in path.parts)
+            ):
+                stale.add("*")
+            else:
+                stale.add(path.parts[0])
+    try:
+        redis.set(_STALE_KEY, json.dumps(sorted(stale)))
+    except RedisError:
+        logger.exception("Could not mark Library Source counts stale")
+
+
+def clear_source_inventory_stale_folders(
+    redis: Redis, top_level_folder: str | None = None
+) -> None:
+    stale = get_source_inventory_stale_folders(redis)
+    if top_level_folder is None:
+        stale.clear()
+    else:
+        if "*" in stale:
+            summary = get_source_inventory_summary(redis, None)
+            stale = _top_level_folders(summary) | {LIBRARY_STALE_MARKER}
+        stale.discard(top_level_folder)
+    try:
+        if stale:
+            redis.set(_STALE_KEY, json.dumps(sorted(stale)))
+        else:
+            redis.delete(_STALE_KEY)
+    except RedisError:
+        logger.exception("Could not clear stale Library Source counts")

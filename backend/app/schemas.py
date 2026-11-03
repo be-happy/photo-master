@@ -172,9 +172,10 @@ class LibrarySourceCounts(BaseModel):
 class LibrarySourceFolder(BaseModel):
     name: str
     relative_path: str
-    available: bool
+    available: bool | None
     is_new: bool = False
     counts_known: bool = False
+    counts_stale: bool = False
     counts: LibrarySourceCounts
 
 

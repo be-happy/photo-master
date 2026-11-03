@@ -12,10 +12,8 @@ import {
   type SourcePhotoFilters,
 } from "./sourceFolders";
 import {
-  retainKnownSourceSummary,
   SourceInventoryCache,
   sourceInventoryCacheKey,
-  sourceInventoryPollInterval,
 } from "./sourceInventoryCache";
 import { updateInboxItem } from "./inboxRetry";
 import {
@@ -282,9 +280,10 @@ type LibrarySourceCounts = {
 type LibrarySourceFolder = {
   name: string;
   relative_path: string;
-  available: boolean;
+  available: boolean | null;
   is_new: boolean;
   counts_known: boolean;
+  counts_stale: boolean;
   counts: LibrarySourceCounts;
 };
 
@@ -824,9 +823,11 @@ function CameraReportTable({
 function LibrarySourceCountsView({
   counts,
   known = true,
+  stale = false,
 }: {
   counts: LibrarySourceCounts;
   known?: boolean;
+  stale?: boolean;
 }) {
   const countItems = [
     ["Catalog photos", counts.cataloged_photos],
@@ -839,7 +840,10 @@ function LibrarySourceCountsView({
     <div className="source-folder-counts">
       {countItems.map(([label, count]) => (
         <span key={label}>
-          {label}: <strong>{known ? count.toLocaleString() : "?"}</strong>
+          {label}:{" "}
+          <strong title={stale && known ? "Previous count; recalculate to update" : undefined}>
+            {known ? `${count.toLocaleString()}${stale ? "~" : ""}` : "?"}
+          </strong>
         </span>
       ))}
     </div>
@@ -1207,16 +1211,11 @@ function App() {
   useEffect(() => {
     if (activeView !== "source") return;
     let cancelled = false;
-    let requestInProgress = false;
     const controller = new AbortController();
     const cacheKey = sourceInventoryCacheKey(sourceFolder, sourceOffset, sourcePhotoFilters);
     const cachedInventory = sourceInventoryCacheRef.current?.get(cacheKey);
     if (cachedInventory) {
-      setSourceInventory({
-        ...cachedInventory,
-        refresh_pending: true,
-        counts_stale: cachedInventory.counts_known,
-      });
+      setSourceInventory(cachedInventory);
     }
     setSourceLoading(!cachedInventory);
     const params = new URLSearchParams({
@@ -1228,82 +1227,30 @@ function App() {
       params.set(`${key}_filter`, value);
     }
 
-    async function refreshLiveInventory() {
-      if (cancelled || requestInProgress) return;
-      requestInProgress = true;
-      setSourceInventory((current) => current
-        ? {
-            ...current,
-            refresh_pending: true,
-            counts_stale: current.counts_known,
-          }
-        : current);
+    async function loadSourceInventory() {
       try {
         const result = await api<LibrarySourceInventory>(
           `/library/source?${params.toString()}`,
           { signal: controller.signal },
         );
         if (!cancelled) {
-          const inventory = retainKnownSourceSummary(result, cachedInventory);
-          sourceInventoryCacheRef.current?.set(cacheKey, inventory);
-          setSourceInventory(inventory);
+          sourceInventoryCacheRef.current?.set(cacheKey, result);
+          setSourceInventory(result);
           setNotice("");
         }
       } catch (error) {
         if (!cancelled) {
           setNotice(
             error instanceof Error
-              ? `Could not refresh the Library source inventory. Saved data remains visible. ${error.message}`
-              : "Could not refresh the Library source inventory. Saved data remains visible.",
+              ? `Could not load the Library source inventory. Saved data remains visible. ${error.message}`
+              : "Could not load the Library source inventory. Saved data remains visible.",
           );
-          setSourceInventory((current) => current
-            ? {
-                ...current,
-                refresh_pending: false,
-                counts_stale: current.counts_known,
-              }
-            : current);
-        }
-      } finally {
-        requestInProgress = false;
-      }
-    }
-
-    async function loadSavedInventory() {
-      const savedParams = new URLSearchParams(params);
-      savedParams.set("include_live", "false");
-      try {
-        const result = await api<LibrarySourceInventory>(
-          `/library/source?${savedParams.toString()}`,
-          { signal: controller.signal },
-        );
-        if (cancelled) return;
-        const inventory = retainKnownSourceSummary(result, cachedInventory);
-        sourceInventoryCacheRef.current?.set(cacheKey, inventory);
-        setSourceInventory(inventory);
-        setSourceLoading(false);
-        setNotice("");
-        void refreshLiveInventory();
-      } catch (error) {
-        if (!cancelled) {
-          setNotice(
-            error instanceof Error
-              ? error.message
-              : "Could not load the saved Library source inventory.",
-          );
-          setSourceInventory((current) => current
-            ? {
-                ...current,
-                refresh_pending: false,
-                counts_stale: current.counts_known,
-              }
-            : current);
         }
       } finally {
         if (!cancelled) setSourceLoading(false);
       }
     }
-    void loadSavedInventory();
+    void loadSourceInventory();
     return () => {
       cancelled = true;
       controller.abort();
@@ -1311,10 +1258,10 @@ function App() {
   }, [activeView, sourceFolder, sourceOffset, sourceReload, sourcePhotoFilters]);
 
   useEffect(() => {
-    if (activeView !== "source") return;
+    if (activeView !== "source" || !sourceInventory?.refresh_pending) return;
     const timer = window.setInterval(
       () => setSourceReload((current) => current + 1),
-      sourceInventoryPollInterval(sourceInventory?.refresh_pending ?? false),
+      1500,
     );
     return () => window.clearInterval(timer);
   }, [activeView, sourceInventory?.refresh_pending]);
@@ -1530,6 +1477,24 @@ function App() {
       setNotice(error instanceof Error ? error.message : "Could not start the folder scan.");
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function recalculateSourceCounts(folder = "") {
+    try {
+      const result = await api<{ folder: string; message: string }>(
+        `/library/source/counts?folder=${encodeURIComponent(folder)}`,
+        { method: "POST" },
+      );
+      notify(result.message);
+      setSourceReload((value) => value + 1);
+    } catch (error) {
+      notify(
+        error instanceof Error
+          ? error.message
+          : "Could not start the Source count calculation.",
+        "error",
+      );
     }
   }
 
@@ -2811,15 +2776,25 @@ function App() {
             <div>
               <h2>Configured Library source</h2>
               <p>
-                Browse saved file details and scan newly discovered folders explicitly.
-                Folder discovery reads directory metadata only.
+                Counts stay saved until you recalculate them. Availability and discovery are
+                checked only for the folder currently open; folder browsing reads metadata only.
               </p>
             </div>
-            <div className="source-status">
-              <span>Source {sourceInventory?.source_status.replaceAll("_", " ") ?? "checking…"}</span>
-              {sourceInventory?.last_scan_at && (
-                <span>Last scan {new Date(sourceInventory.last_scan_at).toLocaleString()}</span>
-              )}
+            <div className="source-header-actions">
+              <div className="source-status">
+                <span>Source {sourceInventory?.source_status.replaceAll("_", " ") ?? "checking…"}</span>
+                {sourceInventory?.last_scan_at && (
+                  <span>Last scan {new Date(sourceInventory.last_scan_at).toLocaleString()}</span>
+                )}
+              </div>
+              <button
+                className="button quiet"
+                type="button"
+                disabled={!sourceInventory || sourceInventory.refresh_pending}
+                onClick={() => void recalculateSourceCounts()}
+              >
+                {sourceInventory?.refresh_pending ? "Calculating counts…" : "Calculate all counts"}
+              </button>
             </div>
           </div>
 
@@ -2930,8 +2905,6 @@ function App() {
                   <p className="muted-panel">
                     {sourceLoading ? "Loading folders…" : "Folder list unavailable."}
                   </p>
-                ) : sourceInventory.folders.length === 0 && sourceInventory.refresh_pending ? (
-                  <p className="muted-panel">Refreshing subfolder list…</p>
                 ) : sourceInventory.folders.length === 0 ? (
                   <p className="muted-panel">No subfolders.</p>
                 ) : visibleSourceFolders.length === 0 ? (
@@ -2940,13 +2913,13 @@ function App() {
                   <div className="source-folder-list">
                     {visibleSourceFolders.map((folder) => (
                       <div
-                        className={`source-folder-row ${folder.available ? "" : "unavailable"} ${folder.is_new ? "new" : ""}`}
+                        className={`source-folder-row ${folder.available === false ? "unavailable" : ""} ${folder.is_new ? "new" : ""}`}
                         key={folder.relative_path}
                       >
                         <div className="source-folder-row-main">
                           <div className="source-folder-title">
                             <div className="source-folder-title-line">
-                              {folder.available ? (
+                              {folder.available !== false ? (
                                 <button
                                   className="source-folder-link"
                                   type="button"
@@ -2987,22 +2960,36 @@ function App() {
                               </div>
                             </div>
                             {folder.is_new && <span className="source-folder-new">New / unknown</span>}
-                            {!folder.available && <span className="source-folder-unavailable">Unavailable</span>}
+                            {folder.available === false && <span className="source-folder-unavailable">Unavailable</span>}
+                            {folder.available === null && (
+                              <span className="source-folder-availability-unchecked">
+                                Availability checked when opened
+                              </span>
+                            )}
                           </div>
-                          {folder.available && (
+                          <div className="source-folder-actions">
                             <button
                               className="button quiet source-scan-folder"
                               type="button"
-                              disabled={busy || sourceLoading}
+                              disabled={busy || sourceLoading || sourceInventory.refresh_pending}
+                              onClick={() => void recalculateSourceCounts(folder.relative_path)}
+                            >
+                              Calculate counts
+                            </button>
+                            <button
+                              className="button quiet source-scan-folder"
+                              type="button"
+                              disabled={busy || sourceLoading || folder.available === false}
                               onClick={() => void startFolderScan(folder.relative_path)}
                             >
                               Scan folder
                             </button>
-                          )}
+                          </div>
                         </div>
                         <LibrarySourceCountsView
                           counts={folder.counts}
                           known={folder.counts_known}
+                          stale={folder.counts_stale}
                         />
                       </div>
                     ))}
@@ -3023,6 +3010,7 @@ function App() {
                     <LibrarySourceCountsView
                       counts={sourceInventory.counts}
                       known={sourceInventory.counts_known}
+                      stale={sourceInventory.counts_stale}
                     />
                     {sourceLoading && (
                       <p className="source-refresh-status" role="status">
@@ -3032,13 +3020,17 @@ function App() {
                         selected folder, page, or filters may not be reflected yet.
                       </p>
                     )}
-                    {(sourceInventory.refresh_pending || sourceInventory.counts_stale) && (
+                    {sourceInventory.refresh_pending && (
                       <p className="source-refresh-status" role="status">
-                        {sourceInventory.refresh_pending
-                          ? sourceInventory.counts_stale
-                            ? "Refreshing live folder details; saved status counts may be out of date."
-                            : "Refreshing live folder details and status counts…"
-                          : "Live refresh failed; saved status counts may be out of date."}
+                        Calculating counts. The saved values remain visible until calculation
+                        finishes.
+                      </p>
+                    )}
+                    {sourceInventory.counts_stale && (
+                      <p className="source-refresh-status" role="status">
+                        {sourceFolder
+                          ? `~ marks previous counts; recalculate ${sourceFolder.split("/")[0]} or the whole Library to update them.`
+                          : "~ marks previous counts; recalculate the whole Library to update them."}
                       </p>
                     )}
                     {sourceInventory.refresh_error && (
@@ -3049,6 +3041,16 @@ function App() {
                   </>
                 )}
               </div>
+              {sourceFolder && (
+                <button
+                  className="button quiet"
+                  type="button"
+                  disabled={sourceLoading || sourceInventory?.refresh_pending}
+                  onClick={() => void recalculateSourceCounts(sourceFolder)}
+                >
+                  Calculate folder counts
+                </button>
+              )}
               <button
                 className="button quiet"
                 type="button"
@@ -3172,11 +3174,7 @@ function App() {
                     Scan this folder to add supported photos and inventory unsupported files.
                   </p>
                 )}
-                {sourceInventory.folder_available
-                && sourceInventory.files.length === 0
-                && sourceInventory.refresh_pending ? (
-                  <p className="muted-panel source-empty">Refreshing saved file inventory…</p>
-                ) : sourceInventory.folder_available && sourceInventory.files.length === 0 ? (
+                {sourceInventory.folder_available && sourceInventory.files.length === 0 ? (
                   <p className="muted-panel source-empty">
                     {sourcePhotoFiltersActive
                       ? "No catalog photos match these filters."

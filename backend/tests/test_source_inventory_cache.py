@@ -1,9 +1,11 @@
 from app.source_inventory_cache import (
     claim_source_inventory_refresh,
+    clear_source_inventory_stale_folders,
     finish_source_inventory_refresh,
     get_source_inventory_summary,
     get_source_inventory_refresh_state,
-    invalidate_source_inventory_summary,
+    get_source_inventory_stale_folders,
+    mark_source_inventory_stale,
     source_inventory_generation,
     set_source_inventory_summary,
 )
@@ -43,7 +45,7 @@ class FakeRedis:
         return value
 
 
-def test_source_inventory_summary_cache_hits_and_invalidates() -> None:
+def test_source_inventory_summary_is_retained_and_marked_stale() -> None:
     redis = FakeRedis()
     summary = {
         "source_counts": {"processing_incomplete": 2},
@@ -58,14 +60,19 @@ def test_source_inventory_summary_cache_hits_and_invalidates() -> None:
         **summary,
     }
     assert get_source_inventory_summary(redis, "source-2") is None
-    assert redis.expirations
+    assert not redis.expirations
 
-    invalidate_source_inventory_summary(redis)
+    mark_source_inventory_stale(redis, ["album/nested/photo.jpg"])
 
-    assert get_source_inventory_summary(redis, "source-1") is None
+    assert get_source_inventory_summary(redis, "source-1")["folders"] == {
+        "album": "album"
+    }
+    assert get_source_inventory_stale_folders(redis) == {"album", "/__library__"}
 
-    set_source_inventory_summary(redis, "source-1", summary, generation="0")
-    assert get_source_inventory_summary(redis, "source-1") is None
+    clear_source_inventory_stale_folders(redis, "album")
+    assert get_source_inventory_stale_folders(redis) == {"/__library__"}
+    clear_source_inventory_stale_folders(redis)
+    assert get_source_inventory_stale_folders(redis) == set()
 
 
 def test_source_inventory_refresh_is_deduplicated_and_reports_errors() -> None:
@@ -97,5 +104,5 @@ def test_source_inventory_refresh_is_deduplicated_and_reports_errors() -> None:
     retry_token, retry_pending = claim_source_inventory_refresh(
         redis, "source-1", generation
     )
-    assert retry_token is None
-    assert retry_pending is False
+    assert retry_token is not None
+    assert retry_pending is True

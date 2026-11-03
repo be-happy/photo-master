@@ -1307,8 +1307,8 @@ def test_photo_rescan_invalidates_source_summary(
     invalidations = []
     monkeypatch.setattr(
         main,
-        "invalidate_source_inventory_summary",
-        lambda redis: invalidations.append(redis),
+        "mark_source_inventory_stale",
+        lambda redis, paths=None: invalidations.append(redis),
     )
     class EmptyWorkerRedis:
         def scan_iter(self, _pattern):
@@ -1437,8 +1437,8 @@ def test_bulk_preview_retry_queues_accessible_issues_and_skips_active_or_missing
     invalidations = []
     monkeypatch.setattr(
         main,
-        "invalidate_source_inventory_summary",
-        lambda redis: invalidations.append(redis),
+        "mark_source_inventory_stale",
+        lambda redis, paths=None: invalidations.append(redis),
     )
     monkeypatch.setattr(
         main.process_photo,
@@ -1497,6 +1497,15 @@ def test_bulk_preview_retry_surfaces_enqueue_errors(
     class EmptyActiveTaskRedis:
         def __init__(self):
             self.values = {}
+
+        def get(self, key):
+            return self.values.get(key)
+
+        def set(self, key, value, ex=None, nx=False):
+            if nx and key in self.values:
+                return False
+            self.values[key] = value
+            return True
 
         def scan_iter(self, _pattern):
             return []
@@ -1669,8 +1678,8 @@ def test_recover_processing_jobs_reuses_verified_results_and_queues_incomplete(
     invalidations = []
     monkeypatch.setattr(
         main,
-        "invalidate_source_inventory_summary",
-        lambda redis: invalidations.append(redis),
+        "mark_source_inventory_stale",
+        lambda redis, paths=None: invalidations.append(redis),
     )
     monkeypatch.setattr(
         main.process_photo,
@@ -1764,6 +1773,15 @@ def test_recover_processing_jobs_reports_enqueue_failures(
     class EmptyWorkerRedis:
         def __init__(self):
             self.values = {}
+
+        def get(self, key):
+            return self.values.get(key)
+
+        def set(self, key, value, ex=None, nx=False):
+            if nx and key in self.values:
+                return False
+            self.values[key] = value
+            return True
 
         def scan_iter(self, _pattern):
             return []
