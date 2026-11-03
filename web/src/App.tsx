@@ -839,9 +839,8 @@ function LibrarySourceCountsView({
   return (
     <div className="source-folder-counts" role="group" aria-label="Catalog photo counts">
       {countItems.map(([label, count], index) => {
-        const value = known
-          ? `${index === 0 && stale ? "~" : ""}${count.toLocaleString()}`
-          : "?";
+        const staleCatalogCount = index === 0 && known && stale;
+        const value = known ? count.toLocaleString() : "?";
         const tooltip = `${label}${stale && known ? " — Previous count; recalculate to update" : ""}`;
         return (
           <Fragment key={label}>
@@ -853,8 +852,11 @@ function LibrarySourceCountsView({
                 {index === 1 ? "::" : "|"}
               </span>
             )}
-            <strong title={tooltip} aria-label={`${label}: ${value}`}>
-              {value}
+            <strong
+              title={tooltip}
+              aria-label={`${label}: ${staleCatalogCount ? "~" : ""}${value}`}
+            >
+              <span className={staleCatalogCount ? "stale" : undefined}>{value}</span>
             </strong>
           </Fragment>
         );
