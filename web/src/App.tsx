@@ -2940,6 +2940,23 @@ function App() {
                 </button>
               </div>
               {sourceInventory && (
+                <div className="source-folder-overview-index">
+                  <div className="source-folder-nav-heading">
+                    <h3>Folders</h3>
+                    <span>
+                      {sourceStatusFiltersActive
+                        ? `${visibleSourceFolders.length} / ${sourceInventory.folders.length}`
+                        : sourceInventory.folders.length}
+                    </span>
+                  </div>
+                  {visibleSourceFolders.some((folder) => folder.available === null) && (
+                    <p className="source-folder-availability-hint">
+                      Folder availability is checked when opened.
+                    </p>
+                  )}
+                </div>
+              )}
+              {sourceInventory && (
                 <div
                   className="source-shared-filters"
                   aria-label="Filter folders and catalog photos"
@@ -3006,19 +3023,6 @@ function App() {
             </section>
             <div className="source-layout">
               <aside className="source-folder-nav" aria-label="Subfolders">
-                <div className="source-folder-nav-heading">
-                  <h3>Folders</h3>
-                  <span>
-                    {sourceStatusFiltersActive && sourceInventory
-                      ? `${visibleSourceFolders.length} / ${sourceInventory.folders.length}`
-                      : sourceInventory?.folders.length ?? 0}
-                  </span>
-                </div>
-                {visibleSourceFolders.some((folder) => folder.available === null) && (
-                  <p className="source-folder-availability-hint">
-                    Folder availability is checked when opened.
-                  </p>
-                )}
                 {!sourceInventory ? (
                   <p className="muted-panel">
                     {sourceLoading ? "Loading folders…" : "Folder list unavailable."}
@@ -3119,7 +3123,10 @@ function App() {
                 )}
               </aside>
               <div className="source-folder-detail">
-            {currentFolderScan && (
+            {currentFolderScan &&
+              (currentFolderScan.status !== "completed" ||
+                currentFolderScan.warning ||
+                currentFolderScan.error) && (
               <div className={`source-scan-state ${currentFolderScan.status === "failed" ? "failed" : ""}`}>
                 <div>
                   <strong>Folder scan {currentFolderScan.status.replaceAll("_", " ")}</strong>
