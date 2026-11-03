@@ -2863,67 +2863,147 @@ function App() {
                 );
               })}
             </div>
-            {sourceInventory && (
-              <div className="source-shared-filters" aria-label="Filter folders and catalog photos">
-                <strong>Filter folders and photos</strong>
-                <div className="source-folder-filters">
-                  {sourceFolderMetricDefinitions.map(({ key, label, icon }) => (
-                    <div
-                      className="source-folder-filter"
-                      key={key}
-                      role="group"
-                      aria-label={`${label} folder and photo status filter`}
-                    >
-                      <span>{label}</span>
-                      <div className="source-folder-filter-options">
-                        {(["all", "present", "missing"] as const).map((state) => {
-                          const selected = sourceStatusFilters[key] === state;
-                          const stateLabel = state === "all" ? "All states" : state;
-                          return (
-                            <button
-                              className={`source-folder-filter-option ${selected ? "selected" : ""}`}
-                              type="button"
-                              key={state}
-                              aria-label={`${label}: ${stateLabel}`}
-                              aria-pressed={selected}
-                              title={`${label}: ${stateLabel}`}
-                              onClick={() => {
-                                setSourceStatusFilters((current) => ({
-                                  ...current,
-                                  [key]: state,
-                                }));
-                                setSourceOffset(0);
-                              }}
-                            >
-                              <SourceStatusIcon
-                                name={icon}
-                                label=""
-                                active={state === "present"}
-                                error={state === "missing"}
-                                state={state === "all" ? undefined : state}
-                                decorative
-                              />
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  ))}
+            <section
+              className="source-folder-overview"
+              aria-label="Selected folder information and filters"
+            >
+              <div className="source-current-folder">
+                <div>
+                  <h3>{sourceFolder || "Library root"}</h3>
+                  <p>
+                    {sourceInventory?.folder_available
+                      ? `${sourceInventory.total.toLocaleString()} files in this folder`
+                      : "Folder unavailable; showing saved catalog counts"}
+                  </p>
+                  {sourceInventory && (
+                    <>
+                      <LibrarySourceCountsView
+                        counts={sourceInventory.counts}
+                        known={sourceInventory.counts_known}
+                        stale={sourceInventory.counts_stale}
+                      />
+                      {sourceLoading && (
+                        <p className="source-refresh-status" role="status">
+                          Updating Source results. Showing previous results for{" "}
+                          {sourceInventory.folder || "Library root"}, page{" "}
+                          {Math.floor(sourceInventory.offset / sourceInventory.limit) + 1}; the
+                          selected folder, page, or filters may not be reflected yet.
+                        </p>
+                      )}
+                      {sourceInventory.refresh_pending && (
+                        <p className="source-refresh-status" role="status">
+                          Calculating counts. The saved values remain visible until calculation
+                          finishes.
+                        </p>
+                      )}
+                      {sourceInventory.counts_stale && (
+                        <p className="source-refresh-status" role="status">
+                          {sourceFolder
+                            ? `~ marks previous counts; recalculate ${sourceFolder.split("/")[0]} or the whole Library to update them.`
+                            : "~ marks previous counts; recalculate the whole Library to update them."}
+                        </p>
+                      )}
+                      {sourceInventory.refresh_error && (
+                        <p className="source-refresh-error" role="alert">
+                          {sourceInventory.refresh_error}
+                        </p>
+                      )}
+                    </>
+                  )}
                 </div>
-                {sourceStatusFiltersActive && (
+                {sourceFolder && (
                   <button
-                    className="text-button source-folder-filter-clear"
+                    className="button quiet source-icon-action"
                     type="button"
-                    onClick={() => {
-                      setSourceStatusFilters(defaultSourceStatusFilters);
-                      setSourceOffset(0);
-                    }}
+                    aria-label={`Calculate counts for ${sourceFolder}`}
+                    title="Calculate folder counts"
+                    disabled={sourceLoading || sourceInventory?.refresh_pending}
+                    onClick={() => void recalculateSourceCounts(sourceFolder)}
                   >
-                    Clear filters
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                      <path d="M4 19.5h16M7 16v-5m5 5V5m5 11v-8" />
+                    </svg>
                   </button>
                 )}
+                <button
+                  className="button quiet source-icon-action"
+                  type="button"
+                  aria-label={`Scan ${sourceFolder || "Library root"} folder`}
+                  title="Scan this folder"
+                  onClick={() => void startFolderScan()}
+                  disabled={busy || sourceLoading || !sourceInventory?.folder_available}
+                >
+                  <svg viewBox="0 0 24 24" aria-hidden="true">
+                    <path d="M3.5 7h6l2 2h9a1.5 1.5 0 0 1 1.5 1.5v7a1.5 1.5 0 0 1-1.5 1.5h-17A1.5 1.5 0 0 1 2 17.5v-9A1.5 1.5 0 0 1 3.5 7Z" />
+                    <path d="M15.5 12v5m-2.5-2.5h5" />
+                  </svg>
+                </button>
               </div>
-            )}
+              {sourceInventory && (
+                <div
+                  className="source-shared-filters"
+                  aria-label="Filter folders and catalog photos"
+                >
+                  <strong>Filter folders and photos</strong>
+                  <div className="source-folder-filters">
+                    {sourceFolderMetricDefinitions.map(({ key, label, icon }) => (
+                      <div
+                        className="source-folder-filter"
+                        key={key}
+                        role="group"
+                        aria-label={`${label} folder and photo status filter`}
+                      >
+                        <span>{label}</span>
+                        <div className="source-folder-filter-options">
+                          {(["all", "present", "missing"] as const).map((state) => {
+                            const selected = sourceStatusFilters[key] === state;
+                            const stateLabel = state === "all" ? "All states" : state;
+                            return (
+                              <button
+                                className={`source-folder-filter-option ${selected ? "selected" : ""}`}
+                                type="button"
+                                key={state}
+                                aria-label={`${label}: ${stateLabel}`}
+                                aria-pressed={selected}
+                                title={`${label}: ${stateLabel}`}
+                                onClick={() => {
+                                  setSourceStatusFilters((current) => ({
+                                    ...current,
+                                    [key]: state,
+                                  }));
+                                  setSourceOffset(0);
+                                }}
+                              >
+                                <SourceStatusIcon
+                                  name={icon}
+                                  label=""
+                                  active={state === "present"}
+                                  error={state === "missing"}
+                                  state={state === "all" ? undefined : state}
+                                  decorative
+                                />
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                  {sourceStatusFiltersActive && (
+                    <button
+                      className="text-button source-folder-filter-clear"
+                      type="button"
+                      onClick={() => {
+                        setSourceStatusFilters(defaultSourceStatusFilters);
+                        setSourceOffset(0);
+                      }}
+                    >
+                      Clear filters
+                    </button>
+                  )}
+                </div>
+              )}
+            </section>
             <div className="source-layout">
               <aside className="source-folder-nav" aria-label="Subfolders">
                 <div className="source-folder-nav-heading">
@@ -3039,79 +3119,6 @@ function App() {
                 )}
               </aside>
               <div className="source-folder-detail">
-            <div className="source-current-folder">
-              <div>
-                <h3>{sourceFolder || "Library root"}</h3>
-                <p>
-                  {sourceInventory?.folder_available
-                    ? `${sourceInventory.total.toLocaleString()} files in this folder`
-                    : "Folder unavailable; showing saved catalog counts"}
-                </p>
-                {sourceInventory && (
-                  <>
-                    <LibrarySourceCountsView
-                      counts={sourceInventory.counts}
-                      known={sourceInventory.counts_known}
-                      stale={sourceInventory.counts_stale}
-                    />
-                    {sourceLoading && (
-                      <p className="source-refresh-status" role="status">
-                        Updating Source results. Showing previous results for{" "}
-                        {sourceInventory.folder || "Library root"}, page{" "}
-                        {Math.floor(sourceInventory.offset / sourceInventory.limit) + 1}; the
-                        selected folder, page, or filters may not be reflected yet.
-                      </p>
-                    )}
-                    {sourceInventory.refresh_pending && (
-                      <p className="source-refresh-status" role="status">
-                        Calculating counts. The saved values remain visible until calculation
-                        finishes.
-                      </p>
-                    )}
-                    {sourceInventory.counts_stale && (
-                      <p className="source-refresh-status" role="status">
-                        {sourceFolder
-                          ? `~ marks previous counts; recalculate ${sourceFolder.split("/")[0]} or the whole Library to update them.`
-                          : "~ marks previous counts; recalculate the whole Library to update them."}
-                      </p>
-                    )}
-                    {sourceInventory.refresh_error && (
-                      <p className="source-refresh-error" role="alert">
-                        {sourceInventory.refresh_error}
-                      </p>
-                    )}
-                  </>
-                )}
-              </div>
-              {sourceFolder && (
-                <button
-                  className="button quiet source-icon-action"
-                  type="button"
-                  aria-label={`Calculate counts for ${sourceFolder}`}
-                  title="Calculate folder counts"
-                  disabled={sourceLoading || sourceInventory?.refresh_pending}
-                  onClick={() => void recalculateSourceCounts(sourceFolder)}
-                >
-                  <svg viewBox="0 0 24 24" aria-hidden="true">
-                    <path d="M4 19.5h16M7 16v-5m5 5V5m5 11v-8" />
-                  </svg>
-                </button>
-              )}
-              <button
-                className="button quiet source-icon-action"
-                type="button"
-                aria-label={`Scan ${sourceFolder || "Library root"} folder`}
-                title="Scan this folder"
-                onClick={() => void startFolderScan()}
-                disabled={busy || sourceLoading || !sourceInventory?.folder_available}
-              >
-                <svg viewBox="0 0 24 24" aria-hidden="true">
-                  <path d="M3.5 7h6l2 2h9a1.5 1.5 0 0 1 1.5 1.5v7a1.5 1.5 0 0 1-1.5 1.5h-17A1.5 1.5 0 0 1 2 17.5v-9A1.5 1.5 0 0 1 3.5 7Z" />
-                  <path d="M15.5 12v5m-2.5-2.5h5" />
-                </svg>
-              </button>
-            </div>
-
             {currentFolderScan && (
               <div className={`source-scan-state ${currentFolderScan.status === "failed" ? "failed" : ""}`}>
                 <div>
