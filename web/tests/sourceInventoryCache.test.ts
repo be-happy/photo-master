@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  retainKnownSourceSummary,
   SourceInventoryCache,
   sourceInventoryCacheKey,
   sourceInventoryPollInterval,
@@ -31,6 +32,49 @@ test("source inventory cache refreshes recency and evicts the least recently use
 
 test("source inventory cache rejects invalid capacities", () => {
   assert.throws(() => new SourceInventoryCache<string>(0), RangeError);
+});
+
+test("source refresh retains known folder summaries while a new summary is pending", () => {
+  const cached = {
+    counts_known: true,
+    counts_stale: false,
+    counts: { cataloged_photos: 12 },
+    folders: [{ relative_path: "Family", counts_known: true }],
+    files: [{ relative_path: "new.jpg" }],
+    refresh_pending: false,
+  };
+  const result = {
+    ...cached,
+    counts_known: false,
+    counts_stale: false,
+    counts: { cataloged_photos: 0 },
+    folders: [],
+    files: [],
+    refresh_pending: true,
+  };
+
+  assert.deepEqual(retainKnownSourceSummary(result, cached), {
+    ...result,
+    counts_known: true,
+    counts_stale: true,
+    counts: cached.counts,
+    folders: cached.folders,
+  });
+});
+
+test("source refresh accepts a newly computed known summary", () => {
+  const result = {
+    counts_known: true,
+    counts_stale: false,
+    counts: { cataloged_photos: 20 },
+    folders: [{ relative_path: "Family", counts_known: true }],
+  };
+  const cached = {
+    ...result,
+    counts: { cataloged_photos: 12 },
+  };
+
+  assert.equal(retainKnownSourceSummary(result, cached), result);
 });
 
 test("source inventory polls quickly only while a summary refresh is pending", () => {

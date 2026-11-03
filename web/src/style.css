@@ -358,7 +358,7 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
 .muted-panel { margin: 0; color: var(--muted); font-size: 10px; }
 .source-browser { display: grid; gap: 14px; }
 .source-browser > .catalog-header { align-items: flex-start; }
-.source-shell { max-width: none; padding-right: clamp(22px, 3vw, 54px); padding-left: clamp(22px, 3vw, 54px); }
+.source-shell { max-width: 1512px; padding: 0 54px 72px; }
 .source-shell .topbar { width: min(calc(100vw - 108px), 1404px); margin: 0 auto; padding: 0; }
 .source-shell .intro { padding-top: 25px; padding-bottom: 20px; }
 .source-shell h1 { font-size: 28px; }

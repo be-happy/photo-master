@@ -12,6 +12,7 @@ import {
   type SourcePhotoFilters,
 } from "./sourceFolders";
 import {
+  retainKnownSourceSummary,
   SourceInventoryCache,
   sourceInventoryCacheKey,
   sourceInventoryPollInterval,
@@ -1192,7 +1193,7 @@ function App() {
         counts_stale: cachedInventory.counts_known,
       });
     }
-    setSourceLoading(true);
+    setSourceLoading(!cachedInventory);
     const params = new URLSearchParams({
       folder: sourceFolder,
       limit: "100",
@@ -1218,8 +1219,9 @@ function App() {
           { signal: controller.signal },
         );
         if (!cancelled) {
-          sourceInventoryCacheRef.current?.set(cacheKey, result);
-          setSourceInventory(result);
+          const inventory = retainKnownSourceSummary(result, cachedInventory);
+          sourceInventoryCacheRef.current?.set(cacheKey, inventory);
+          setSourceInventory(inventory);
           setNotice("");
         }
       } catch (error) {
@@ -1251,8 +1253,9 @@ function App() {
           { signal: controller.signal },
         );
         if (cancelled) return;
-        sourceInventoryCacheRef.current?.set(cacheKey, result);
-        setSourceInventory(result);
+        const inventory = retainKnownSourceSummary(result, cachedInventory);
+        sourceInventoryCacheRef.current?.set(cacheKey, inventory);
+        setSourceInventory(inventory);
         setSourceLoading(false);
         setNotice("");
         void refreshLiveInventory();
