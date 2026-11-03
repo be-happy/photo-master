@@ -46,7 +46,7 @@ This document tracks completed and planned work. Checked items are complete. See
   - Validation: all 18 web tests pass and the production web image builds. Browser checks confirm the notification panel opens within the viewport, the header stays fixed while scrolling, and the navigation and notification control do not overlap at mobile width.
 
 - [x] Keep top navigation controls consistent across pages:
-  - Keep the shared header in normal document flow; do not make it sticky or fixed.
+  - Keep the shared header and page navigation sticky at the top while scrolling.
   - Give every page-navigation tab the same width and stable position across views. Show changing item counts in compact badges that do not resize tabs.
   - Replace the separate worker-status indicator and pause/resume button with one toggle control in a consistent header position. Clearly show whether processing is enabled or paused and the action the control will take.
   - Remove the page-specific scan button from the top header; retain scan actions within the relevant page content.
