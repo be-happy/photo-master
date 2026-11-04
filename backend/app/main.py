@@ -3732,18 +3732,18 @@ def reprocess_library_video_fingerprints() -> VideoFingerprintReprocessResult:
                 and fingerprint.storyboard_fingerprints is not None
             ):
                 continue
+            if fingerprint is not None:
+                fingerprint.storyboard_fingerprints = None
+            changed_paths.append(photo.file_path)
+
             if photo.id in active_photo_ids:
                 skipped_active += 1
                 continue
-
-            if fingerprint is not None:
-                fingerprint.storyboard_fingerprints = None
 
             try:
                 resolved_path = Path(photo.file_path).resolve(strict=True)
             except OSError:
                 deferred_unavailable += 1
-                changed_paths.append(photo.file_path)
                 continue
 
             if not any(
@@ -3756,11 +3756,9 @@ def reprocess_library_video_fingerprints() -> VideoFingerprintReprocessResult:
                     "Library roots: %s",
                     photo.file_path,
                 )
-                changed_paths.append(photo.file_path)
                 continue
             if not resolved_path.is_file() or not os.access(resolved_path, os.R_OK):
                 deferred_unavailable += 1
-                changed_paths.append(photo.file_path)
                 continue
 
             source = sources.get(photo.source_id)
@@ -3789,7 +3787,6 @@ def reprocess_library_video_fingerprints() -> VideoFingerprintReprocessResult:
             photo.processing_status = "queued"
             photo.processing_error = None
             enqueue.append((job, photo, scan))
-            changed_paths.append(photo.file_path)
 
         db.commit()
         for job, photo, scan in enqueue:
