@@ -2339,6 +2339,10 @@ def process_library_item(self, item_id: str, scan_id: str) -> None:
                             or not has_visual_index
                         )
                     )
+                    or (
+                        is_video
+                        and fingerprint.storyboard_fingerprints is None
+                    )
                 )
                 video_previews_missing = is_video and (
                     photo.video_frame_count != VIDEO_FRAME_COUNT

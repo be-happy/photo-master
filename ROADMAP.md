@@ -29,6 +29,14 @@ This document tracks completed and planned work. Checked items are complete. See
 
 ## Near term
 
+- [x] Reprocess existing Library video fingerprints, deferring videos whose originals are unavailable:
+  - Provide a one-time bulk operation for already cataloged videos. Queue eligible videos whose originals are accessible, without changing or moving originals.
+  - For videos that cannot be accessed during the operation, clear only their stored storyboard visual fingerprints. Do not mark the photo missing based on this check.
+  - Make Library folder scans treat a missing video storyboard fingerprint as stale and queue reprocessing when the original is encountered and accessible, even when file size and modification time are unchanged.
+  - Preserve active jobs and avoid duplicate queued jobs. Keep deferred fingerprints missing until processing succeeds; report how many videos were queued and deferred.
+  - Add tests for available and unavailable videos, later recovery on folder scan, repeated scans, active jobs, and preservation of original files. Update README and run focused backend tests.
+  - Validation: all 41 tests in `backend/tests/test_exclusions.py` pass.
+
 - [x] Keep Library Source counts stable until explicitly recalculated:
   - Show the last saved count summary without automatically rebuilding it on Source navigation, polling, or cache expiry. Keep the saved values visible while recalculation is running or after a failure, and report unknown counts when no saved summary exists.
   - Limit filesystem availability checks and immediate discovery to the folder currently being viewed. Do not probe child-folder availability or recursively inspect the Library during ordinary browsing; continue to show stored file and folder information for other paths.

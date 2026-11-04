@@ -89,6 +89,7 @@ from app.schemas import (
     UnsupportedFileInventory,
     UnsupportedFileBucket,
     UnsupportedFileEntry,
+    VideoFingerprintReprocessResult,
     VisualMatchResult,
     WorkerInfo,
     WorkerQueueClearRequest,
@@ -126,6 +127,7 @@ from app.processing import VIDEO_EXTENSIONS
 settings = get_settings()
 logger = logging.getLogger(__name__)
 control_redis = Redis.from_url(settings.control_redis_url, decode_responses=True)
+VIDEO_FINGERPRINT_REPROCESS_SETTING = "video_storyboard_fingerprint_reprocess_v1"
 
 
 @asynccontextmanager
@@ -3671,6 +3673,170 @@ def retry_library_preview_issues() -> PreviewRetryResult:
         queued=queued,
         skipped_unavailable=skipped_unavailable,
         skipped_active=skipped_active,
+        scan_ids=scan_ids,
+        enqueue_errors=enqueue_errors,
+    )
+
+
+@app.post(
+    "/api/library/videos/reprocess-fingerprints",
+    response_model=VideoFingerprintReprocessResult,
+)
+def reprocess_library_video_fingerprints() -> VideoFingerprintReprocessResult:
+    enqueue: list[tuple[PhotoJob, Photo, Scan]] = []
+    scans_by_source: dict[UUID, Scan] = {}
+    queued = 0
+    deferred_unavailable = 0
+    skipped_active = 0
+    skipped_outside_roots = 0
+    enqueue_errors: list[str] = []
+    changed_paths: list[str] = []
+    allowed_roots = (settings.photo_root.resolve(),) + tuple(
+        Path(configured_root).resolve()
+        for configured_root in (
+            settings.photo_library_symlink_root,
+            settings.photo_library_symlink_root_2,
+        )
+        if configured_root
+    )
+
+    with SessionLocal() as db:
+        first_run = db.get(AppSetting, VIDEO_FINGERPRINT_REPROCESS_SETTING) is None
+        if first_run:
+            db.add(
+                AppSetting(
+                    key=VIDEO_FINGERPRINT_REPROCESS_SETTING,
+                    value="started",
+                )
+            )
+
+        photos = db.scalars(
+            select(Photo).where(Photo.is_video.is_(True)).order_by(Photo.file_path)
+        ).all()
+        active_photo_ids = set(
+            db.scalars(
+                select(PhotoJob.photo_id).where(
+                    PhotoJob.status.in_(("queued", "processing"))
+                )
+            ).all()
+        )
+        sources = {
+            source.id: source for source in db.scalars(select(Source)).all()
+        }
+
+        for photo in photos:
+            fingerprint = db.get(PhotoFingerprint, photo.id)
+            if (
+                not first_run
+                and fingerprint is not None
+                and fingerprint.storyboard_fingerprints is not None
+            ):
+                continue
+            if photo.id in active_photo_ids:
+                skipped_active += 1
+                continue
+
+            if fingerprint is not None:
+                fingerprint.storyboard_fingerprints = None
+
+            try:
+                resolved_path = Path(photo.file_path).resolve(strict=True)
+            except OSError:
+                deferred_unavailable += 1
+                changed_paths.append(photo.file_path)
+                continue
+
+            if not any(
+                resolved_path == allowed or allowed in resolved_path.parents
+                for allowed in allowed_roots
+            ):
+                skipped_outside_roots += 1
+                logger.warning(
+                    "Deferring video fingerprint reprocessing outside configured "
+                    "Library roots: %s",
+                    photo.file_path,
+                )
+                changed_paths.append(photo.file_path)
+                continue
+            if not resolved_path.is_file() or not os.access(resolved_path, os.R_OK):
+                deferred_unavailable += 1
+                changed_paths.append(photo.file_path)
+                continue
+
+            source = sources.get(photo.source_id)
+            if source is None:
+                raise ValueError(f"Source for video {photo.id} no longer exists")
+            scan = scans_by_source.get(source.id)
+            if scan is None:
+                scan = Scan(
+                    source_id=source.id,
+                    status="queued",
+                    traversal_complete=True,
+                )
+                scans_by_source[source.id] = scan
+                db.add(scan)
+                db.flush()
+                db.add(
+                    ScanExclusion(
+                        scan_type="library",
+                        scan_id=scan.id,
+                        patterns="\n".join(_get_exclusion_patterns(db)),
+                    )
+                )
+            job = PhotoJob(scan_id=scan.id, photo_id=photo.id, status="queued")
+            db.add(job)
+            scan.jobs_total += 1
+            photo.processing_status = "queued"
+            photo.processing_error = None
+            enqueue.append((job, photo, scan))
+            changed_paths.append(photo.file_path)
+
+        db.commit()
+        for job, photo, scan in enqueue:
+            try:
+                enqueue_photo_job(job, photo)
+                queued += 1
+            except Exception as error:
+                job.status = "failed"
+                job.error = str(error)
+                photo.processing_status = "failed"
+                photo.processing_error = (
+                    f"Could not enqueue video fingerprint reprocess: {error}"
+                )
+                scan.jobs_finished += 1
+                scan.status = (
+                    "failed" if scan.jobs_finished >= scan.jobs_total else "queued"
+                )
+                scan.error = scan.error or (
+                    f"Could not enqueue {photo.file_name}: {error}"
+                )
+                if scan.jobs_finished >= scan.jobs_total:
+                    scan.finished_at = utc_now()
+                enqueue_errors.append(f"{photo.file_path}: {error}")
+                db.commit()
+
+        scan_ids = [scan.id for scan in scans_by_source.values()]
+
+    if changed_paths:
+        relative_paths = [
+            relative_path
+            for path in changed_paths
+            if (
+                relative_path := _relative_catalog_path(
+                    path, settings.photo_root.resolve()
+                )
+            )
+        ]
+        mark_source_inventory_stale(
+            control_redis,
+            relative_paths or None,
+        )
+
+    return VideoFingerprintReprocessResult(
+        queued=queued,
+        deferred_unavailable=deferred_unavailable,
+        skipped_active=skipped_active,
+        skipped_outside_roots=skipped_outside_roots,
         scan_ids=scan_ids,
         enqueue_errors=enqueue_errors,
     )

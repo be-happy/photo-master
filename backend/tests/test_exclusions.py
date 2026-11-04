@@ -16,6 +16,7 @@ from app import main, tasks
 from app.db import Base
 from app.exclusions import is_excluded
 from app.models import (
+    AppSetting,
     Photo,
     PhotoFingerprint,
     PhotoJob,
@@ -25,7 +26,7 @@ from app.models import (
     Source,
     UnsupportedFile,
 )
-from app.previews import library_preview_path
+from app.previews import library_preview_path, storyboard_preview_path
 
 
 @pytest.fixture
@@ -47,7 +48,7 @@ def exclusion_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(
         tasks.process_photo,
         "apply_async",
-        lambda args, task_id=None: None,
+        lambda args, task_id=None, **kwargs: None,
     )
     monkeypatch.setattr(main, "init_db", lambda: None)
     class FakeRedis:
@@ -1652,6 +1653,179 @@ def test_per_file_rescan_reprocesses_original_and_updates_saved_details(
         fingerprint = db.get(PhotoFingerprint, photo_id)
         assert fingerprint is not None
         assert fingerprint.sha256 == tasks._sha256_file(original)
+
+
+def test_bulk_video_fingerprint_reprocess_defers_unavailable_originals(
+    exclusion_app,
+) -> None:
+    client, test_session, photo_root = exclusion_app
+    available_path = photo_root / "available.mov"
+    available_path.write_bytes(b"video-original")
+    unavailable_path = photo_root / "unavailable.mov"
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        db.add(source)
+        db.flush()
+        available = Photo(
+            source_id=source.id,
+            file_path=str(available_path),
+            file_name=available_path.name,
+            is_video=True,
+            processing_status="complete",
+        )
+        unavailable = Photo(
+            source_id=source.id,
+            file_path=str(unavailable_path),
+            file_name=unavailable_path.name,
+            is_video=True,
+            processing_status="complete",
+        )
+        db.add_all([available, unavailable])
+        db.flush()
+        db.add_all(
+            [
+                PhotoFingerprint(
+                    photo_id=available.id,
+                    file_size=available_path.stat().st_size,
+                    modified_ns=available_path.stat().st_mtime_ns,
+                    sha256="available",
+                    storyboard_fingerprints='[{"hash":"old"}]',
+                ),
+                PhotoFingerprint(
+                    photo_id=unavailable.id,
+                    file_size=10,
+                    modified_ns=1,
+                    sha256="unavailable",
+                    storyboard_fingerprints='[{"hash":"old"}]',
+                ),
+            ]
+        )
+        db.commit()
+        available_id = available.id
+        unavailable_id = unavailable.id
+    original_bytes = available_path.read_bytes()
+
+    response = client.post("/api/library/videos/reprocess-fingerprints")
+
+    assert response.status_code == 200, response.text
+    assert response.json()["queued"] == 1, response.json()
+    assert response.json()["deferred_unavailable"] == 1
+    assert response.json()["skipped_active"] == 0
+    with test_session() as db:
+        assert db.get(Photo, available_id).processing_status == "queued"
+        assert db.get(Photo, unavailable_id).processing_status == "complete"
+        assert db.get(PhotoFingerprint, available_id).storyboard_fingerprints is None
+        assert db.get(PhotoFingerprint, unavailable_id).storyboard_fingerprints is None
+        assert db.query(PhotoJob).filter_by(photo_id=available_id).count() == 1
+        assert db.query(PhotoJob).filter_by(photo_id=unavailable_id).count() == 0
+        assert db.get(AppSetting, main.VIDEO_FINGERPRINT_REPROCESS_SETTING) is not None
+    assert available_path.read_bytes() == original_bytes
+
+    repeated = client.post("/api/library/videos/reprocess-fingerprints")
+    assert repeated.status_code == 200, repeated.text
+    assert repeated.json()["queued"] == 0
+    assert repeated.json()["deferred_unavailable"] == 1
+    assert repeated.json()["skipped_active"] == 1
+    with test_session() as db:
+        assert db.query(PhotoJob).filter_by(photo_id=available_id).count() == 1
+        job = db.query(PhotoJob).filter_by(photo_id=available_id).one()
+        job.status = "complete"
+        db.get(Photo, available_id).processing_status = "complete"
+        db.get(
+            PhotoFingerprint, available_id
+        ).storyboard_fingerprints = '[{"hash":"updated"}]'
+        db.commit()
+
+    completed_repeat = client.post("/api/library/videos/reprocess-fingerprints")
+    assert completed_repeat.status_code == 200, completed_repeat.text
+    assert completed_repeat.json()["queued"] == 0
+    assert completed_repeat.json()["deferred_unavailable"] == 1
+    assert completed_repeat.json()["skipped_active"] == 0
+
+
+def test_folder_scan_reprocesses_video_with_missing_storyboard_fingerprints(
+    exclusion_app, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _, test_session, photo_root = exclusion_app
+    preview_root = tmp_path / "previews"
+    monkeypatch.setattr(tasks.settings, "preview_root", preview_root)
+    monkeypatch.setattr(main.settings, "preview_root", preview_root)
+    class NaiveDateTime(datetime):
+        @classmethod
+        def fromtimestamp(cls, timestamp, tz=None):
+            return datetime.fromtimestamp(timestamp)
+
+    monkeypatch.setattr(tasks, "datetime", NaiveDateTime)
+    source_path = photo_root / "deferred.mov"
+    source_path.write_bytes(b"video-original")
+    stat = source_path.stat()
+    photo_id = uuid4()
+    thumbnail = library_preview_path(preview_root, photo_id)
+    thumbnail.parent.mkdir(parents=True, exist_ok=True)
+    thumbnail.write_bytes(b"thumbnail")
+    for frame_index in range(3):
+        frame_path = storyboard_preview_path(preview_root, photo_id, frame_index)
+        frame_path.parent.mkdir(parents=True, exist_ok=True)
+        frame_path.write_bytes(b"frame")
+    enqueued: list[UUID] = []
+    monkeypatch.setattr(
+        tasks,
+        "enqueue_photo_job",
+        lambda job, _photo: enqueued.append(job.id),
+    )
+    monkeypatch.setattr(tasks, "_update_active_task", lambda *args, **kwargs: None)
+
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        db.add(source)
+        db.flush()
+        photo = Photo(
+            id=photo_id,
+            source_id=source.id,
+            file_path=str(source_path),
+            file_name=source_path.name,
+            file_size=stat.st_size,
+            modified_at=datetime.fromtimestamp(stat.st_mtime),
+            availability="available",
+            processing_status="complete",
+            thumbnail_path=str(thumbnail),
+            is_video=True,
+            video_frame_count=3,
+        )
+        scan = Scan(source_id=source.id, status="scanning", items_total=1)
+        db.add_all([photo, scan])
+        db.flush()
+        item = ScanItem(
+            scan_type="library",
+            scan_id=scan.id,
+            item_kind="file",
+            relative_path=source_path.name,
+            file_path=str(source_path),
+            status="processing",
+        )
+        db.add_all(
+            [
+                item,
+                PhotoFingerprint(
+                    photo_id=photo_id,
+                    file_size=stat.st_size,
+                    modified_ns=stat.st_mtime_ns,
+                    sha256="video-hash",
+                    storyboard_fingerprints=None,
+                ),
+            ]
+        )
+        db.commit()
+        scan_id = scan.id
+        item_id = item.id
+
+    tasks.process_library_item.run(str(item_id), str(scan_id))
+
+    with test_session() as db:
+        assert db.query(PhotoJob).filter_by(photo_id=photo_id).count() == 1
+        assert db.get(Photo, photo_id).processing_status == "queued"
+        assert db.get(ScanItem, item_id).status == "complete"
+    assert len(enqueued) == 1
 
 
 def test_paused_workers_leave_photo_jobs_pending(exclusion_app, monkeypatch) -> None:

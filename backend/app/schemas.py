@@ -255,6 +255,15 @@ class PreviewRetryResult(BaseModel):
     enqueue_errors: list[str]
 
 
+class VideoFingerprintReprocessResult(BaseModel):
+    queued: int
+    deferred_unavailable: int
+    skipped_active: int
+    skipped_outside_roots: int
+    scan_ids: list[UUID]
+    enqueue_errors: list[str]
+
+
 class PhotoJobRecoveryResult(BaseModel):
     stale_jobs_found: int
     reused: int
