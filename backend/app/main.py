@@ -117,6 +117,7 @@ from app.tasks import (
     _finish_scan_item,
     scan_inbox,
     scan_library,
+    video_storyboard_fingerprints_current,
     migrate_misrouted_matching_tasks,
     migrate_legacy_matching_tasks,
     remove_legacy_matching_queue_binding,
@@ -127,7 +128,7 @@ from app.processing import VIDEO_EXTENSIONS
 settings = get_settings()
 logger = logging.getLogger(__name__)
 control_redis = Redis.from_url(settings.control_redis_url, decode_responses=True)
-VIDEO_FINGERPRINT_REPROCESS_SETTING = "video_storyboard_fingerprint_reprocess_v1"
+VIDEO_FINGERPRINT_REPROCESS_SETTING = "video_storyboard_fingerprint_reprocess_v2"
 
 
 @asynccontextmanager
@@ -3729,7 +3730,9 @@ def reprocess_library_video_fingerprints() -> VideoFingerprintReprocessResult:
             if (
                 not first_run
                 and fingerprint is not None
-                and fingerprint.storyboard_fingerprints is not None
+                and video_storyboard_fingerprints_current(
+                    fingerprint.storyboard_fingerprints
+                )
             ):
                 continue
             if fingerprint is not None:

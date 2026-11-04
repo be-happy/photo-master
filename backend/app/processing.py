@@ -1,4 +1,5 @@
 import json
+import logging
 import subprocess
 from datetime import datetime
 from functools import lru_cache
@@ -9,7 +10,7 @@ from typing import Any
 
 import exifread
 import rawpy
-from PIL import ExifTags, Image, ImageOps
+from PIL import ExifTags, Image, ImageOps, ImageStat
 from pillow_heif import register_heif_opener
 
 register_heif_opener()
@@ -17,6 +18,18 @@ register_heif_opener()
 VIDEO_EXTENSIONS = {".mov", ".mp4", ".avi", ".mpg", ".wmv", ".m4v"}
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".heic", ".cr2"}
 SUPPORTED_EXTENSIONS = IMAGE_EXTENSIONS | VIDEO_EXTENSIONS
+VIDEO_MATCH_SAMPLE_FRACTIONS = (
+    0.1,
+    0.233333,
+    0.366667,
+    0.5,
+    0.633333,
+    0.766667,
+    0.9,
+)
+VIDEO_MATCH_SAMPLE_COUNT = len(VIDEO_MATCH_SAMPLE_FRACTIONS)
+VIDEO_MATCH_PREVIEW_SAMPLE_INDICES = (0, 3, 6)
+_logger = logging.getLogger(__name__)
 _HASH_SIZE = 64
 _HASH_BANDS = 4
 _HASH_BAND_BITS = _HASH_SIZE // _HASH_BANDS
@@ -300,6 +313,7 @@ def analyze_video(
     source: Path,
     thumbnail_destination: Path,
     storyboard_destinations: list[Path],
+    fingerprint_destinations: list[Path] | None = None,
 ) -> dict[str, Any]:
     probe = subprocess.run(
         [
@@ -343,46 +357,89 @@ def analyze_video(
     }
 
     thumbnail_destination.parent.mkdir(parents=True, exist_ok=True)
-    frame_times = _storyboard_times(duration, len(storyboard_destinations))
+    sample_destinations = fingerprint_destinations or storyboard_destinations
+    frame_times = _storyboard_times(duration, len(sample_destinations))
+    if len(sample_destinations) == VIDEO_MATCH_SAMPLE_COUNT:
+        for sample_index, preview_index in zip(
+            VIDEO_MATCH_PREVIEW_SAMPLE_INDICES,
+            range(len(storyboard_destinations)),
+            strict=True,
+        ):
+            if sample_destinations[sample_index] != storyboard_destinations[preview_index]:
+                raise ValueError("Fingerprint samples must reuse the visible storyboard frames")
     generated: list[Path] = []
     try:
-        for frame_time, destination in zip(frame_times, storyboard_destinations):
+        preview_sample_indices = (
+            set(VIDEO_MATCH_PREVIEW_SAMPLE_INDICES)
+            if len(sample_destinations) == VIDEO_MATCH_SAMPLE_COUNT
+            else set(range(len(sample_destinations)))
+        )
+        for sample_index, (frame_time, destination) in enumerate(
+            zip(frame_times, sample_destinations, strict=True)
+        ):
             destination.parent.mkdir(parents=True, exist_ok=True)
-            subprocess.run(
-                [
-                    "ffmpeg",
-                    "-nostdin",
-                    "-v",
-                    "error",
-                    "-threads",
-                    "1",
-                    "-ss",
-                    f"{frame_time:.3f}",
-                    "-i",
-                    str(source),
-                    "-map",
-                    "0:v:0",
-                    "-frames:v",
-                    "1",
-                    "-vf",
-                    "scale=640:640:force_original_aspect_ratio=decrease",
-                    "-q:v",
-                    "3",
-                    "-y",
-                    str(destination),
-                ],
-                check=True,
-                capture_output=True,
-                timeout=120,
-            )
+            try:
+                subprocess.run(
+                    [
+                        "ffmpeg",
+                        "-nostdin",
+                        "-v",
+                        "error",
+                        "-threads",
+                        "1",
+                        "-ss",
+                        f"{frame_time:.3f}",
+                        "-i",
+                        str(source),
+                        "-map",
+                        "0:v:0",
+                        "-frames:v",
+                        "1",
+                        "-vf",
+                        "scale=640:640:force_original_aspect_ratio=decrease",
+                        "-q:v",
+                        "3",
+                        "-y",
+                        str(destination),
+                    ],
+                    check=True,
+                    capture_output=True,
+                    timeout=120,
+                )
+            except (OSError, subprocess.SubprocessError) as error:
+                if sample_index in preview_sample_indices:
+                    raise
+                _logger.warning(
+                    "Could not extract optional video match frame at %.3fs from %s: %s",
+                    frame_time,
+                    source,
+                    error,
+                )
+                destination.unlink(missing_ok=True)
+                continue
             if not destination.is_file() or destination.stat().st_size == 0:
-                raise ValueError(f"Could not extract video preview frame at {frame_time:.3f}s")
+                if sample_index in preview_sample_indices:
+                    raise ValueError(
+                        f"Could not extract video preview frame at {frame_time:.3f}s"
+                    )
+                _logger.warning(
+                    "Video match frame at %.3fs from %s was empty",
+                    frame_time,
+                    source,
+                )
+                destination.unlink(missing_ok=True)
+                continue
             generated.append(destination)
         if not generated:
             raise ValueError("No video preview frames could be extracted")
-        if generated[0] != thumbnail_destination:
-            generated[0].replace(thumbnail_destination)
-        metadata["video_frame_count"] = len(generated)
+        first_preview = sample_destinations[
+            VIDEO_MATCH_PREVIEW_SAMPLE_INDICES[0]
+            if len(sample_destinations) == VIDEO_MATCH_SAMPLE_COUNT
+            else 0
+        ]
+        if first_preview != thumbnail_destination:
+            first_preview.replace(thumbnail_destination)
+        metadata["video_frame_count"] = len(storyboard_destinations)
         return metadata
     except Exception:
         for destination in (*generated, *storyboard_destinations):
@@ -415,6 +472,8 @@ def _storyboard_times(duration: float | None, count: int) -> list[float]:
         return []
     if duration is None or duration <= 0:
         return [0.0] * count
+    if count == VIDEO_MATCH_SAMPLE_COUNT:
+        return [duration * fraction for fraction in VIDEO_MATCH_SAMPLE_FRACTIONS]
     return [duration * fraction for fraction in (0.1, 0.5, 0.9)[:count]]
 
 
@@ -440,13 +499,31 @@ def visual_fingerprints(path: Path) -> tuple[str, str]:
 
 def storyboard_visual_fingerprints(
     frame_paths: list[Path],
-) -> list[dict[str, str]]:
-    return [
-        {"hash": visual_hash, "color": color_hash}
-        for visual_hash, color_hash in (
-            visual_fingerprints(frame_path) for frame_path in frame_paths
+) -> list[dict[str, str | bool]]:
+    fingerprints = []
+    for frame_path in frame_paths:
+        if not frame_path.is_file():
+            fingerprints.append(
+                {"hash": "0000000000000000", "color": "00" * 24, "informative": False}
+            )
+            continue
+        visual_hash, color_hash = visual_fingerprints(frame_path)
+        fingerprints.append(
+            {
+                "hash": visual_hash,
+                "color": color_hash,
+                "informative": is_informative_video_frame(frame_path),
+            }
         )
-    ]
+    return fingerprints
+
+
+def is_informative_video_frame(path: Path) -> bool:
+    with Image.open(path) as image:
+        luminance = image.convert("L").resize(
+            (64, 64), Image.Resampling.BILINEAR
+        )
+        return ImageStat.Stat(luminance).stddev[0] >= 10
 
 
 def visual_analysis_fingerprints(path: Path) -> tuple[str, str, list[str]]:

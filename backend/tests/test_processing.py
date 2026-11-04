@@ -16,6 +16,7 @@ from app.processing import (
     analyze_photo,
     create_thumbnail,
     extract_metadata,
+    is_informative_video_frame,
     visual_fingerprint,
     visual_analysis_fingerprints,
     visual_color_fingerprint,
@@ -157,6 +158,120 @@ def test_analyze_video_extracts_metadata_and_three_representative_frames(
         "81.450",
     ]
     assert source.read_bytes() == b"read-only video bytes"
+
+
+def test_analyze_video_extracts_seven_samples_reusing_three_visible_previews(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "clip.mov"
+    source.write_bytes(b"read-only video bytes")
+    sample_paths = [tmp_path / f"sample-{index}.jpg" for index in range(7)]
+    preview_paths = [sample_paths[index] for index in (0, 3, 6)]
+    calls = []
+
+    def fake_run(arguments, **_kwargs):
+        calls.append(arguments)
+        if arguments[0] == "ffprobe":
+            return SimpleNamespace(
+                stdout=json.dumps(
+                    {
+                        "format": {"duration": "90"},
+                        "streams": [
+                            {
+                                "codec_type": "video",
+                                "codec_name": "h264",
+                                "width": 1920,
+                                "height": 1080,
+                            }
+                        ],
+                    }
+                )
+            )
+        Path(arguments[-1]).write_bytes(b"jpeg frame")
+        return SimpleNamespace(stdout="")
+
+    monkeypatch.setattr(processing.subprocess, "run", fake_run)
+
+    metadata = processing.analyze_video(
+        source,
+        preview_paths[0],
+        preview_paths,
+        fingerprint_destinations=sample_paths,
+    )
+
+    assert metadata["video_frame_count"] == 3
+    assert all(path.is_file() for path in sample_paths)
+    assert [call[call.index("-ss") + 1] for call in calls[1:]] == [
+        "9.000",
+        "21.000",
+        "33.000",
+        "45.000",
+        "57.000",
+        "69.000",
+        "81.000",
+    ]
+
+
+def test_analyze_video_keeps_optional_sample_failure_out_of_preview_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "clip.mov"
+    source.write_bytes(b"video")
+    sample_paths = [tmp_path / f"sample-{index}.jpg" for index in range(7)]
+    preview_paths = [sample_paths[index] for index in (0, 3, 6)]
+    ffmpeg_calls = 0
+
+    def fake_run(arguments, **_kwargs):
+        nonlocal ffmpeg_calls
+        if arguments[0] == "ffprobe":
+            return SimpleNamespace(
+                stdout=json.dumps(
+                    {
+                        "format": {"duration": "90"},
+                        "streams": [{"codec_type": "video", "codec_name": "h264"}],
+                    }
+                )
+            )
+        ffmpeg_calls += 1
+        if ffmpeg_calls == 2:
+            raise processing.subprocess.CalledProcessError(1, arguments)
+        Image.new("RGB", (64, 64), "black").save(arguments[-1], format="JPEG")
+        return SimpleNamespace(stdout="")
+
+    monkeypatch.setattr(processing.subprocess, "run", fake_run)
+
+    processing.analyze_video(
+        source,
+        preview_paths[0],
+        preview_paths,
+        fingerprint_destinations=sample_paths,
+    )
+    fingerprints = processing.storyboard_visual_fingerprints(sample_paths)
+
+    assert not sample_paths[1].exists()
+    assert fingerprints[1]["informative"] is False
+    assert all(path.is_file() for path in preview_paths)
+
+
+def test_video_frame_informativeness_rejects_blank_but_keeps_dark_detail(
+    tmp_path: Path,
+) -> None:
+    black_path = tmp_path / "black.jpg"
+    near_black_path = tmp_path / "near-black.jpg"
+    dark_detail_path = tmp_path / "dark-detail.jpg"
+    Image.new("RGB", (64, 64), "black").save(black_path)
+    Image.new("RGB", (64, 64), (2, 1, 3)).save(near_black_path)
+    dark_detail = Image.new("RGB", (320, 240), "#ddd8c8")
+    draw = ImageDraw.Draw(dark_detail)
+    draw.rectangle((18, 28, 124, 162), fill="#1c5a9a")
+    draw.ellipse((153, 17, 283, 147), fill="#d2632d")
+    draw.polygon(((31, 211), (175, 145), (221, 223)), fill="#345c35")
+    dark_detail = Image.eval(dark_detail, lambda value: value // 4)
+    dark_detail.save(dark_detail_path)
+
+    assert not is_informative_video_frame(black_path)
+    assert not is_informative_video_frame(near_black_path)
+    assert is_informative_video_frame(dark_detail_path)
 
 
 def test_analyze_video_removes_partial_storyboard_on_decode_error(

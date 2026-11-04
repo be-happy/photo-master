@@ -17,17 +17,26 @@ This document tracks completed and planned work. Checked items are complete. See
   - Prefer preserving entries when availability is ambiguous, even if a genuinely empty external root may retain stale records until a later verified scan.
   - Cover unavailable, partially accessible, and recovered external roots, including the empty bind-path case, with tests.
 - [x] Match re-encoded duplicate videos using storyboard fingerprints:
-  - During Library video processing and Inbox video analysis, compute and persist compact visual fingerprints for the three generated storyboard frames.
-  - Compare videos only with other videos, using corresponding normalized storyboard positions and conservative aggregate thresholds to rank candidates. Reuse persisted Library fingerprints; do not read Library originals during Inbox matching.
+  - During Library video processing and Inbox video analysis, compute and persist compact visual fingerprints for seven generated analysis frames, reusing the three visible storyboard previews.
+  - Compare videos only with other videos, using corresponding normalized sample positions and conservative aggregate thresholds to rank candidates. Reuse persisted Library fingerprints; do not read Library originals during Inbox matching.
   - Existing Library videos require explicit reprocessing from their originals to populate storyboard fingerprints; never backfill Library fingerprints from previews during an Inbox match.
-  - On retry, derive missing fingerprints for older Inbox video records from their managed Inbox storyboard frames; never read Library originals during matching.
+  - On retry, derive missing fingerprints for older Inbox video records from their managed Inbox storyboard frames; never read Library originals during matching. Later fingerprint-format changes reanalyze stale data from the accessible Inbox original.
   - Keep original-byte SHA-256 matches as the only definitive exact duplicates. Report storyboard matches only as possible matches for manual review; never automatically move files to Trash or treat visual similarity as proof of identity.
   - Keep photo matching unchanged. Do not add playback or broad temporal sequence alignment in this step; clips with different edits or timing may remain unmatched.
-  - Test identical and re-encoded copies, weak/partial frame support, missing storyboard frames, Library availability, candidate limits, and read-only source preservation. Store three frame fingerprints in under 700 characters and log fingerprint-scan, scoring, candidate-loading, and total match times.
+  - Test identical and re-encoded copies, weak/partial frame support, missing storyboard frames, Library availability, candidate limits, and read-only source preservation. Keep frame fingerprints compact and log fingerprint-scan, scoring, candidate-loading, and total match times.
   - Validation: all 185 backend tests and 15 web tests pass; the API, matching-worker, video-worker, and production web images build. The target pair is verified in the running Inbox as a possible match with frame distance 0.
   - Evidence motivating this item: `ROOT/i00088.mov` and `/photos/2008/2008.08.23 - Denis birthday/P8230278.MOV` have matching metadata, and all three generated storyboard JPEGs were byte-identical, but the Inbox item remained unmatched because video visual fingerprints were not computed. After adding video matching, old records still lacked both fingerprints; reprocessing the Library video and deriving the Inbox fingerprint on retry now yields a possible match with frame distance 0 for manual review.
 
 ## Near term
+
+- [x] Improve video possible-match precision by filtering blank frames and sampling more of each clip:
+  - Keep the existing three storyboard previews shown in the UI, and fingerprint seven evenly spaced video frames for matching. Reuse the visible previews at 10%, 50%, and 90%; extract the four intermediate samples temporarily.
+  - Identify low-information frames using grayscale standard deviation, rejecting black/near-blank frames without automatically excluding dark but detailed scenes. Exclude those frames from matching evidence.
+  - Compare corresponding normalized positions and require at least two informative frame pairs to pass the existing visual criteria before suggesting a possible match. Rank candidates by informative-frame support and distance; if too few informative pairs exist, report no possible match rather than relying on blank-frame similarity.
+  - Preserve the Inbox rule against reading Library originals. Store the expanded per-frame fingerprint/quality data compactly, and keep additional analysis frames temporary rather than expanding the visible storyboard.
+  - Version the Library fingerprint refresh so all existing Library videos are reprocessed once with the new sample format; preserve deferred handling for unavailable originals. Reanalyze accessible Inbox videos with stale sample data before retrying their match.
+  - Cover black and near-blank false positives, dark but detailed footage, valid re-encoded matches, clips with too few informative samples, the reported `MOV02540.MPG` false-positive pattern, stale fingerprint refresh, and read-only original preservation. Update README and run focused backend tests.
+  - Validation: all 191 backend tests pass, including the blank-frame regression, dark-detail classification, seven-sample extraction, stale Library refresh, and Inbox retry coverage.
 
 - [x] Reprocess existing Library video fingerprints, deferring videos whose originals are unavailable:
   - Provide a one-time bulk operation for already cataloged videos. Queue eligible videos whose originals are accessible, without changing or moving originals.

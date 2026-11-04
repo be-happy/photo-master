@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import UUID, uuid4
@@ -1731,9 +1732,16 @@ def test_bulk_video_fingerprint_reprocess_defers_unavailable_originals(
         job = db.query(PhotoJob).filter_by(photo_id=available_id).one()
         job.status = "complete"
         db.get(Photo, available_id).processing_status = "complete"
-        db.get(
-            PhotoFingerprint, available_id
-        ).storyboard_fingerprints = '[{"hash":"updated"}]'
+        db.get(PhotoFingerprint, available_id).storyboard_fingerprints = json.dumps(
+            [
+                {
+                    "hash": "0000000000000000",
+                    "color": "11" * 24,
+                    "informative": True,
+                }
+            ]
+            * tasks.VIDEO_MATCH_SAMPLE_COUNT
+        )
         db.commit()
 
     completed_repeat = client.post("/api/library/videos/reprocess-fingerprints")
@@ -1743,7 +1751,7 @@ def test_bulk_video_fingerprint_reprocess_defers_unavailable_originals(
     assert completed_repeat.json()["skipped_active"] == 0
 
 
-def test_folder_scan_reprocesses_video_with_missing_storyboard_fingerprints(
+def test_folder_scan_reprocesses_video_with_stale_storyboard_format(
     exclusion_app, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     _, test_session, photo_root = exclusion_app
@@ -1811,7 +1819,12 @@ def test_folder_scan_reprocesses_video_with_missing_storyboard_fingerprints(
                     file_size=stat.st_size,
                     modified_ns=stat.st_mtime_ns,
                     sha256="video-hash",
-                    storyboard_fingerprints=None,
+                    storyboard_fingerprints=json.dumps(
+                        [
+                            {"hash": "0000000000000000", "color": "11" * 24}
+                        ]
+                        * 3
+                    ),
                 ),
             ]
         )

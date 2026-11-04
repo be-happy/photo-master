@@ -57,8 +57,13 @@ def _visual_fixture(color: str = "#ddd8c8") -> Image.Image:
 
 
 def _mock_video_analysis(monkeypatch: pytest.MonkeyPatch) -> None:
-    def analyze(_source, _thumbnail_path, frame_paths):
-        for frame_path in frame_paths:
+    def analyze(
+        _source,
+        _thumbnail_path,
+        frame_paths,
+        fingerprint_destinations=None,
+    ):
+        for frame_path in fingerprint_destinations or frame_paths:
             frame_path.parent.mkdir(parents=True, exist_ok=True)
             _visual_fixture().save(frame_path, format="JPEG")
         return {
@@ -1107,8 +1112,8 @@ def test_video_photo_jobs_use_dedicated_queue_and_store_exact_fingerprint(
         assert fingerprint.visual_color_hash is None
         assert fingerprint.visual_region_hashes is None
         assert fingerprint.storyboard_fingerprints is not None
-        assert len(fingerprint.storyboard_fingerprints) < 700
-        assert len(json.loads(fingerprint.storyboard_fingerprints)) == 3
+        assert len(fingerprint.storyboard_fingerprints) < 1800
+        assert len(json.loads(fingerprint.storyboard_fingerprints)) == 7
         assert db.scalar(select(PhotoVisualBucket.photo_id)) is None
     assert source_path.read_bytes() == original_bytes
 
@@ -1128,7 +1133,7 @@ def test_video_storyboard_fingerprints_suggest_possible_match(
     storyboard_dir = tmp_path / "library-storyboard"
     storyboard_dir.mkdir()
     frame_paths = []
-    for frame_index in range(3):
+    for frame_index in range(tasks.VIDEO_MATCH_SAMPLE_COUNT):
         frame_path = storyboard_dir / f"{frame_index}.jpg"
         _visual_fixture().save(frame_path, format="JPEG")
         frame_paths.append(frame_path)
@@ -1186,23 +1191,24 @@ def test_video_storyboard_fingerprints_suggest_possible_match(
         item = db.scalar(select(InboxItem).where(InboxItem.scan_id == scan_id))
         assert item is not None
         assert item.storyboard_fingerprints is not None
-        assert len(item.storyboard_fingerprints) < 700
-        assert len(json.loads(item.storyboard_fingerprints)) == 3
+        assert len(item.storyboard_fingerprints) < 1800
+        assert len(json.loads(item.storyboard_fingerprints)) == 7
 
 
-def test_video_match_retry_fingerprints_saved_inbox_storyboards(
-    inbox_client, tmp_path: Path
+def test_video_match_retry_reanalyzes_stale_inbox_video_fingerprints(
+    inbox_client, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     client, test_session, photo_root, inbox_root = inbox_client
+    _mock_video_analysis(monkeypatch)
     library_path = photo_root / "library.mov"
     inbox_path = inbox_root / "ROOT" / "i00088.mov"
     library_path.write_bytes(b"library video bytes")
     inbox_path.parent.mkdir()
     inbox_path.write_bytes(b"re-encoded video bytes")
-    storyboard_dir = tmp_path / "legacy-storyboard"
+    storyboard_dir = inbox_root / "library-storyboard"
     storyboard_dir.mkdir()
     storyboard_fingerprints = []
-    for frame_index in range(3):
+    for frame_index in range(tasks.VIDEO_MATCH_SAMPLE_COUNT):
         frame_path = storyboard_dir / f"{frame_index}.jpg"
         _visual_fixture().save(frame_path, format="JPEG")
         storyboard_fingerprints.append(frame_path)
@@ -1254,12 +1260,9 @@ def test_video_match_retry_fingerprints_saved_inbox_storyboards(
         )
         db.add(scan_item)
         db.flush()
-        for frame_index, source_frame in enumerate(storyboard_fingerprints):
-            cached_frame = inbox_storyboard_preview_path(
-                tasks.settings.preview_root, item.id, frame_index
-            )
-            cached_frame.parent.mkdir(parents=True, exist_ok=True)
-            cached_frame.write_bytes(source_frame.read_bytes())
+        item.storyboard_fingerprints = json.dumps(
+            [{"hash": "0000000000000000", "color": "11" * 24}] * 3
+        )
         item_id = item.id
         scan_item_id = scan_item.id
         scan_id = scan.id
@@ -1280,28 +1283,72 @@ def test_video_match_retry_fingerprints_saved_inbox_storyboards(
         item = db.get(InboxItem, item_id)
         assert item is not None
         assert item.storyboard_fingerprints is not None
+        assert len(json.loads(item.storyboard_fingerprints)) == 7
 
 
 def test_video_storyboard_match_requires_two_supporting_frames() -> None:
-    matching_frame = {"hash": "0000000000000000", "color": "11" * 24}
-    different_frame = {"hash": "ffffffffffffffff", "color": "ff" * 24}
-    query = json.dumps([matching_frame] * 3)
+    matching_frame = {
+        "hash": "0000000000000000",
+        "color": "11" * 24,
+        "informative": True,
+    }
+    different_frame = {
+        "hash": "ffffffffffffffff",
+        "color": "ff" * 24,
+        "informative": True,
+    }
+    uninformative_frame = {**matching_frame, "informative": False}
+    query = json.dumps([matching_frame, matching_frame, *([uninformative_frame] * 5)])
 
     assert tasks._video_storyboard_distance(
-        query, json.dumps([matching_frame, matching_frame, different_frame])
+        query,
+        json.dumps(
+            [matching_frame, matching_frame, different_frame, *([uninformative_frame] * 4)]
+        ),
     ) == (2, 0)
     assert (
         tasks._video_storyboard_distance(
-            query, json.dumps([matching_frame, different_frame, different_frame])
+            query,
+            json.dumps([matching_frame, different_frame, different_frame, *([uninformative_frame] * 4)]),
         )
         is None
     )
     assert (
         tasks._video_storyboard_distance(
-            query, json.dumps([matching_frame, matching_frame])
+            json.dumps([matching_frame, *([uninformative_frame] * 6)]),
+            json.dumps([matching_frame, *([uninformative_frame] * 6)]),
         )
         is None
     )
+    assert tasks._video_storyboard_distance(query, json.dumps([matching_frame] * 3)) is None
+
+
+def test_video_storyboard_match_ignores_black_frame_support(
+    tmp_path: Path,
+) -> None:
+    informative_query = tmp_path / "informative-query.jpg"
+    informative_catalog = tmp_path / "informative-catalog.jpg"
+    black_frame = tmp_path / "black.jpg"
+    _visual_fixture("#ddd8c8").save(informative_query, format="JPEG")
+    _visual_fixture("#c0c5d0").save(informative_catalog, format="JPEG")
+    Image.new("RGB", (320, 240), "black").save(black_frame, format="JPEG")
+
+    query_paths = [
+        informative_query,
+        *([black_frame] * (tasks.VIDEO_MATCH_SAMPLE_COUNT - 1)),
+    ]
+    catalog_paths = [
+        informative_catalog,
+        *([black_frame] * (tasks.VIDEO_MATCH_SAMPLE_COUNT - 1)),
+    ]
+    query = storyboard_visual_fingerprints(query_paths)
+    catalog = storyboard_visual_fingerprints(catalog_paths)
+
+    assert sum(frame["informative"] is True for frame in query) == 1
+    assert sum(frame["informative"] is True for frame in catalog) == 1
+    assert tasks._video_storyboard_distance(
+        json.dumps(query), json.dumps(catalog)
+    ) is None
 
 
 def test_video_visual_candidates_are_available_video_only_and_limited(
@@ -1309,12 +1356,11 @@ def test_video_visual_candidates_are_available_video_only_and_limited(
 ) -> None:
     _client, test_session, photo_root, _inbox_root = inbox_client
     original_bytes = b"library clip"
+    first = {"hash": "0000000000000000", "color": "11" * 24, "informative": True}
+    second = {"hash": "1111111111111111", "color": "22" * 24, "informative": True}
+    third = {"hash": "2222222222222222", "color": "33" * 24, "informative": True}
     storyboard_fingerprints = json.dumps(
-        [
-            {"hash": "0000000000000000", "color": "11" * 24},
-            {"hash": "1111111111111111", "color": "22" * 24},
-            {"hash": "2222222222222222", "color": "33" * 24},
-        ]
+        [first, second, third, first, second, third, first]
     )
     candidates = []
     with test_session() as db:

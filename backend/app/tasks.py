@@ -6,9 +6,12 @@ import os
 import stat as stat_module
 import threading
 import time
+from collections.abc import Generator
+from contextlib import contextmanager
 from functools import wraps
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from uuid import UUID, uuid4
 
 import rawpy
@@ -71,6 +74,8 @@ from app.processing import (
     is_video_path,
     visual_analysis_fingerprints,
     storyboard_visual_fingerprints,
+    VIDEO_MATCH_PREVIEW_SAMPLE_INDICES,
+    VIDEO_MATCH_SAMPLE_COUNT,
     visual_hash_bands,
     visual_hash_distance_values,
     visual_hash_values,
@@ -1304,12 +1309,12 @@ def _visual_candidates(
 
 def _decode_storyboard_fingerprints(
     value: str | None,
-) -> list[tuple[str, str]] | None:
+) -> list[tuple[str, str, bool]] | None:
     if value is None:
         return None
     try:
         frames = json.loads(value)
-        if not isinstance(frames, list) or len(frames) != 3:
+        if not isinstance(frames, list) or len(frames) != VIDEO_MATCH_SAMPLE_COUNT:
             return None
         decoded = []
         for frame in frames:
@@ -1317,15 +1322,17 @@ def _decode_storyboard_fingerprints(
                 return None
             visual_hash = frame.get("hash")
             color_hash = frame.get("color")
+            informative = frame.get("informative")
             if (
                 not isinstance(visual_hash, str)
                 or not visual_hash
                 or not isinstance(color_hash, str)
                 or len(bytes.fromhex(color_hash)) != 24
+                or not isinstance(informative, bool)
             ):
                 return None
             visual_hash_values(visual_hash)
-            decoded.append((visual_hash, color_hash))
+            decoded.append((visual_hash, color_hash, informative))
         return decoded
     except (TypeError, ValueError):
         logger.warning("Ignoring malformed video storyboard fingerprints")
@@ -1341,9 +1348,15 @@ def _video_storyboard_distance(
         return None
 
     distances = []
-    for (query_hash, query_color), (catalog_hash, catalog_color) in zip(
+    for (query_hash, query_color, query_informative), (
+        catalog_hash,
+        catalog_color,
+        catalog_informative,
+    ) in zip(
         query_frames, catalog_frames, strict=True
     ):
+        if not query_informative or not catalog_informative:
+            continue
         distance = visual_hash_distance_values(
             visual_hash_values(query_hash),
             visual_hash_values(catalog_hash),
@@ -1361,6 +1374,28 @@ def _video_storyboard_distance(
     if average_distance > 6:
         return None
     return len(distances), round(average_distance)
+
+
+def video_storyboard_fingerprints_current(value: str | None) -> bool:
+    return _decode_storyboard_fingerprints(value) is not None
+
+
+@contextmanager
+def _video_match_sample_paths(
+    storyboard_paths: list[Path],
+) -> Generator[list[Path], None, None]:
+    if len(storyboard_paths) != VIDEO_FRAME_COUNT:
+        raise ValueError(f"Expected {VIDEO_FRAME_COUNT} visible storyboard paths")
+    with TemporaryDirectory(prefix="photo-master-video-samples-") as directory:
+        temporary_root = Path(directory)
+        preview_by_sample = dict(
+            zip(VIDEO_MATCH_PREVIEW_SAMPLE_INDICES, storyboard_paths, strict=True)
+        )
+        sample_paths = [
+            preview_by_sample.get(index, temporary_root / f"frame-{index}.jpg")
+            for index in range(VIDEO_MATCH_SAMPLE_COUNT)
+        ]
+        yield sample_paths
 
 
 def _video_visual_candidates(
@@ -2341,7 +2376,9 @@ def process_library_item(self, item_id: str, scan_id: str) -> None:
                     )
                     or (
                         is_video
-                        and fingerprint.storyboard_fingerprints is None
+                        and not video_storyboard_fingerprints_current(
+                            fingerprint.storyboard_fingerprints
+                        )
                     )
                 )
                 video_previews_missing = is_video and (
@@ -2663,15 +2700,18 @@ def process_inbox_item(self, item_id: str, scan_id_text: str) -> None:
                     inbox_item.modified_ns = file_stat.st_mtime_ns
                     inbox_item.sha256 = _sha256_file(resolved_path)
                     if is_video:
-                        metadata = analyze_video(
-                            resolved_path, thumbnail_path, storyboard_paths
-                        )
+                        with _video_match_sample_paths(storyboard_paths) as sample_paths:
+                            metadata = analyze_video(
+                                resolved_path,
+                                thumbnail_path,
+                                storyboard_paths,
+                                fingerprint_destinations=sample_paths,
+                            )
+                            fingerprints = storyboard_visual_fingerprints(sample_paths)
                         inbox_item.visual_hash = None
                         inbox_item.visual_color_hash = None
                         inbox_item.visual_region_hashes = None
-                        inbox_item.storyboard_fingerprints = json.dumps(
-                            storyboard_visual_fingerprints(storyboard_paths)
-                        )
+                        inbox_item.storyboard_fingerprints = json.dumps(fingerprints)
                     else:
                         (
                             metadata,
@@ -2811,28 +2851,59 @@ def process_inbox_match(self, item_id: str, scan_id_text: str) -> None:
             else:
                 if inbox_item.is_video:
                     storyboard_fingerprints = inbox_item.storyboard_fingerprints
-                    if not storyboard_fingerprints:
+                    if not video_storyboard_fingerprints_current(
+                        storyboard_fingerprints
+                    ):
                         storyboard_paths = [
                             inbox_storyboard_preview_path(
                                 settings.preview_root, inbox_item.id, frame_index
                             )
                             for frame_index in range(VIDEO_FRAME_COUNT)
                         ]
-                        missing_frames = [
-                            str(frame_path)
-                            for frame_path in storyboard_paths
-                            if not frame_path.is_file()
-                        ]
-                        if missing_frames:
-                            raise FileNotFoundError(
-                                "Saved Inbox video storyboard frames are missing; "
-                                "analyze this Inbox item again before retrying. "
-                                f"Missing: {', '.join(missing_frames)}"
-                            )
-                        storyboard_fingerprints = json.dumps(
-                            storyboard_visual_fingerprints(storyboard_paths)
-                        )
+                        settings.preview_root.mkdir(parents=True, exist_ok=True)
+                        with TemporaryDirectory(
+                            prefix="photo-master-inbox-refresh-",
+                            dir=settings.preview_root,
+                        ) as directory:
+                            temporary_storyboard_paths = [
+                                Path(directory) / f"frame-{frame_index}.jpg"
+                                for frame_index in range(VIDEO_FRAME_COUNT)
+                            ]
+                            with _video_match_sample_paths(
+                                temporary_storyboard_paths
+                            ) as sample_paths:
+                                refreshed_metadata = analyze_video(
+                                    resolved_path,
+                                    temporary_storyboard_paths[0],
+                                    temporary_storyboard_paths,
+                                    fingerprint_destinations=sample_paths,
+                                )
+                                storyboard_fingerprints = json.dumps(
+                                    storyboard_visual_fingerprints(sample_paths)
+                                )
+                            final_stat = resolved_path.stat()
+                            if (final_stat.st_size, final_stat.st_mtime_ns) != (
+                                inbox_item.file_size,
+                                inbox_item.modified_ns,
+                            ):
+                                raise OSError(
+                                    "Inbox video changed while it was reanalyzed"
+                                )
+                            for temporary_path, storyboard_path in zip(
+                                temporary_storyboard_paths,
+                                storyboard_paths,
+                                strict=True,
+                            ):
+                                storyboard_path.parent.mkdir(
+                                    parents=True, exist_ok=True
+                                )
+                                temporary_path.replace(storyboard_path)
+                        for key, value in refreshed_metadata.items():
+                            setattr(inbox_item, key, value)
                         inbox_item.storyboard_fingerprints = storyboard_fingerprints
+                        inbox_item.thumbnail_path = str(
+                            inbox_preview_path(settings.preview_root, inbox_item.id)
+                        )
                     candidates = _video_visual_candidates(
                         db, storyboard_fingerprints, match_metrics
                     )
@@ -2961,13 +3032,19 @@ def process_photo(self, job_id: str) -> None:
             else "Reading metadata and generating preview",
         )
         if is_video:
-            metadata = analyze_video(photo_path, thumbnail_path, storyboard_paths)
+            with _video_match_sample_paths(storyboard_paths) as sample_paths:
+                metadata = analyze_video(
+                    photo_path,
+                    thumbnail_path,
+                    storyboard_paths,
+                    fingerprint_destinations=sample_paths,
+                )
+                storyboard_fingerprints = json.dumps(
+                    storyboard_visual_fingerprints(sample_paths)
+                )
             visual_hash = None
             visual_color_hash = None
             region_hashes: list[str] = []
-            storyboard_fingerprints = json.dumps(
-                storyboard_visual_fingerprints(storyboard_paths)
-            )
         else:
             (
                 metadata,
