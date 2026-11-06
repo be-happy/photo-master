@@ -58,7 +58,7 @@ Original files remain in their existing folders. The catalog and generated previ
 - Python and FastAPI for the API and processing code.
 - React and TypeScript for the web UI.
 - PostgreSQL for catalog and job state.
-- Redis and Celery for queued photo processing.
+- Redis and Celery/Kombu for queued photo processing; the backend runtime dependencies explicitly include `packaging`, required by Kombu's Redis transport.
 - Docker Compose to run the services together.
 
 The app is local-first and single-user. Avoid adding multi-user accounts or changing/moving originals as part of cataloging.

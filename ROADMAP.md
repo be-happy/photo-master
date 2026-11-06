@@ -5,6 +5,7 @@ This document tracks completed and planned work. Checked items are complete. See
 ## Completed
 
 - [x] Deliver the initial photo catalog with folder scanning, metadata search, previews, and source/photo availability tracking.
+- [x] Declare the `packaging` runtime dependency explicitly so Kombu's Redis transport imports successfully in the API and worker images.
 - [x] Run the web UI, API, database, and queue with Docker Compose; verify startup, health checks, tests, and worker pause/resume.
 - [x] Add a read-only inbox scan, cached exact-file hashes, unreadable-image classification, and side-by-side comparison for byte-identical originals.
 - [x] Add persistent wildcard exclusions shared by library and inbox scans, with scan-time snapshots, safe library missing-file reconciliation, and `.git` excluded by default.
