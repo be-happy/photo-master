@@ -2827,14 +2827,6 @@ function App() {
                   <span>Last scan {new Date(sourceInventory.last_scan_at).toLocaleString()}</span>
                 )}
               </div>
-              <button
-                className="button quiet"
-                type="button"
-                disabled={!sourceInventory || sourceInventory.refresh_pending}
-                onClick={() => void recalculateSourceCounts()}
-              >
-                {sourceInventory?.refresh_pending ? "Calculating counts…" : "Calculate all counts"}
-              </button>
             </div>
           </div>
 
@@ -2938,6 +2930,18 @@ function App() {
                     </svg>
                   </button>
                 )}
+                <button
+                  className="button quiet source-icon-action"
+                  type="button"
+                  aria-label="Calculate all counts"
+                  title="Calculate all counts"
+                  disabled={!sourceInventory || sourceInventory.refresh_pending}
+                  onClick={() => void recalculateSourceCounts()}
+                >
+                  <svg viewBox="0 0 24 24" aria-hidden="true">
+                    <path d="M4 19.5h16M7 16v-5m5 5V5m5 11v-8" />
+                  </svg>
+                </button>
                 <button
                   className="button quiet source-icon-action"
                   type="button"
