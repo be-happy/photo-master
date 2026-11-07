@@ -1033,6 +1033,7 @@ def _build_library_source_summary(
     root_prefix = f"{root.as_posix().rstrip('/')}/"
     folder_prefix = f"{folder}/" if folder else ""
     photo_prefix = f"{root_prefix}{folder_prefix}"
+    first_folder_depth = len(folder.split("/")) if folder else 1
     zero_counts = {key: 0 for key in source_counts}
     with SessionLocal() as db:
         photo_conditions = [
@@ -1077,7 +1078,7 @@ def _build_library_source_summary(
             for key, value in photo_counts.items():
                 source_counts[key] += value
             folder_parts = relative_path.split("/")[:-1]
-            for index in range(1, len(folder_parts) + 1):
+            for index in range(first_folder_depth, len(folder_parts) + 1):
                 folder_path = "/".join(folder_parts[:index])
                 folders.setdefault(folder_path, folder_parts[index - 1])
                 counts = folder_counts.setdefault(
@@ -1100,7 +1101,7 @@ def _build_library_source_summary(
         ).yield_per(1000)
         for relative_path in unsupported_paths:
             folder_parts = relative_path.split("/")[:-1]
-            for index in range(1, len(folder_parts) + 1):
+            for index in range(first_folder_depth, len(folder_parts) + 1):
                 folder_path = "/".join(folder_parts[:index])
                 folders.setdefault(folder_path, folder_parts[index - 1])
 

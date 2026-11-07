@@ -791,6 +791,16 @@ def test_source_counts_recalculate_for_selected_scope_and_preserve_stale_markers
     ).json()
     assert nested["counts"]["processing_incomplete"] == 1
     assert nested["counts_stale"] is True
+    album_after_nested_refresh = client.get(
+        "/api/library/source?folder=album"
+    ).json()
+    assert album_after_nested_refresh["counts"]["cataloged_photos"] == 2
+    nested_folder = next(
+        folder
+        for folder in album_after_nested_refresh["folders"]
+        if folder["relative_path"] == "album/nested"
+    )
+    assert nested_folder["counts"]["cataloged_photos"] == 1
 
     calculate_source_counts(client, "album")
     album = client.get("/api/library/source?folder=album").json()
