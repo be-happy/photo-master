@@ -13,6 +13,7 @@ import {
   SourceInventoryCache,
   sourceInventoryCacheKey,
 } from "./sourceInventoryCache";
+import { takeCompletedFolderScanCountScopes } from "./sourceScanCounts";
 import { updateInboxItem } from "./inboxRetry";
 import {
   addNotification,
@@ -963,6 +964,7 @@ function App() {
     "library" | "source" | "inbox" | "trash" | "activity" | "report" | "preview-issues"
   >("library");
   const [scans, setScans] = useState<Scan[]>([]);
+  const folderScansAwaitingCountRefresh = useRef(new Set<string>());
   const [workers, setWorkers] = useState<WorkerState>({
     paused: false,
     pending_jobs: 0,
@@ -1171,6 +1173,16 @@ function App() {
       );
     }
   }, [notify, scans]);
+
+  useEffect(() => {
+    const folders = takeCompletedFolderScanCountScopes(
+      scans,
+      folderScansAwaitingCountRefresh.current,
+    );
+    for (const folder of folders) {
+      void recalculateSourceCounts(folder);
+    }
+  }, [scans]);
 
   useEffect(() => {
     if (!notificationsOpen) return;
@@ -1499,6 +1511,7 @@ function App() {
         method: "POST",
         body: JSON.stringify({ folder }),
       });
+      folderScansAwaitingCountRefresh.current.add(scan.id);
       await refresh(false);
       setSourceReload((value) => value + 1);
       setNotice(scan.message ?? `Started a scan of ${folderLabel}.`);

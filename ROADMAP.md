@@ -56,7 +56,12 @@ This document tracks completed and planned work. Checked items are complete. See
   - Preserve folder navigation, filters, pagination, source availability handling, configured symlink/exclusion boundaries, and read-only originals. Do not change missing-file reconciliation; only an explicit scan may reconcile missing entries.
   - Add regression coverage proving ordinary Source browsing does not schedule recursive count work or poll, live availability/discovery is scoped to the current folder, explicit whole-Library and per-folder calculations update only their intended summaries, and stale markers propagate and clear at the specified scope. Update README and run focused backend/web tests and the production web build.
   - Validation: all 184 backend tests and 15 web tests pass; the web and API production images build. Browser checks confirmed whole-Library calculation (131,661 photos), scoped calculation for `collections` (2,879 photos), and child-folder availability remains unchecked until that folder is opened.
-
+- [x] Refresh Library Source counts after successful folder scans:
+  - After a folder scan completes successfully, update counts only for the scanned folder and its descendants. A top-level folder scan updates that folder's displayed count without scanning or recalculating the Library root or sibling folders.
+  - Do not trigger a scan or count recalculation for an ancestor or sibling folder. Preserve their saved counts and stale markers; root scans may refresh the whole-Library summary only if explicitly included in the requested scan scope.
+  - Do not replace saved counts for queued, failed, partial, interrupted, or otherwise incomplete scans. Keep explicit count-calculation actions and stable ordinary Source browsing unchanged.
+  - Cover top-level and nested folder scans, scope isolation, the successful completion boundary, incomplete scans, and preservation of originals. Update README and run focused backend/web tests and the production web build.
+  - Validation: the targeted Source count-scope backend test and all 18 web tests pass; the production web build succeeds.
 - [x] Collect application notifications in a floating panel and keep navigation visible while scrolling:
   - Route existing application notices, errors, and action results—including Inbox damaged-file moves and Trash restores—into one notification center instead of showing separate transient panels.
   - Add a notification control to the shared top bar with an unread-count badge. Opening the panel marks current entries read; provide a clear-all action and timestamps. Keep the latest 100 entries in page-session memory only; do not persist across reloads.
