@@ -12,6 +12,7 @@ This document tracks completed and planned work. Checked items are complete. See
   - Apply worker, queue, and scan results independently so unrelated slow API responses cannot leave Activity displaying only empty initial state.
   - Add regression coverage proving queue depth includes every configured priority list without Redis keyspace scans.
   - Validation: the targeted queue-depth backend test passes, all 18 web tests pass, and the production web build succeeds.
+- [x] Hide offline workers from the Activity worker list while preserving queue-level unavailable-capacity status.
 - [x] Run the web UI, API, database, and queue with Docker Compose; verify startup, health checks, tests, and worker pause/resume.
 - [x] Add a read-only inbox scan, cached exact-file hashes, unreadable-image classification, and side-by-side comparison for byte-identical originals.
 - [x] Add persistent wildcard exclusions shared by library and inbox scans, with scan-time snapshots, safe library missing-file reconciliation, and `.git` excluded by default.

@@ -2206,6 +2206,7 @@ function App() {
   const currentFolderScan = scans.find(
     (scan) => scan.scope_path === (sourceFolder || null),
   );
+  const onlineWorkers = workers.workers.filter((worker) => worker.online);
   const visibleSourceFolders = sourceInventory
     ? filterSourceFolders(sourceInventory.folders, sourceStatusFilters)
     : [];
@@ -2659,11 +2660,11 @@ function App() {
           </section>
           <section className="activity-card activity-workers-panel">
             <h3 className="section-title">Workers</h3>
-            {workers.workers.length === 0 ? (
-              <p className="muted-panel">No worker heartbeat has been received yet.</p>
+            {onlineWorkers.length === 0 ? (
+              <p className="muted-panel">No workers are currently online.</p>
             ) : (
               <div className="worker-grid">
-              {workers.workers.map((worker) => (
+              {onlineWorkers.map((worker) => (
                 <article className="worker-card" key={worker.name}>
                   <div className="worker-card-heading">
                     <span className={`status-dot ${worker.online ? "" : "offline"}`} />
