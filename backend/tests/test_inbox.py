@@ -2508,20 +2508,21 @@ def test_broker_queue_depth_includes_priority_lists(
     class BrokerRedis:
         queues = {
             "celery": 3,
+            f"celery\x06\x161": 3,
             f"celery\x06\x165": 2,
+            f"celery\x06\x169": 4,
             "matching": 4,
         }
 
         def llen(self, key):
             return self.queues.get(key, 0)
 
-        def scan_iter(self, match):
-            prefix = match.removesuffix("*")
-            return [key for key in self.queues if key.startswith(prefix)]
+        def scan_iter(self, **_kwargs):
+            raise AssertionError("Queue depth must not scan the Redis keyspace")
 
     monkeypatch.setattr(tasks, "broker_redis", BrokerRedis())
 
-    assert tasks._broker_queue_depth(tasks.WORKER_QUEUE) == 5
+    assert tasks._broker_queue_depth(tasks.WORKER_QUEUE) == 12
 
 
 def test_legacy_match_migration_leaves_processing_tasks_in_default_queue(

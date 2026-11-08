@@ -1083,6 +1083,12 @@ function App() {
       });
       if (checkTrashFiles) trashParams.set("check_files", "true");
       if (inboxFilterStatus) inboxParams.set("status", inboxFilterStatus);
+      const scanRequest = api<Scan[]>("/scans");
+      const workerRequest = api<WorkerState>("/workers");
+      const queueRequest = api<WorkerQueueInventory>("/queues");
+      void scanRequest.then(setScans).catch(() => undefined);
+      void workerRequest.then(setWorkers).catch(() => undefined);
+      void queueRequest.then(setQueueInventory).catch(() => undefined);
       const [
         photoResult,
         inboxResult,
@@ -1097,10 +1103,10 @@ function App() {
           : Promise.resolve(null),
         api<InboxState>(`/inbox?${inboxParams.toString()}`),
         api<TrashInventory>(`/trash?${trashParams.toString()}`),
-        api<Scan[]>("/scans"),
-        api<WorkerState>("/workers"),
+        scanRequest,
+        workerRequest,
         api<LibraryState>("/library"),
-        api<WorkerQueueInventory>("/queues"),
+        queueRequest,
       ]);
       if (photoResult !== null) {
         setPhotos(photoResult);

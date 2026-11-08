@@ -117,6 +117,7 @@ LEGACY_MATCHING_ITEMS_HOLD_QUEUE = "legacy-matching-items-hold"
 TRAVERSAL_PRIORITY = 1
 PROCESSING_PRIORITY = 5
 INBOX_MATCH_PRIORITY = PROCESSING_PRIORITY
+BROKER_PRIORITY_STEPS = (0, TRAVERSAL_PRIORITY, PROCESSING_PRIORITY, 9)
 _TRAVERSAL_LOCK_ID = 7_439_128_016
 settings = get_settings()
 celery_app = Celery(
@@ -146,7 +147,7 @@ celery_app.conf.update(
         },
     },
     broker_transport_options={
-        "priority_steps": [0, TRAVERSAL_PRIORITY, PROCESSING_PRIORITY, 9],
+        "priority_steps": list(BROKER_PRIORITY_STEPS),
         "queue_order_strategy": "priority",
     },
 )
@@ -365,9 +366,8 @@ def _pending_work_counts() -> tuple[bool, bool, bool]:
 
 def _broker_queue_depth(queue_name: str) -> int:
     depth = broker_redis.llen(queue_name)
-    priority_prefix = f"{queue_name}\x06\x16"
-    for key in broker_redis.scan_iter(match=f"{priority_prefix}*"):
-        depth += broker_redis.llen(key)
+    for priority in BROKER_PRIORITY_STEPS[1:]:
+        depth += broker_redis.llen(f"{queue_name}\x06\x16{priority}")
     return depth
 
 

@@ -7,6 +7,11 @@ This document tracks completed and planned work. Checked items are complete. See
 - [x] Deliver the initial photo catalog with folder scanning, metadata search, previews, and source/photo availability tracking.
 - [x] Declare the `packaging` runtime dependency explicitly so Kombu's Redis transport imports successfully in the API and worker images.
 - [x] Pin Kombu 5.5.4 with Celery 5.4 and redis-py 5.2.1 to prevent an incompatible Kombu 5.7 Redis transport from resolving into runtime images.
+- [x] Keep Activity queue and worker status responsive with large Redis brokers:
+  - Count Celery queue depth from the configured priority-list keys directly instead of scanning the full broker keyspace.
+  - Apply worker, queue, and scan results independently so unrelated slow API responses cannot leave Activity displaying only empty initial state.
+  - Add regression coverage proving queue depth includes every configured priority list without Redis keyspace scans.
+  - Validation: the targeted queue-depth backend test passes, all 18 web tests pass, and the production web build succeeds.
 - [x] Run the web UI, API, database, and queue with Docker Compose; verify startup, health checks, tests, and worker pause/resume.
 - [x] Add a read-only inbox scan, cached exact-file hashes, unreadable-image classification, and side-by-side comparison for byte-identical originals.
 - [x] Add persistent wildcard exclusions shared by library and inbox scans, with scan-time snapshots, safe library missing-file reconciliation, and `.git` excluded by default.
