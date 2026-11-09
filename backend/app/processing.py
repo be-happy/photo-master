@@ -33,8 +33,12 @@ _logger = logging.getLogger(__name__)
 _HASH_SIZE = 64
 _HASH_BANDS = 4
 _HASH_BAND_BITS = _HASH_SIZE // _HASH_BANDS
-_REGION_HASH_BANDS = 8
-_REGION_HASH_BAND_BITS = _HASH_SIZE // _REGION_HASH_BANDS
+_REGION_HASH_BANDS = 5
+_REGION_HASH_BAND_BITS = 13
+_REGION_BUCKET_BAND_OFFSET = _HASH_BANDS
+_FULL_REGION_BUCKET_BAND_OFFSET = (
+    _REGION_BUCKET_BAND_OFFSET + _REGION_HASH_BANDS
+)
 _VISUAL_ORIENTATIONS = (
     None,
     Image.Transpose.ROTATE_90,
@@ -592,18 +596,53 @@ def visual_hash_bands(value: str) -> tuple[tuple[int, int], ...]:
     )
 
 
-def visual_region_bands(value: str) -> tuple[tuple[int, int], ...]:
-    mask = (1 << _REGION_HASH_BAND_BITS) - 1
+def _regional_hash_bands(
+    value: str, band_offset: int
+) -> tuple[tuple[int, int], ...]:
     return tuple(
         sorted(
             {
                 (
-                    _HASH_BANDS + band,
-                    (fingerprint >> (band * _REGION_HASH_BAND_BITS)) & mask,
+                    band_offset + band,
+                    (fingerprint >> shift)
+                    & ((1 << min(_REGION_HASH_BAND_BITS, _HASH_SIZE - shift)) - 1),
                 )
                 for variant in value.split(":")
                 for fingerprint in (int(variant, 16),)
-                for band in range(_REGION_HASH_BANDS)
+                for band, shift in enumerate(
+                    range(0, _HASH_SIZE, _REGION_HASH_BAND_BITS)
+                )
             }
         )
     )
+
+
+def visual_region_bands(value: str) -> tuple[tuple[int, int], ...]:
+    return _regional_hash_bands(value, _REGION_BUCKET_BAND_OFFSET)
+
+
+def visual_full_frame_region_bands(
+    value: str,
+) -> tuple[tuple[int, int], ...]:
+    return _regional_hash_bands(value, _FULL_REGION_BUCKET_BAND_OFFSET)
+
+
+def visual_fingerprint_bands(
+    value: str, region_hashes: list[str] | None = None
+) -> set[tuple[int, int]]:
+    buckets = (
+        set(visual_hash_bands(value))
+        | set(visual_full_frame_region_bands(value))
+    )
+    for fingerprint in region_hashes or []:
+        buckets.update(visual_region_bands(fingerprint))
+    return buckets
+
+
+def visual_query_bands(
+    value: str, region_hashes: list[str] | None = None
+) -> set[tuple[int, int]]:
+    buckets = set(visual_hash_bands(value)) | set(visual_region_bands(value))
+    for fingerprint in region_hashes or []:
+        buckets.update(visual_full_frame_region_bands(fingerprint))
+    return buckets

@@ -18,6 +18,7 @@ from app.processing import (
     extract_metadata,
     is_informative_video_frame,
     visual_fingerprint,
+    visual_full_frame_region_bands,
     visual_analysis_fingerprints,
     visual_color_fingerprint,
     visual_color_similarity,
@@ -25,6 +26,7 @@ from app.processing import (
     visual_hash_distance,
     visual_hash_distance_values,
     visual_hash_values,
+    visual_region_bands,
 )
 
 
@@ -460,6 +462,28 @@ def test_visual_fingerprint_is_rotation_flip_and_resize_tolerant(
         visual_color_fingerprint(original),
         visual_color_fingerprint(transformed_path),
     ) >= 0.95
+
+
+def test_visual_bucket_bands_preserve_distance_thresholds_without_region_cross_hits() -> None:
+    original = "0000000000000000"
+    within_regional_threshold = "0000008004002001"
+    assert visual_hash_distance(original, within_regional_threshold) == 4
+    assert set(visual_region_bands(original)) & set(
+        visual_region_bands(within_regional_threshold)
+    )
+    assert set(visual_full_frame_region_bands(original)) & set(
+        visual_full_frame_region_bands(within_regional_threshold)
+    )
+    assert not (
+        set(visual_region_bands(original))
+        & set(visual_full_frame_region_bands(within_regional_threshold))
+    )
+
+    over_threshold = "0010008004002001"
+    assert visual_hash_distance(original, over_threshold) == 5
+    assert not set(visual_region_bands(original)) & set(
+        visual_region_bands(over_threshold)
+    )
 
 
 def test_visual_hash_distance_values_matches_string_distance() -> None:

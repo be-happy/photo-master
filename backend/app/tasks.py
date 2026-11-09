@@ -44,7 +44,7 @@ from sqlalchemy import (
 from sqlalchemy.engine import Connection
 
 from app.config import get_settings
-from app.db import SessionLocal, engine
+from app.db import SessionLocal, engine, visual_bucket_index_is_current
 from app.errors import truncate_error_message
 from app.exclusions import is_excluded
 from app.models import (
@@ -78,10 +78,10 @@ from app.processing import (
     storyboard_visual_fingerprints,
     VIDEO_MATCH_PREVIEW_SAMPLE_INDICES,
     VIDEO_MATCH_SAMPLE_COUNT,
-    visual_hash_bands,
     visual_hash_distance_values,
+    visual_fingerprint_bands,
     visual_hash_values,
-    visual_region_bands,
+    visual_query_bands,
     visual_color_similarity,
 )
 from app.visual_matching import images_are_geometric_matches
@@ -1114,9 +1114,7 @@ def _index_visual_fingerprint(
     db, photo_id: UUID, value: str, region_hashes: list[str] | None = None
 ) -> None:
     db.execute(delete(PhotoVisualBucket).where(PhotoVisualBucket.photo_id == photo_id))
-    buckets = set(visual_hash_bands(value)) | set(visual_region_bands(value))
-    for fingerprint in region_hashes or []:
-        buckets.update(visual_region_bands(fingerprint))
+    buckets = visual_fingerprint_bands(value, region_hashes)
     db.add_all(
         PhotoVisualBucket(photo_id=photo_id, band=band, value=bucket)
         for band, bucket in buckets
@@ -1195,24 +1193,32 @@ def _visual_candidates(
     query_region_values = tuple(
         visual_hash_values(region) for region in set(region_hashes or [])
     )
-    bucket_values = set(visual_hash_bands(value))
-    for fingerprint in {value, *(region_hashes or [])}:
-        bucket_values.update(visual_region_bands(fingerprint))
+    bucket_values = visual_query_bands(value, region_hashes)
     fingerprint_scan_started = time.perf_counter()
-    bucket_photo_ids = select(PhotoVisualBucket.photo_id).where(
-        tuple_(PhotoVisualBucket.band, PhotoVisualBucket.value).in_(bucket_values)
-    )
-    unindexed_photo_ids = (
-        select(PhotoFingerprint.photo_id)
-        .where(
-            PhotoFingerprint.visual_hash.is_not(None),
-            PhotoFingerprint.visual_color_hash.is_not(None),
-            ~select(literal(1))
-            .where(PhotoVisualBucket.photo_id == PhotoFingerprint.photo_id)
-            .exists(),
+    if visual_bucket_index_is_current(db):
+        bucket_photo_ids = select(PhotoVisualBucket.photo_id).where(
+            tuple_(PhotoVisualBucket.band, PhotoVisualBucket.value).in_(bucket_values)
         )
-    )
-    candidate_photo_ids = union(bucket_photo_ids, unindexed_photo_ids).subquery()
+        unindexed_photo_ids = (
+            select(PhotoFingerprint.photo_id)
+            .where(
+                PhotoFingerprint.visual_hash.is_not(None),
+                PhotoFingerprint.visual_color_hash.is_not(None),
+                ~select(literal(1))
+                .where(PhotoVisualBucket.photo_id == PhotoFingerprint.photo_id)
+                .exists(),
+            )
+        )
+        candidate_photo_ids = union(bucket_photo_ids, unindexed_photo_ids).subquery()
+    else:
+        candidate_photo_ids = (
+            select(PhotoFingerprint.photo_id)
+            .where(
+                PhotoFingerprint.visual_hash.is_not(None),
+                PhotoFingerprint.visual_color_hash.is_not(None),
+            )
+            .subquery()
+        )
     rows = db.execute(
         select(
             Photo.id,

@@ -25,6 +25,7 @@ from app.processing import (
 )
 from app.db import Base
 from app.models import (
+    AppSetting,
     InboxFileAction,
     InboxItem,
     InboxMatch,
@@ -3086,7 +3087,7 @@ def test_full_frame_candidates_are_verified_before_regional_candidates(
     assert metrics["verified_candidates"] == 1
 
 
-def test_visual_candidate_lookup_keeps_corroborated_regions_and_rejects_sparse_bucket_hits(
+def test_visual_candidate_lookup_selects_corroborated_regional_matches(
     inbox_client, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     _, test_session, photo_root, _ = inbox_client
@@ -3131,6 +3132,12 @@ def test_visual_candidate_lookup_keeps_corroborated_regions_and_rejects_sparse_b
                 )
             )
             tasks._index_visual_fingerprint(db, photo.id, fingerprint)
+        db.add(
+            AppSetting(
+                key="photo_visual_bucket_index_version",
+                value="2",
+            )
+        )
         db.flush()
 
         metrics = {}
@@ -3144,7 +3151,7 @@ def test_visual_candidate_lookup_keeps_corroborated_regions_and_rejects_sparse_b
         )
 
     assert [photo.file_name for photo, _ in candidates] == ["regional-match.jpg"]
-    assert metrics["visual_fingerprint_rows"] == 2
+    assert metrics["visual_fingerprint_rows"] == 1
     assert metrics["visual_ranked_candidates"] == 1
     assert metrics["geometric_verification_count"] == 1
     assert metrics["verified_candidates"] == 1
@@ -3207,6 +3214,12 @@ def test_visual_fingerprint_scan_preserves_regional_match_results(
                 )
             )
             tasks._index_visual_fingerprint(db, photo.id, visual_hash, regions)
+        db.add(
+            AppSetting(
+                key="photo_visual_bucket_index_version",
+                value="2",
+            )
+        )
         db.flush()
 
         candidates = tasks._visual_candidates(
@@ -3233,6 +3246,9 @@ def test_visual_candidate_lookup_uses_buckets_and_preserves_unindexed_rows(
             return []
 
     class CandidateDatabase:
+        def get(self, model, key):
+            return AppSetting(key=key, value="2")
+
         def execute(self, statement):
             statements.append(statement)
             return EmptyRows()
@@ -3253,6 +3269,37 @@ def test_visual_candidate_lookup_uses_buckets_and_preserves_unindexed_rows(
     assert "photo_fingerprints" in sql
     assert "photo_visual_buckets" in sql
     assert metrics["visual_fingerprint_rows"] == 0
+
+
+def test_visual_candidate_lookup_scans_fingerprints_during_bucket_rebuild(
+    tmp_path: Path,
+) -> None:
+    statements = []
+
+    class EmptyRows:
+        def all(self):
+            return []
+
+    class CandidateDatabase:
+        def get(self, _model, _key):
+            return None
+
+        def execute(self, statement):
+            statements.append(statement)
+            return EmptyRows()
+
+    candidates = tasks._visual_candidates(
+        CandidateDatabase(),
+        "1122334455667788",
+        "ff" * 24,
+        [],
+        tmp_path / "query.jpg",
+    )
+
+    sql = str(statements[0].compile(dialect=postgresql.dialect()))
+    assert candidates == []
+    assert "photo_fingerprints" in sql
+    assert "photo_visual_buckets" not in sql
 
 
 def test_visual_candidate_lookup_reads_only_bucket_candidates(
@@ -3304,6 +3351,12 @@ def test_visual_candidate_lookup_reads_only_bucket_candidates(
                 )
             )
             tasks._index_visual_fingerprint(db, photo.id, fingerprint)
+        db.add(
+            AppSetting(
+            key="photo_visual_bucket_index_version",
+            value="2",
+            )
+        )
         db.flush()
 
         metrics = {}

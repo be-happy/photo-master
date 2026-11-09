@@ -1,7 +1,16 @@
-from sqlalchemy import Engine, create_engine, inspect, text
-from sqlalchemy.orm import DeclarativeBase, sessionmaker
+import json
+import logging
+
+from sqlalchemy import Engine, create_engine, delete, insert, inspect, select, text
+from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from app.config import get_settings
+
+_VISUAL_BUCKET_INDEX_VERSION_KEY = "photo_visual_bucket_index_version"
+_VISUAL_BUCKET_INDEX_VERSION = "2"
+_VISUAL_BUCKET_INDEX_LOCK_ID = 7_439_128_017
+_VISUAL_BUCKET_INDEX_BATCH_SIZE = 250
+_logger = logging.getLogger(__name__)
 
 
 class Base(DeclarativeBase):
@@ -30,6 +39,133 @@ def init_db() -> None:
     ensure_scan_scope_column(engine)
     ensure_video_metadata_columns(engine)
     ensure_video_storyboard_fingerprint_columns(engine)
+    ensure_visual_bucket_index(engine)
+
+
+def visual_bucket_index_is_current(session: Session) -> bool:
+    from app.models import AppSetting
+
+    setting = session.get(AppSetting, _VISUAL_BUCKET_INDEX_VERSION_KEY)
+    return setting is not None and setting.value == _VISUAL_BUCKET_INDEX_VERSION
+
+
+def ensure_visual_bucket_index(bind: Engine) -> None:
+    from app.models import AppSetting, PhotoFingerprint, PhotoVisualBucket
+    from app.processing import visual_fingerprint_bands
+
+    lock_connection = None
+    if bind.dialect.name == "postgresql":
+        lock_connection = bind.connect()
+        lock_connection.execute(
+            text("SELECT pg_advisory_lock(:lock_id)"),
+            {"lock_id": _VISUAL_BUCKET_INDEX_LOCK_ID},
+        )
+        lock_connection.commit()
+
+    try:
+        with Session(bind=bind) as session:
+            if visual_bucket_index_is_current(session):
+                return
+
+        _logger.info("Rebuilding visual fingerprint bucket index")
+        if bind.dialect.name == "postgresql":
+            with bind.begin() as connection:
+                connection.execute(text("TRUNCATE TABLE photo_visual_buckets"))
+        else:
+            with bind.begin() as connection:
+                connection.execute(delete(PhotoVisualBucket))
+
+        indexed_count = 0
+        last_photo_id = None
+        while True:
+            with Session(bind=bind) as session:
+                statement = (
+                    select(
+                        PhotoFingerprint.photo_id,
+                        PhotoFingerprint.visual_hash,
+                        PhotoFingerprint.visual_region_hashes,
+                    )
+                    .where(PhotoFingerprint.visual_hash.is_not(None))
+                    .order_by(PhotoFingerprint.photo_id)
+                    .limit(_VISUAL_BUCKET_INDEX_BATCH_SIZE)
+                )
+                if last_photo_id is not None:
+                    statement = statement.where(
+                        PhotoFingerprint.photo_id > last_photo_id
+                    )
+                fingerprints = session.execute(statement).all()
+            if not fingerprints:
+                break
+
+            bucket_rows = []
+            for photo_id, value, encoded_regions in fingerprints:
+                regions = json.loads(encoded_regions or "[]")
+                if not isinstance(regions, list) or not all(
+                    isinstance(region, str) and len(region) == 16
+                    for region in regions
+                ):
+                    raise ValueError(
+                        f"Malformed regional visual fingerprints for photo {photo_id}"
+                    )
+                bucket_rows.extend(
+                    {"photo_id": photo_id, "band": band, "value": bucket}
+                    for band, bucket in visual_fingerprint_bands(value, regions)
+                )
+
+            if bind.dialect.name == "postgresql":
+                from sqlalchemy.dialects.postgresql import insert as dialect_insert
+
+                bucket_insert = (
+                    dialect_insert(PhotoVisualBucket)
+                    .values(bucket_rows)
+                    .on_conflict_do_nothing()
+                )
+            elif bind.dialect.name == "sqlite":
+                from sqlalchemy.dialects.sqlite import insert as dialect_insert
+
+                bucket_insert = (
+                    dialect_insert(PhotoVisualBucket)
+                    .values(bucket_rows)
+                    .on_conflict_do_nothing()
+                )
+            else:
+                bucket_insert = insert(PhotoVisualBucket).values(bucket_rows)
+            with bind.begin() as connection:
+                connection.execute(bucket_insert)
+            indexed_count += len(fingerprints)
+            last_photo_id = fingerprints[-1].photo_id
+            if indexed_count % 10_000 < _VISUAL_BUCKET_INDEX_BATCH_SIZE:
+                _logger.info(
+                    "Rebuilt visual fingerprint buckets for %d photos",
+                    indexed_count,
+                )
+
+        with Session(bind=bind) as session:
+            setting = session.get(AppSetting, _VISUAL_BUCKET_INDEX_VERSION_KEY)
+            if setting is None:
+                session.add(
+                    AppSetting(
+                        key=_VISUAL_BUCKET_INDEX_VERSION_KEY,
+                        value=_VISUAL_BUCKET_INDEX_VERSION,
+                    )
+                )
+            else:
+                setting.value = _VISUAL_BUCKET_INDEX_VERSION
+            session.commit()
+        _logger.info(
+            "Finished rebuilding visual fingerprint bucket index for %d photos",
+            indexed_count,
+        )
+    finally:
+        if lock_connection is not None:
+            try:
+                lock_connection.execute(
+                    text("SELECT pg_advisory_unlock(:lock_id)"),
+                    {"lock_id": _VISUAL_BUCKET_INDEX_LOCK_ID},
+                )
+                lock_connection.commit()
+            finally:
+                lock_connection.close()
 
 
 def ensure_photo_processing_error_column(bind: Engine) -> None:

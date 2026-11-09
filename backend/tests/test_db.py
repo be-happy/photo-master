@@ -1,7 +1,12 @@
-from sqlalchemy import create_engine, inspect, text
+import json
+
+from sqlalchemy import create_engine, inspect, select, text
+from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
 from app.db import (
+    Base,
+    ensure_visual_bucket_index,
     ensure_inbox_file_action_trash_path_column,
     ensure_photo_processing_error_column,
     ensure_scan_pipeline_columns,
@@ -9,6 +14,8 @@ from app.db import (
     ensure_scan_warning_column,
     ensure_visual_fingerprint_columns,
 )
+from app.models import AppSetting, Photo, PhotoFingerprint, PhotoVisualBucket, Source
+from app.processing import visual_fingerprint_bands
 
 
 def test_startup_columns_are_added_to_existing_tables() -> None:
@@ -75,4 +82,64 @@ def test_startup_columns_are_added_to_existing_tables() -> None:
         column["name"] for column in inspect(engine).get_columns("inbox_file_actions")
     }
     assert "trash_relative_path" in action_columns
+    engine.dispose()
+
+
+def test_visual_bucket_index_rebuilds_legacy_entries_and_is_idempotent() -> None:
+    engine = create_engine("sqlite://", poolclass=StaticPool)
+    Base.metadata.create_all(engine)
+    visual_hash = ":".join(["0123456789abcdef"] * 8)
+    region_hashes = ["0000000000000000", "ffffffffffffffff"]
+    with Session(engine) as session:
+        source = Source(root_path="/photos")
+        session.add(source)
+        session.flush()
+        photo = Photo(
+            source_id=source.id,
+            file_path="/photos/photo.jpg",
+            file_name="photo.jpg",
+        )
+        session.add(photo)
+        session.flush()
+        session.add_all(
+            [
+                PhotoFingerprint(
+                    photo_id=photo.id,
+                    file_size=1,
+                    modified_ns=1,
+                    sha256="0" * 64,
+                    visual_hash=visual_hash,
+                    visual_color_hash="ff" * 24,
+                    visual_region_hashes=json.dumps(region_hashes),
+                ),
+                PhotoVisualBucket(photo_id=photo.id, band=11, value=255),
+                AppSetting(key="photo_visual_bucket_index_version", value="1"),
+            ]
+        )
+        session.commit()
+        photo_id = photo.id
+
+    ensure_visual_bucket_index(engine)
+
+    with Session(engine) as session:
+        actual = set(
+            session.execute(
+                select(PhotoVisualBucket.band, PhotoVisualBucket.value).where(
+                    PhotoVisualBucket.photo_id == photo_id
+                )
+            ).all()
+        )
+        assert actual == visual_fingerprint_bands(visual_hash, region_hashes)
+        assert (
+            session.get(AppSetting, "photo_visual_bucket_index_version").value == "2"
+        )
+    ensure_visual_bucket_index(engine)
+    with Session(engine) as session:
+        assert session.scalar(
+            select(PhotoVisualBucket.photo_id).where(
+                PhotoVisualBucket.photo_id == photo_id,
+                PhotoVisualBucket.band == 11,
+                PhotoVisualBucket.value == 255,
+            )
+        ) is None
     engine.dispose()
