@@ -3138,7 +3138,7 @@ def test_visual_candidate_lookup_keeps_corroborated_regions_and_rejects_sparse_b
             db,
             query_hash,
             color_hash,
-            ["ffffffffffffffff", "fffffffffffffffe"],
+            ["ffffffffffffffff", "fffffffffffffff0"],
             tmp_path / "query.jpg",
             metrics,
         )
@@ -3223,7 +3223,7 @@ def test_visual_fingerprint_scan_preserves_regional_match_results(
     }
 
 
-def test_visual_candidate_scan_reads_fingerprints_without_bucket_table(
+def test_visual_candidate_lookup_uses_buckets_and_preserves_unindexed_rows(
     tmp_path: Path,
 ) -> None:
     statements = []
@@ -3251,8 +3251,118 @@ def test_visual_candidate_scan_reads_fingerprints_without_bucket_table(
     assert len(statements) == 1
     sql = str(statements[0].compile(dialect=postgresql.dialect()))
     assert "photo_fingerprints" in sql
-    assert "photo_visual_buckets" not in sql
+    assert "photo_visual_buckets" in sql
     assert metrics["visual_fingerprint_rows"] == 0
+
+
+def test_visual_candidate_lookup_reads_only_bucket_candidates(
+    inbox_client, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _, test_session, photo_root, _ = inbox_client
+    monkeypatch.setattr(tasks, "images_are_geometric_matches", lambda *_paths: True)
+    query_hash = ":".join(["1122334455667788"] * 8)
+    color_hash = "ff" * 24
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        db.add(source)
+        db.flush()
+        matching_photo = Photo(
+            source_id=source.id,
+            file_path=str(photo_root / "matching.jpg"),
+            file_name="matching.jpg",
+            availability="available",
+        )
+        unrelated_photos = [
+            Photo(
+                source_id=source.id,
+                file_path=str(photo_root / f"unrelated-{index:02}.jpg"),
+                file_name=f"unrelated-{index:02}.jpg",
+                availability="available",
+            )
+            for index in range(20)
+        ]
+        db.add_all([matching_photo, *unrelated_photos])
+        db.flush()
+        for photo, fingerprint in [
+            (matching_photo, query_hash),
+            *(
+                (photo, ":".join(["ffffffffffffffff"] * 8))
+                for photo in unrelated_photos
+            ),
+        ]:
+            preview_path = library_preview_path(tasks.settings.preview_root, photo.id)
+            preview_path.parent.mkdir(parents=True, exist_ok=True)
+            preview_path.write_bytes(b"preview")
+            db.add(
+                PhotoFingerprint(
+                    photo_id=photo.id,
+                    file_size=1,
+                    modified_ns=1,
+                    sha256="0" * 64,
+                    visual_hash=fingerprint,
+                    visual_color_hash=color_hash,
+                )
+            )
+            tasks._index_visual_fingerprint(db, photo.id, fingerprint)
+        db.flush()
+
+        metrics = {}
+        candidates = tasks._visual_candidates(
+            db,
+            query_hash,
+            color_hash,
+            [],
+            tmp_path / "query.jpg",
+            metrics,
+        )
+
+    assert [photo.file_name for photo, _ in candidates] == ["matching.jpg"]
+    assert metrics["visual_fingerprint_rows"] == 1
+
+
+def test_visual_candidate_lookup_keeps_fingerprints_without_buckets(
+    inbox_client, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _, test_session, photo_root, _ = inbox_client
+    monkeypatch.setattr(tasks, "images_are_geometric_matches", lambda *_paths: True)
+    query_hash = ":".join(["1122334455667788"] * 8)
+    color_hash = "ff" * 24
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        db.add(source)
+        db.flush()
+        photo = Photo(
+            source_id=source.id,
+            file_path=str(photo_root / "unindexed.jpg"),
+            file_name="unindexed.jpg",
+            availability="available",
+        )
+        db.add(photo)
+        db.flush()
+        preview_path = library_preview_path(tasks.settings.preview_root, photo.id)
+        preview_path.parent.mkdir(parents=True, exist_ok=True)
+        preview_path.write_bytes(b"preview")
+        db.add(
+            PhotoFingerprint(
+                photo_id=photo.id,
+                file_size=1,
+                modified_ns=1,
+                sha256="0" * 64,
+                visual_hash=query_hash,
+                visual_color_hash=color_hash,
+            )
+        )
+        db.flush()
+
+        candidates = tasks._visual_candidates(
+            db,
+            query_hash,
+            color_hash,
+            [],
+            tmp_path / "query.jpg",
+        )
+
+    assert [candidate.file_name for candidate, _ in candidates] == ["unindexed.jpg"]
 
 
 def test_visual_candidate_verification_uses_library_preview_not_original(

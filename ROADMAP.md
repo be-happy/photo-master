@@ -37,6 +37,12 @@ This document tracks completed and planned work. Checked items are complete. See
 
 ## Near term
 
+- [x] Keep Inbox photo matching responsive as the Library grows:
+  - Use the existing visual-bucket index to prefilter Library fingerprints before visual scoring instead of reading every fingerprint for every Inbox item.
+  - Preserve current full-frame and corroborated regional match behavior, candidate ranking, color checks, and geometric verification. The lookup covers full-frame distance-three candidates and regional distance-four candidates in both directions.
+  - Keep fingerprints without bucket entries eligible for matching.
+  - Add regression coverage for full-frame and both regional match directions, regional candidates at the distance threshold, unindexed fingerprints, and an indexed lookup that reads 1 of 21 catalog rows.
+  - Validation: all 193 backend tests pass, including all 81 Inbox tests.
 - [x] Improve video possible-match precision by filtering blank frames and sampling more of each clip:
   - Keep the existing three storyboard previews shown in the UI, and fingerprint seven evenly spaced video frames for matching. Reuse the visible previews at 10%, 50%, and 90%; extract the four intermediate samples temporarily.
   - Identify low-information frames using grayscale standard deviation, rejecting black/near-blank frames without automatically excluding dark but detailed scenes. Exclude those frames from matching evidence.

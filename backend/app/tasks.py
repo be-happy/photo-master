@@ -36,6 +36,8 @@ from sqlalchemy import (
     or_,
     select,
     text,
+    tuple_,
+    union,
     union_all,
     update,
 )
@@ -1193,7 +1195,24 @@ def _visual_candidates(
     query_region_values = tuple(
         visual_hash_values(region) for region in set(region_hashes or [])
     )
+    bucket_values = set(visual_hash_bands(value))
+    for fingerprint in {value, *(region_hashes or [])}:
+        bucket_values.update(visual_region_bands(fingerprint))
     fingerprint_scan_started = time.perf_counter()
+    bucket_photo_ids = select(PhotoVisualBucket.photo_id).where(
+        tuple_(PhotoVisualBucket.band, PhotoVisualBucket.value).in_(bucket_values)
+    )
+    unindexed_photo_ids = (
+        select(PhotoFingerprint.photo_id)
+        .where(
+            PhotoFingerprint.visual_hash.is_not(None),
+            PhotoFingerprint.visual_color_hash.is_not(None),
+            ~select(literal(1))
+            .where(PhotoVisualBucket.photo_id == PhotoFingerprint.photo_id)
+            .exists(),
+        )
+    )
+    candidate_photo_ids = union(bucket_photo_ids, unindexed_photo_ids).subquery()
     rows = db.execute(
         select(
             Photo.id,
@@ -1203,6 +1222,7 @@ def _visual_candidates(
             PhotoFingerprint.visual_region_hashes,
         )
         .join(PhotoFingerprint, PhotoFingerprint.photo_id == Photo.id)
+        .where(Photo.id.in_(select(candidate_photo_ids.c.photo_id)))
         .where(
             PhotoFingerprint.visual_hash.is_not(None),
             PhotoFingerprint.visual_color_hash.is_not(None),
