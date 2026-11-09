@@ -117,7 +117,6 @@ def ensure_visual_bucket_index(bind: Engine) -> None:
 
                 bucket_insert = (
                     dialect_insert(PhotoVisualBucket)
-                    .values(bucket_rows)
                     .on_conflict_do_nothing()
                 )
             elif bind.dialect.name == "sqlite":
@@ -125,13 +124,12 @@ def ensure_visual_bucket_index(bind: Engine) -> None:
 
                 bucket_insert = (
                     dialect_insert(PhotoVisualBucket)
-                    .values(bucket_rows)
                     .on_conflict_do_nothing()
                 )
             else:
-                bucket_insert = insert(PhotoVisualBucket).values(bucket_rows)
+                bucket_insert = insert(PhotoVisualBucket)
             with bind.begin() as connection:
-                connection.execute(bucket_insert)
+                connection.execute(bucket_insert, bucket_rows)
             indexed_count += len(fingerprints)
             last_photo_id = fingerprints[-1].photo_id
             if indexed_count % 10_000 < _VISUAL_BUCKET_INDEX_BATCH_SIZE:
