@@ -3099,20 +3099,35 @@ def process_photo(self, job_id: str) -> None:
             if is_video:
                 for preview_path in storyboard_paths:
                     preview_path.unlink(missing_ok=True)
+            can_finish_scan = and_(
+                Scan.status.not_in(("failed", "completed", "partial", "confirm_empty")),
+                Scan.error.is_(None),
+                Scan.traversal_complete.is_(True),
+                Scan.items_finished >= Scan.items_total,
+                Scan.items_failed == 0,
+                Scan.jobs_finished + 1 >= Scan.jobs_total,
+            )
             progress = db.execute(
                 update(Scan)
                 .where(Scan.id == scan_id)
                 .values(
                     jobs_finished=Scan.jobs_finished + 1,
-                    status="failed",
-                    error=str(error),
+                    warning=func.coalesce(
+                        Scan.warning,
+                        truncate_error_message(f"Photo processing failed: {error}"),
+                    ),
+                    status=case(
+                        (can_finish_scan, "partial"),
+                        else_=Scan.status,
+                    ),
+                    finished_at=case(
+                        (can_finish_scan, utc_now()),
+                        else_=Scan.finished_at,
+                    ),
                 )
                 .returning(Scan.jobs_total, Scan.jobs_finished)
             ).one_or_none()
             if progress and progress.jobs_total and progress.jobs_finished >= progress.jobs_total:
-                db.execute(
-                    update(Scan).where(Scan.id == scan_id).values(finished_at=utc_now())
-                )
                 invalidate_summary = True
             else:
                 invalidate_summary = False

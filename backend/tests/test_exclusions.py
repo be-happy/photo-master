@@ -1178,6 +1178,89 @@ def test_completed_photo_job_invalidates_source_summary(
     assert invalidations == [(tasks.control_redis, ["photo.jpg"])]
 
 
+@pytest.mark.parametrize("traversal_complete", [True, False])
+def test_failed_photo_job_marks_scan_partial_after_traversal_and_invalidates_summary(
+    exclusion_app, monkeypatch, traversal_complete
+) -> None:
+    _, test_session, photo_root = exclusion_app
+    monkeypatch.setattr(tasks, "_set_active_task_stage", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(tasks, "_update_active_task", lambda *_args, **_kwargs: None)
+
+    def fail_analysis(*_args, **_kwargs):
+        raise OSError("image file is truncated")
+
+    monkeypatch.setattr(tasks, "analyze_photo", fail_analysis)
+    original = photo_root / "broken.jpg"
+    original.write_bytes(b"broken image bytes")
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        db.add(source)
+        db.flush()
+        scan = Scan(
+            source_id=source.id,
+            status="queued" if traversal_complete else "scanning",
+            items_total=1,
+            items_finished=1 if traversal_complete else 0,
+            jobs_total=1,
+            traversal_complete=traversal_complete,
+            discovered_files=1,
+        )
+        db.add(scan)
+        db.flush()
+        photo = Photo(
+            source_id=source.id,
+            file_path=str(original),
+            file_name=original.name,
+            processing_status="queued",
+            last_seen_scan_id=scan.id,
+        )
+        db.add(photo)
+        db.flush()
+        job = PhotoJob(scan_id=scan.id, photo_id=photo.id, status="queued")
+        db.add(job)
+        db.commit()
+        scan_id = scan.id
+        photo_id = photo.id
+        job_id = job.id
+
+    invalidations = []
+    monkeypatch.setattr(
+        tasks,
+        "mark_source_inventory_stale",
+        lambda redis, paths=None: invalidations.append((redis, paths)),
+    )
+
+    with pytest.raises(OSError, match="image file is truncated"):
+        tasks.process_photo.run(str(job_id))
+
+    with test_session() as db:
+        scan = db.get(Scan, scan_id)
+        assert scan.status == ("partial" if traversal_complete else "scanning")
+        assert scan.error is None
+        assert "image file is truncated" in scan.warning
+        assert (scan.finished_at is not None) is traversal_complete
+        photo = db.get(Photo, photo_id)
+        assert photo.processing_status == "failed"
+        assert photo.processing_error == "image file is truncated"
+        assert db.get(PhotoJob, job_id).status == "failed"
+
+    if not traversal_complete:
+        with test_session() as db:
+            scan = db.get(Scan, scan_id)
+            scan.traversal_complete = True
+            scan.items_finished = scan.items_total
+            db.commit()
+        tasks._finalize_library_scan(scan_id)
+        with test_session() as db:
+            scan = db.get(Scan, scan_id)
+            assert scan.status == "partial"
+            assert scan.finished_at is not None
+    expected_invalidations = [(tasks.control_redis, ["broken.jpg"])]
+    if not traversal_complete:
+        expected_invalidations.append((tasks.control_redis, None))
+    assert invalidations == expected_invalidations
+
+
 def test_source_inventory_discovers_empty_folders_and_starts_scoped_scan(
     exclusion_app, monkeypatch
 ) -> None:
