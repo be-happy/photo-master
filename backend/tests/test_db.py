@@ -14,8 +14,18 @@ from app.db import (
     ensure_scan_warning_column,
     ensure_visual_fingerprint_columns,
 )
-from app.models import AppSetting, Photo, PhotoFingerprint, PhotoVisualBucket, Source
-from app.processing import visual_fingerprint_bands
+from app.models import (
+    AppSetting,
+    Photo,
+    PhotoFingerprint,
+    PhotoVisualBucket,
+    PhotoVisualRegionBucket,
+    Source,
+)
+from app.processing import (
+    visual_full_frame_bands,
+    visual_region_fingerprint_bands,
+)
 
 
 def test_startup_columns_are_added_to_existing_tables() -> None:
@@ -112,8 +122,8 @@ def test_visual_bucket_index_rebuilds_legacy_entries_and_is_idempotent() -> None
                     visual_color_hash="ff" * 24,
                     visual_region_hashes=json.dumps(region_hashes),
                 ),
-                PhotoVisualBucket(photo_id=photo.id, band=11, value=255),
-                AppSetting(key="photo_visual_bucket_index_version", value="1"),
+                PhotoVisualBucket(photo_id=photo.id, band=4, value=255),
+                AppSetting(key="photo_visual_bucket_index_version", value="2"),
             ]
         )
         session.commit()
@@ -129,16 +139,28 @@ def test_visual_bucket_index_rebuilds_legacy_entries_and_is_idempotent() -> None
                 )
             ).all()
         )
-        assert actual == visual_fingerprint_bands(visual_hash, region_hashes)
+        assert actual == visual_full_frame_bands(visual_hash)
+        actual_region_buckets = set(
+            session.execute(
+                select(
+                    PhotoVisualRegionBucket.region_index,
+                    PhotoVisualRegionBucket.band,
+                    PhotoVisualRegionBucket.value,
+                ).where(PhotoVisualRegionBucket.photo_id == photo_id)
+            ).all()
+        )
+        assert actual_region_buckets == visual_region_fingerprint_bands(
+            region_hashes
+        )
         assert (
-            session.get(AppSetting, "photo_visual_bucket_index_version").value == "2"
+            session.get(AppSetting, "photo_visual_bucket_index_version").value == "3"
         )
     ensure_visual_bucket_index(engine)
     with Session(engine) as session:
         assert session.scalar(
             select(PhotoVisualBucket.photo_id).where(
                 PhotoVisualBucket.photo_id == photo_id,
-                PhotoVisualBucket.band == 11,
+                PhotoVisualBucket.band == 4,
                 PhotoVisualBucket.value == 255,
             )
         ) is None

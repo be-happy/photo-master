@@ -3106,18 +3106,21 @@ def test_visual_candidate_lookup_selects_corroborated_regional_matches(
             file_name="regional-match.jpg",
             availability="available",
         )
-        distractor_photo = Photo(
-            source_id=source.id,
-            file_path=str(photo_root / "sparse-bucket-hit.jpg"),
-            file_name="sparse-bucket-hit.jpg",
-            availability="available",
-        )
-        db.add_all([matching_photo, distractor_photo])
+        distractor_photos = [
+            Photo(
+                source_id=source.id,
+                file_path=str(photo_root / f"sparse-bucket-hit-{index:02}.jpg"),
+                file_name=f"sparse-bucket-hit-{index:02}.jpg",
+                availability="available",
+            )
+            for index in range(20)
+        ]
+        db.add_all([matching_photo, *distractor_photos])
         db.flush()
-        for photo, fingerprint in (
+        for photo, fingerprint in [
             (matching_photo, catalog_hash),
-            (distractor_photo, distractor_hash),
-        ):
+            *((photo, distractor_hash) for photo in distractor_photos),
+        ]:
             preview_path = library_preview_path(tasks.settings.preview_root, photo.id)
             preview_path.parent.mkdir(parents=True, exist_ok=True)
             preview_path.write_bytes(b"preview")
@@ -3132,10 +3135,19 @@ def test_visual_candidate_lookup_selects_corroborated_regional_matches(
                 )
             )
             tasks._index_visual_fingerprint(db, photo.id, fingerprint)
+        full_scan_metrics = {}
+        full_scan_candidates = tasks._visual_candidates(
+            db,
+            query_hash,
+            color_hash,
+            ["ffffffffffffffff", "fffffffffffffff0"],
+            tmp_path / "query.jpg",
+            full_scan_metrics,
+        )
         db.add(
             AppSetting(
                 key="photo_visual_bucket_index_version",
-                value="2",
+                value="3",
             )
         )
         db.flush()
@@ -3151,7 +3163,11 @@ def test_visual_candidate_lookup_selects_corroborated_regional_matches(
         )
 
     assert [photo.file_name for photo, _ in candidates] == ["regional-match.jpg"]
+    assert [photo.file_name for photo, _ in candidates] == [
+        photo.file_name for photo, _ in full_scan_candidates
+    ]
     assert metrics["visual_fingerprint_rows"] == 1
+    assert full_scan_metrics["visual_fingerprint_rows"] == 21
     assert metrics["visual_ranked_candidates"] == 1
     assert metrics["geometric_verification_count"] == 1
     assert metrics["verified_candidates"] == 1
@@ -3214,26 +3230,40 @@ def test_visual_fingerprint_scan_preserves_regional_match_results(
                 )
             )
             tasks._index_visual_fingerprint(db, photo.id, visual_hash, regions)
-        db.add(
-            AppSetting(
-                key="photo_visual_bucket_index_version",
-                value="2",
-            )
-        )
         db.flush()
 
-        candidates = tasks._visual_candidates(
+        full_scan_candidates = tasks._visual_candidates(
             db,
             query_hash,
             color_hash,
             query_regions,
             tmp_path / "query.jpg",
         )
+        db.add(
+            AppSetting(
+                key="photo_visual_bucket_index_version",
+                value="3",
+            )
+        )
+        db.flush()
+        metrics = {}
+        candidates = tasks._visual_candidates(
+            db,
+            query_hash,
+            color_hash,
+            query_regions,
+            tmp_path / "query.jpg",
+            metrics,
+        )
 
+    assert [(photo.file_name, distance) for photo, distance in candidates] == [
+        (photo.file_name, distance) for photo, distance in full_scan_candidates
+    ]
     assert {photo.file_name for photo, _ in candidates} == {
         "full-frame-regional.jpg",
         "reverse-regional.jpg",
     }
+    assert metrics["visual_fingerprint_rows"] < 3
 
 
 def test_visual_candidate_lookup_uses_buckets_and_preserves_unindexed_rows(
@@ -3247,7 +3277,7 @@ def test_visual_candidate_lookup_uses_buckets_and_preserves_unindexed_rows(
 
     class CandidateDatabase:
         def get(self, model, key):
-            return AppSetting(key=key, value="2")
+            return AppSetting(key=key, value="3")
 
         def execute(self, statement):
             statements.append(statement)
@@ -3353,8 +3383,8 @@ def test_visual_candidate_lookup_reads_only_bucket_candidates(
             tasks._index_visual_fingerprint(db, photo.id, fingerprint)
         db.add(
             AppSetting(
-            key="photo_visual_bucket_index_version",
-            value="2",
+                key="photo_visual_bucket_index_version",
+                value="3",
             )
         )
         db.flush()

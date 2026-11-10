@@ -8,6 +8,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    SmallInteger,
     String,
     Text,
     UniqueConstraint,
@@ -160,12 +161,39 @@ class PhotoFingerprint(Base):
 
 class PhotoVisualBucket(Base):
     __tablename__ = "photo_visual_buckets"
-    __table_args__ = (Index("ix_photo_visual_buckets_lookup", "band", "value"),)
+    __table_args__ = (
+        Index(
+            "ix_photo_visual_buckets_lookup",
+            "band",
+            "value",
+            postgresql_include=["photo_id"],
+        ),
+    )
 
     photo_id: Mapped[UUID] = mapped_column(
         ForeignKey("photo_fingerprints.photo_id", ondelete="CASCADE"),
         primary_key=True,
     )
+    band: Mapped[int] = mapped_column(Integer, primary_key=True)
+    value: Mapped[int] = mapped_column(Integer, primary_key=True)
+
+
+class PhotoVisualRegionBucket(Base):
+    __tablename__ = "photo_visual_region_buckets"
+    __table_args__ = (
+        Index(
+            "ix_photo_visual_region_buckets_lookup",
+            "band",
+            "value",
+            postgresql_include=["photo_id", "region_index"],
+        ),
+    )
+
+    photo_id: Mapped[UUID] = mapped_column(
+        ForeignKey("photo_fingerprints.photo_id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    region_index: Mapped[int] = mapped_column(SmallInteger, primary_key=True)
     band: Mapped[int] = mapped_column(Integer, primary_key=True)
     value: Mapped[int] = mapped_column(Integer, primary_key=True)
 

@@ -30,16 +30,20 @@ from redis import Redis
 from sqlalchemy import (
     and_,
     case,
+    column,
     delete,
     func,
+    Integer,
     literal,
     or_,
     select,
+    String,
     text,
     tuple_,
     union,
     union_all,
     update,
+    values,
 )
 from sqlalchemy.engine import Connection
 
@@ -55,6 +59,7 @@ from app.models import (
     PhotoFingerprint,
     PhotoJob,
     PhotoVisualBucket,
+    PhotoVisualRegionBucket,
     Scan,
     ScanExclusion,
     ScanItem,
@@ -78,10 +83,13 @@ from app.processing import (
     storyboard_visual_fingerprints,
     VIDEO_MATCH_PREVIEW_SAMPLE_INDICES,
     VIDEO_MATCH_SAMPLE_COUNT,
+    visual_full_frame_bands,
+    visual_full_frame_region_bands,
+    visual_hash_bands,
     visual_hash_distance_values,
-    visual_fingerprint_bands,
     visual_hash_values,
-    visual_query_bands,
+    visual_region_bands,
+    visual_region_fingerprint_bands,
     visual_color_similarity,
 )
 from app.visual_matching import images_are_geometric_matches
@@ -1114,10 +1122,25 @@ def _index_visual_fingerprint(
     db, photo_id: UUID, value: str, region_hashes: list[str] | None = None
 ) -> None:
     db.execute(delete(PhotoVisualBucket).where(PhotoVisualBucket.photo_id == photo_id))
-    buckets = visual_fingerprint_bands(value, region_hashes)
+    db.execute(
+        delete(PhotoVisualRegionBucket).where(
+            PhotoVisualRegionBucket.photo_id == photo_id
+        )
+    )
     db.add_all(
         PhotoVisualBucket(photo_id=photo_id, band=band, value=bucket)
-        for band, bucket in buckets
+        for band, bucket in visual_full_frame_bands(value)
+    )
+    db.add_all(
+        PhotoVisualRegionBucket(
+            photo_id=photo_id,
+            region_index=region_index,
+            band=band,
+            value=bucket,
+        )
+        for region_index, band, bucket in visual_region_fingerprint_bands(
+            region_hashes
+        )
     )
 
 
@@ -1180,6 +1203,43 @@ def _corroborated_regional_distance_values(
     return min(regional_distances)
 
 
+def _visual_probe_values(
+    db,
+    name: str,
+    columns: tuple[tuple[str, object], ...],
+    rows: list[tuple],
+):
+    bind = getattr(db, "bind", None)
+    if bind is None or bind.dialect.name != "sqlite":
+        return values(
+            *(column(column_name, column_type) for column_name, column_type in columns),
+            name=name,
+        ).data(rows).alias()
+
+    chunk_size = 200
+    chunk_relations = []
+    for chunk_index, start in enumerate(range(0, len(rows), chunk_size)):
+        selects = [
+            select(
+                *(
+                    literal(value, type_=column_type).label(column_name)
+                    for (column_name, column_type), value in zip(
+                        columns, row, strict=True
+                    )
+                )
+            )
+            for row in rows[start : start + chunk_size]
+        ]
+        chunk_relations.append(
+            union_all(*selects).subquery(f"{name}_{chunk_index}")
+        )
+    if len(chunk_relations) == 1:
+        return chunk_relations[0]
+    return union_all(
+        *(select(*relation.c) for relation in chunk_relations)
+    ).subquery(name)
+
+
 def _visual_candidates(
     db,
     value: str,
@@ -1193,12 +1253,74 @@ def _visual_candidates(
     query_region_values = tuple(
         visual_hash_values(region) for region in set(region_hashes or [])
     )
-    bucket_values = visual_query_bands(value, region_hashes)
     fingerprint_scan_started = time.perf_counter()
     if visual_bucket_index_is_current(db):
-        bucket_photo_ids = select(PhotoVisualBucket.photo_id).where(
-            tuple_(PhotoVisualBucket.band, PhotoVisualBucket.value).in_(bucket_values)
-        )
+        candidate_queries = [
+            select(PhotoVisualBucket.photo_id).where(
+                tuple_(PhotoVisualBucket.band, PhotoVisualBucket.value).in_(
+                    visual_hash_bands(value)
+                )
+            )
+        ]
+        query_region_probes = {
+            (region_hash, band, bucket)
+            for region_hash in set(region_hashes or [])
+            for band, bucket in visual_full_frame_region_bands(region_hash)
+        }
+        if len(set(region_hashes or [])) >= _MIN_REGIONAL_VISUAL_SUPPORT:
+            query_region_probe_values = _visual_probe_values(
+                db,
+                "query_region_values",
+                (
+                    ("region_hash", String(16)),
+                    ("band", Integer),
+                    ("value", Integer),
+                ),
+                sorted(query_region_probes),
+            )
+            candidate_queries.append(
+                select(PhotoVisualBucket.photo_id)
+                .join(
+                    query_region_probe_values,
+                    and_(
+                        PhotoVisualBucket.band == query_region_probe_values.c.band,
+                        PhotoVisualBucket.value == query_region_probe_values.c.value,
+                    ),
+                )
+                .group_by(PhotoVisualBucket.photo_id)
+                .having(
+                    func.count(
+                        func.distinct(query_region_probe_values.c.region_hash)
+                    )
+                    >= _MIN_REGIONAL_VISUAL_SUPPORT
+                )
+            )
+        catalog_region_values = set(visual_region_bands(value))
+        if catalog_region_values:
+            query_full_frame_values = _visual_probe_values(
+                db,
+                "query_full_frame_values",
+                (("band", Integer), ("value", Integer)),
+                sorted(catalog_region_values),
+            )
+            candidate_queries.append(
+                select(PhotoVisualRegionBucket.photo_id)
+                .join(
+                    query_full_frame_values,
+                    and_(
+                        PhotoVisualRegionBucket.band == query_full_frame_values.c.band,
+                        PhotoVisualRegionBucket.value
+                        == query_full_frame_values.c.value,
+                    ),
+                )
+                .group_by(PhotoVisualRegionBucket.photo_id)
+                .having(
+                    func.count(
+                        func.distinct(PhotoVisualRegionBucket.region_index)
+                    )
+                    >= _MIN_REGIONAL_VISUAL_SUPPORT
+                )
+            )
         unindexed_photo_ids = (
             select(PhotoFingerprint.photo_id)
             .where(
@@ -1209,7 +1331,9 @@ def _visual_candidates(
                 .exists(),
             )
         )
-        candidate_photo_ids = union(bucket_photo_ids, unindexed_photo_ids).subquery()
+        candidate_photo_ids = union(
+            *candidate_queries, unindexed_photo_ids
+        ).cte("visual_candidate_photo_ids")
     else:
         candidate_photo_ids = (
             select(PhotoFingerprint.photo_id)
@@ -3188,6 +3312,11 @@ def process_photo(self, job_id: str) -> None:
             fingerprint.storyboard_fingerprints = storyboard_fingerprints
         if is_video:
             db.execute(delete(PhotoVisualBucket).where(PhotoVisualBucket.photo_id == photo_id))
+            db.execute(
+                delete(PhotoVisualRegionBucket).where(
+                    PhotoVisualRegionBucket.photo_id == photo_id
+                )
+            )
         else:
             _index_visual_fingerprint(db, photo_id, visual_hash, region_hashes)
         photo.thumbnail_path = str(thumbnail_path)

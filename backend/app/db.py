@@ -7,7 +7,7 @@ from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 from app.config import get_settings
 
 _VISUAL_BUCKET_INDEX_VERSION_KEY = "photo_visual_bucket_index_version"
-_VISUAL_BUCKET_INDEX_VERSION = "2"
+_VISUAL_BUCKET_INDEX_VERSION = "3"
 _VISUAL_BUCKET_INDEX_LOCK_ID = 7_439_128_017
 _VISUAL_BUCKET_INDEX_BATCH_SIZE = 250
 _logger = logging.getLogger(__name__)
@@ -50,8 +50,13 @@ def visual_bucket_index_is_current(session: Session) -> bool:
 
 
 def ensure_visual_bucket_index(bind: Engine) -> None:
-    from app.models import AppSetting, PhotoFingerprint, PhotoVisualBucket
-    from app.processing import visual_fingerprint_bands
+    from app.models import (
+        AppSetting,
+        PhotoFingerprint,
+        PhotoVisualBucket,
+        PhotoVisualRegionBucket,
+    )
+    from app.processing import visual_full_frame_bands, visual_region_fingerprint_bands
 
     lock_connection = None
     if bind.dialect.name == "postgresql":
@@ -70,10 +75,41 @@ def ensure_visual_bucket_index(bind: Engine) -> None:
         _logger.info("Rebuilding visual fingerprint bucket index")
         if bind.dialect.name == "postgresql":
             with bind.begin() as connection:
-                connection.execute(text("TRUNCATE TABLE photo_visual_buckets"))
+                connection.execute(
+                    text("DROP INDEX IF EXISTS ix_photo_visual_buckets_lookup")
+                )
+                connection.execute(
+                    text(
+                        "DROP INDEX IF EXISTS "
+                        "ix_photo_visual_region_buckets_lookup"
+                    )
+                )
+                connection.execute(
+                    text(
+                        "TRUNCATE TABLE photo_visual_buckets, "
+                        "photo_visual_region_buckets"
+                    )
+                )
         else:
             with bind.begin() as connection:
+                connection.execute(delete(PhotoVisualRegionBucket))
                 connection.execute(delete(PhotoVisualBucket))
+
+        if bind.dialect.name == "postgresql":
+            from sqlalchemy.dialects.postgresql import insert as dialect_insert
+        elif bind.dialect.name == "sqlite":
+            from sqlalchemy.dialects.sqlite import insert as dialect_insert
+        else:
+            dialect_insert = None
+
+        if dialect_insert is None:
+            bucket_insert = insert(PhotoVisualBucket)
+            region_insert = insert(PhotoVisualRegionBucket)
+        else:
+            bucket_insert = dialect_insert(PhotoVisualBucket).on_conflict_do_nothing()
+            region_insert = (
+                dialect_insert(PhotoVisualRegionBucket).on_conflict_do_nothing()
+            )
 
         indexed_count = 0
         last_photo_id = None
@@ -98,6 +134,7 @@ def ensure_visual_bucket_index(bind: Engine) -> None:
                 break
 
             bucket_rows = []
+            region_rows = []
             for photo_id, value, encoded_regions in fingerprints:
                 regions = json.loads(encoded_regions or "[]")
                 if not isinstance(regions, list) or not all(
@@ -109,33 +146,56 @@ def ensure_visual_bucket_index(bind: Engine) -> None:
                     )
                 bucket_rows.extend(
                     {"photo_id": photo_id, "band": band, "value": bucket}
-                    for band, bucket in visual_fingerprint_bands(value, regions)
+                    for band, bucket in visual_full_frame_bands(value)
+                )
+                region_rows.extend(
+                    {
+                        "photo_id": photo_id,
+                        "region_index": region_index,
+                        "band": band,
+                        "value": bucket,
+                    }
+                    for region_index, band, bucket in visual_region_fingerprint_bands(
+                        regions
+                    )
                 )
 
-            if bind.dialect.name == "postgresql":
-                from sqlalchemy.dialects.postgresql import insert as dialect_insert
-
-                bucket_insert = (
-                    dialect_insert(PhotoVisualBucket)
-                    .on_conflict_do_nothing()
-                )
-            elif bind.dialect.name == "sqlite":
-                from sqlalchemy.dialects.sqlite import insert as dialect_insert
-
-                bucket_insert = (
-                    dialect_insert(PhotoVisualBucket)
-                    .on_conflict_do_nothing()
-                )
-            else:
-                bucket_insert = insert(PhotoVisualBucket)
             with bind.begin() as connection:
-                connection.execute(bucket_insert, bucket_rows)
+                if bucket_rows:
+                    connection.execute(bucket_insert, bucket_rows)
+                if region_rows:
+                    connection.execute(region_insert, region_rows)
             indexed_count += len(fingerprints)
             last_photo_id = fingerprints[-1].photo_id
             if indexed_count % 10_000 < _VISUAL_BUCKET_INDEX_BATCH_SIZE:
                 _logger.info(
                     "Rebuilt visual fingerprint buckets for %d photos",
                     indexed_count,
+                )
+
+        if bind.dialect.name == "postgresql":
+            with bind.begin() as connection:
+                connection.execute(
+                    text(
+                        "CREATE INDEX ix_photo_visual_buckets_lookup "
+                        "ON photo_visual_buckets (band, value) INCLUDE (photo_id)"
+                    )
+                )
+                connection.execute(
+                    text(
+                        "CREATE INDEX ix_photo_visual_region_buckets_lookup "
+                        "ON photo_visual_region_buckets (band, value) "
+                        "INCLUDE (photo_id, region_index)"
+                    )
+                )
+            with bind.connect().execution_options(
+                isolation_level="AUTOCOMMIT"
+            ) as connection:
+                connection.execute(
+                    text("VACUUM (ANALYZE) photo_visual_buckets")
+                )
+                connection.execute(
+                    text("VACUUM (ANALYZE) photo_visual_region_buckets")
                 )
 
         with Session(bind=bind) as session:

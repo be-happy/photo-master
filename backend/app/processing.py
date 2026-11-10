@@ -627,22 +627,15 @@ def visual_full_frame_region_bands(
     return _regional_hash_bands(value, _FULL_REGION_BUCKET_BAND_OFFSET)
 
 
-def visual_fingerprint_bands(
-    value: str, region_hashes: list[str] | None = None
-) -> set[tuple[int, int]]:
-    buckets = (
-        set(visual_hash_bands(value))
-        | set(visual_full_frame_region_bands(value))
-    )
-    for fingerprint in region_hashes or []:
-        buckets.update(visual_region_bands(fingerprint))
-    return buckets
+def visual_full_frame_bands(value: str) -> set[tuple[int, int]]:
+    return set(visual_hash_bands(value)) | set(visual_full_frame_region_bands(value))
 
 
-def visual_query_bands(
-    value: str, region_hashes: list[str] | None = None
-) -> set[tuple[int, int]]:
-    buckets = set(visual_hash_bands(value)) | set(visual_region_bands(value))
-    for fingerprint in region_hashes or []:
-        buckets.update(visual_full_frame_region_bands(fingerprint))
-    return buckets
+def visual_region_fingerprint_bands(
+    region_hashes: list[str] | None = None,
+) -> set[tuple[int, int, int]]:
+    return {
+        (region_index, band, bucket)
+        for region_index, region_hash in enumerate(sorted(set(region_hashes or [])))
+        for band, bucket in visual_region_bands(region_hash)
+    }

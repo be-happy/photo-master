@@ -27,6 +27,7 @@ from app.processing import (
     visual_hash_distance_values,
     visual_hash_values,
     visual_region_bands,
+    visual_region_fingerprint_bands,
 )
 
 
@@ -484,6 +485,19 @@ def test_visual_bucket_bands_preserve_distance_thresholds_without_region_cross_h
     assert not set(visual_region_bands(original)) & set(
         visual_region_bands(over_threshold)
     )
+
+
+def test_visual_region_buckets_preserve_distinct_support_identity() -> None:
+    regions = [
+        "0000000000000000",
+        "0000000000000001",
+        "0000000000000000",
+    ]
+
+    buckets = visual_region_fingerprint_bands(regions)
+
+    assert {region_index for region_index, _, _ in buckets} == {0, 1}
+    assert len(buckets) == 10
 
 
 def test_visual_hash_distance_values_matches_string_distance() -> None:
