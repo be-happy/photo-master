@@ -37,6 +37,12 @@ This document tracks completed and planned work. Checked items are complete. See
 
 ## Near term
 
+- [x] Add TIFF still-image support:
+  - Recognize `.tif` and `.tiff` in the centralized supported-image extension set for both Library and Inbox scans.
+  - Treat each TIFF file as one catalog photo. For multi-page TIFFs, use only the first page for dimensions, metadata, preview, and visual fingerprints; keep exact hashes over the complete original file.
+  - Keep originals read-only and preserve the existing unsupported-file inventory behavior for other extensions. Let unreadable or unsupported TIFF encodings follow the existing visible processing-failure behavior.
+  - Test extension classification, first-page handling for multi-page inputs, metadata and preview generation, and read-only source preservation. Update README and run focused backend tests.
+  - Validation: all 63 tests in `test_processing.py` and `test_scan_api.py` pass.
 - [x] Keep Inbox photo matching responsive as the Library grows:
   - Use the existing visual-bucket index to prefilter Library fingerprints before visual scoring instead of reading every fingerprint for every Inbox item.
   - Preserve current full-frame and corroborated regional match behavior, candidate ranking, color checks, and geometric verification. The lookup covers full-frame distance-three candidates and regional distance-four candidates in both directions.

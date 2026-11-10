@@ -16,7 +16,16 @@ from pillow_heif import register_heif_opener
 register_heif_opener()
 
 VIDEO_EXTENSIONS = {".mov", ".mp4", ".avi", ".mpg", ".wmv", ".m4v"}
-IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".heic", ".cr2"}
+IMAGE_EXTENSIONS = {
+    ".jpg",
+    ".jpeg",
+    ".png",
+    ".webp",
+    ".heic",
+    ".tif",
+    ".tiff",
+    ".cr2",
+}
 SUPPORTED_EXTENSIONS = IMAGE_EXTENSIONS | VIDEO_EXTENSIONS
 VIDEO_MATCH_SAMPLE_FRACTIONS = (
     0.1,

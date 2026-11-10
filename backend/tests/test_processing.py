@@ -84,6 +84,28 @@ def test_create_thumbnail_resizes_and_writes_jpeg(tmp_path: Path) -> None:
         assert result.size == (640, 427)
 
 
+def test_analyze_multipage_tiff_uses_first_page_and_preserves_original(
+    tmp_path: Path,
+) -> None:
+    photo = tmp_path / "sample.tiff"
+    preview = tmp_path / "previews" / "sample.jpg"
+    first_page = Image.new("RGB", (80, 40), "red")
+    second_page = Image.new("RGB", (80, 40), "blue")
+    first_page.save(photo, save_all=True, append_images=[second_page])
+    original_bytes = photo.read_bytes()
+
+    metadata, visual_hash, color_hash, region_hashes = analyze_photo(photo, preview)
+
+    assert metadata["width"] == 80
+    assert metadata["height"] == 40
+    assert visual_hash
+    assert color_hash
+    assert region_hashes
+    assert photo.read_bytes() == original_bytes
+    with Image.open(preview) as result:
+        assert result.getpixel((0, 0))[0] > result.getpixel((0, 0))[2]
+
+
 def test_supported_extensions_cover_mvp_formats() -> None:
     assert SUPPORTED_EXTENSIONS == {
         ".jpg",
@@ -91,6 +113,8 @@ def test_supported_extensions_cover_mvp_formats() -> None:
         ".png",
         ".webp",
         ".heic",
+        ".tif",
+        ".tiff",
         ".cr2",
         ".mov",
         ".mp4",
