@@ -471,6 +471,12 @@ This document tracks completed and planned work. Checked items are complete. See
   - Keep scan history to the 20 most recent combined scans and per-file histories to 50 entries each; preserve existing Activity refresh behavior. Do not change Inbox scan or matching behavior.
   - Test combined scan ordering and bounds, separate analysis/matching histories, retries, queued/processing/completed/failed states, and errors. Update README and run focused backend tests, web tests, and the production web build.
   - Validation: all 122 tests in `test_scan_api.py` and `test_inbox.py` pass, all 22 web tests pass, and the production web build succeeds.
+- [x] Compact recent Activity history:
+  - Reduce the vertical space used by Recent scans, Recent processing jobs, Recent Inbox processing, and Recent Inbox matching without changing the worker or queue sections.
+  - Present each record as a dense row with its type/status, timestamp, and path or scan scope readily scannable; keep relevant progress concise.
+  - Keep errors and interrupted-scan recovery actions visible and usable; preserve existing ordering, refresh behavior, and history limits.
+  - Verify the compact layout at desktop and narrow viewport widths, and run web tests and the production build.
+  - Validation: all 22 web tests pass and the production web build succeeds. Responsive CSS keeps the four history panels in two columns on desktop and one column at narrow widths; per-file rows stack their path below status and time.
 - [ ] Refine scan progress, search and preview details, error reporting, and responsive layout based on use.
 
 ## Before regular use

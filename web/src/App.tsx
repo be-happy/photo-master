@@ -2806,15 +2806,13 @@ function App() {
                             </span>
                             <time>{new Date(scan.created_at).toLocaleString()}</time>
                           </div>
-                          <p>
-                            {scan.task_state === "queued"
-                              ? "Queued for traversal; waiting for a worker or earlier scan."
-                              : scan.active_stage ?? (
-                                scan.status === "queued" || scan.status === "scanning"
-                                  ? "Waiting for scan progress."
-                                  : "Scan finished."
-                              )}
-                          </p>
+                          {(scan.status === "queued" || scan.status === "scanning") && (
+                            <p>
+                              {scan.task_state === "queued"
+                                ? "Queued for traversal."
+                                : scan.active_stage ?? "Waiting for scan progress."}
+                            </p>
+                          )}
                           <p>
                             {scan.items_finished.toLocaleString()}/{scan.items_total.toLocaleString()} file items ·{" "}
                             {scan.jobs_finished.toLocaleString()}/{scan.jobs_total.toLocaleString()} photo jobs ·{" "}
@@ -2856,15 +2854,13 @@ function App() {
                           </span>
                           <time>{new Date(scan.created_at).toLocaleString()}</time>
                         </div>
-                        <p>
-                          {scan.task_state === "queued"
-                            ? "Queued for Inbox traversal."
-                            : scan.active_stage ?? (
-                              scan.status === "queued" || scan.status === "scanning"
-                                ? "Waiting for scan progress."
-                                : "Scan finished."
-                            )}
-                        </p>
+                        {(scan.status === "queued" || scan.status === "scanning") && (
+                          <p>
+                            {scan.task_state === "queued"
+                              ? "Queued for Inbox traversal."
+                              : scan.active_stage ?? "Waiting for scan progress."}
+                          </p>
+                        )}
                         <p>
                           {scan.catalog_photos_finished.toLocaleString()}/
                           {scan.catalog_photos_total.toLocaleString()} images analyzed ·{" "}
