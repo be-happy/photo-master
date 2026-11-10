@@ -99,6 +99,8 @@ type WorkerState = {
       active_library_jobs_queued: number | null;
       active_inbox_catalog_photos_checked: number | null;
       active_inbox_catalog_photos_total: number | null;
+      active_inbox_visual_candidates_checked: number | null;
+      active_inbox_visual_candidates_total: number | null;
       active_inbox_items_checked: number | null;
       active_inbox_exact_matches: number | null;
       active_inbox_possible_matches: number | null;
@@ -2709,6 +2711,13 @@ function App() {
                             Catalog fingerprints checked:{" "}
                             {task.active_inbox_catalog_photos_checked ?? 0}/
                             {task.active_inbox_catalog_photos_total}
+                          </p>
+                        )}
+                        {task.active_inbox_visual_candidates_total !== null && (
+                          <p>
+                            Library visual candidates scored:{" "}
+                            {task.active_inbox_visual_candidates_checked ?? 0}/
+                            {task.active_inbox_visual_candidates_total}
                           </p>
                         )}
                         {task.active_inbox_items_checked !== null && (

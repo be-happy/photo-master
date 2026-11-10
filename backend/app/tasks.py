@@ -6,7 +6,7 @@ import os
 import stat as stat_module
 import threading
 import time
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from functools import wraps
 from datetime import datetime, timedelta, timezone
@@ -171,6 +171,7 @@ _MIN_VISUAL_COLOR_SIMILARITY = 0.65
 _MAX_REGIONAL_VISUAL_DISTANCE = 4
 _MIN_REGIONAL_VISUAL_SUPPORT = 2
 _MAX_VISUAL_CANDIDATES_TO_VERIFY = 20
+_VISUAL_MATCH_PROGRESS_INTERVAL = 1000
 _MAX_VIDEO_FRAME_HASH_DISTANCE = 8
 _MIN_VIDEO_FRAME_COLOR_SIMILARITY = 0.7
 _MIN_VIDEO_FRAME_SUPPORT = 2
@@ -1247,6 +1248,7 @@ def _visual_candidates(
     region_hashes: list[str],
     query_path: Path,
     metrics: dict[str, int | float] | None = None,
+    progress_callback: Callable[[int, int], None] | None = None,
 ) -> list[tuple[Photo, int]]:
     candidates: list[tuple[bool, UUID, int, str]] = []
     query_hash = visual_hash_values(value)
@@ -1359,39 +1361,45 @@ def _visual_candidates(
         )
     ).all()
     fingerprint_scan_ms = (time.perf_counter() - fingerprint_scan_started) * 1000
+    if progress_callback is not None:
+        progress_callback(0, len(rows))
     scoring_ms = 0.0
-    for (
+    for row_index, (
         photo_id,
         file_path,
         fingerprint,
         color_fingerprint,
         stored_regions,
-    ) in rows:
+    ) in enumerate(rows, start=1):
         scoring_started = time.perf_counter()
-        if fingerprint is None or color_fingerprint is None:
-            continue
-        catalog_hash = visual_hash_values(fingerprint)
-        full_frame_distance = visual_hash_distance_values(query_hash, catalog_hash)
-        if full_frame_distance <= 3:
-            if (
-                visual_color_similarity(color_value, color_fingerprint)
-                >= _MIN_VISUAL_COLOR_SIMILARITY
-            ):
-                candidates.append((False, photo_id, full_frame_distance, file_path))
-        else:
-            catalog_region_values = tuple(
-                visual_hash_values(region)
-                for region in set(_decode_region_hashes(stored_regions))
-            )
-            regional_distance = _corroborated_regional_distance_values(
-                query_hash,
-                query_region_values,
-                catalog_hash,
-                catalog_region_values,
-            )
-            if regional_distance is not None:
-                candidates.append((True, photo_id, regional_distance, file_path))
+        if fingerprint is not None and color_fingerprint is not None:
+            catalog_hash = visual_hash_values(fingerprint)
+            full_frame_distance = visual_hash_distance_values(query_hash, catalog_hash)
+            if full_frame_distance <= 3:
+                if (
+                    visual_color_similarity(color_value, color_fingerprint)
+                    >= _MIN_VISUAL_COLOR_SIMILARITY
+                ):
+                    candidates.append((False, photo_id, full_frame_distance, file_path))
+            else:
+                catalog_region_values = tuple(
+                    visual_hash_values(region)
+                    for region in set(_decode_region_hashes(stored_regions))
+                )
+                regional_distance = _corroborated_regional_distance_values(
+                    query_hash,
+                    query_region_values,
+                    catalog_hash,
+                    catalog_region_values,
+                )
+                if regional_distance is not None:
+                    candidates.append((True, photo_id, regional_distance, file_path))
         scoring_ms += (time.perf_counter() - scoring_started) * 1000
+        if progress_callback is not None and (
+            row_index % _VISUAL_MATCH_PROGRESS_INTERVAL == 0
+            or row_index == len(rows)
+        ):
+            progress_callback(row_index, len(rows))
 
     if metrics is not None:
         metrics["visual_fingerprint_rows"] = len(rows)
@@ -1552,6 +1560,7 @@ def _video_visual_candidates(
     db,
     storyboard_fingerprints: str | None,
     metrics: dict[str, int | float] | None = None,
+    progress_callback: Callable[[int, int], None] | None = None,
 ) -> list[tuple[Photo, int]]:
     if _decode_storyboard_fingerprints(storyboard_fingerprints) is None:
         return []
@@ -1569,6 +1578,8 @@ def _video_visual_candidates(
             PhotoFingerprint.storyboard_fingerprints.is_not(None),
         )
     ).all()
+    if progress_callback is not None:
+        progress_callback(0, len(rows))
     if metrics is not None:
         metrics["visual_fingerprint_scan_ms"] = (
             time.perf_counter() - fingerprint_scan_started
@@ -1577,13 +1588,20 @@ def _video_visual_candidates(
 
     scoring_started = time.perf_counter()
     ranked_candidates = []
-    for photo_id, file_path, catalog_fingerprints in rows:
+    for row_index, (photo_id, file_path, catalog_fingerprints) in enumerate(
+        rows, start=1
+    ):
         score = _video_storyboard_distance(
             storyboard_fingerprints, catalog_fingerprints
         )
         if score is not None:
             support, distance = score
             ranked_candidates.append((-support, distance, file_path, photo_id))
+        if progress_callback is not None and (
+            row_index % _VISUAL_MATCH_PROGRESS_INTERVAL == 0
+            or row_index == len(rows)
+        ):
+            progress_callback(row_index, len(rows))
     ranked_candidates.sort()
     if metrics is not None:
         metrics["visual_candidate_scoring_ms"] = (
@@ -2988,6 +3006,16 @@ def process_inbox_match(self, item_id: str, scan_id_text: str) -> None:
                 * 1000,
                 "exact_matches": len(exact_photo_ids),
             }
+
+            def report_candidate_progress(checked: int, total: int) -> None:
+                _update_active_task(
+                    item_id,
+                    self,
+                    stage="Scoring Library candidates",
+                    inbox_visual_candidates_checked=checked,
+                    inbox_visual_candidates_total=total,
+                )
+
             if exact_photo_ids:
                 inbox_item.status = "exact_duplicate"
                 db.add_all(
@@ -3004,6 +3032,9 @@ def process_inbox_match(self, item_id: str, scan_id_text: str) -> None:
                     if not video_storyboard_fingerprints_current(
                         storyboard_fingerprints
                     ):
+                        _set_active_task_stage(
+                            item_id, self, "Refreshing Inbox video fingerprints"
+                        )
                         storyboard_paths = [
                             inbox_storyboard_preview_path(
                                 settings.preview_root, inbox_item.id, frame_index
@@ -3054,10 +3085,19 @@ def process_inbox_match(self, item_id: str, scan_id_text: str) -> None:
                         inbox_item.thumbnail_path = str(
                             inbox_preview_path(settings.preview_root, inbox_item.id)
                         )
+                    _set_active_task_stage(
+                        item_id, self, "Retrieving Library video candidates"
+                    )
                     candidates = _video_visual_candidates(
-                        db, storyboard_fingerprints, match_metrics
+                        db,
+                        storyboard_fingerprints,
+                        match_metrics,
+                        report_candidate_progress,
                     )
                 else:
+                    _set_active_task_stage(
+                        item_id, self, "Retrieving Library photo candidates"
+                    )
                     candidates = (
                         _visual_candidates(
                             db,
@@ -3066,6 +3106,7 @@ def process_inbox_match(self, item_id: str, scan_id_text: str) -> None:
                             _decode_region_hashes(inbox_item.visual_region_hashes),
                             resolved_path,
                             match_metrics,
+                            report_candidate_progress,
                         )
                         if inbox_item.visual_hash and inbox_item.visual_color_hash
                         else []

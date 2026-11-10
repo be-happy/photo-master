@@ -65,6 +65,8 @@ class WorkerTaskInfo(BaseModel):
     active_library_jobs_queued: int | None
     active_inbox_catalog_photos_checked: int | None
     active_inbox_catalog_photos_total: int | None
+    active_inbox_visual_candidates_checked: int | None
+    active_inbox_visual_candidates_total: int | None
     active_inbox_items_checked: int | None
     active_inbox_exact_matches: int | None
     active_inbox_possible_matches: int | None

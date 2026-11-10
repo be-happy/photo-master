@@ -3301,6 +3301,43 @@ def test_visual_candidate_lookup_uses_buckets_and_preserves_unindexed_rows(
     assert metrics["visual_fingerprint_rows"] == 0
 
 
+def test_visual_candidate_lookup_reports_batched_scoring_progress(
+    tmp_path: Path,
+) -> None:
+    class Rows:
+        def all(self):
+            return [
+                (
+                    uuid4(),
+                    f"/photos/{index}.jpg",
+                    ":".join(["ffffffffffffffff"] * 8),
+                    "ff" * 24,
+                    None,
+                )
+                for index in range(1001)
+            ]
+
+    class CandidateDatabase:
+        def get(self, model, key):
+            return AppSetting(key=key, value="3")
+
+        def execute(self, _statement):
+            return Rows()
+
+    progress = []
+    candidates = tasks._visual_candidates(
+        CandidateDatabase(),
+        ":".join(["0000000000000000"] * 8),
+        "ff" * 24,
+        [],
+        tmp_path / "query.jpg",
+        progress_callback=lambda checked, total: progress.append((checked, total)),
+    )
+
+    assert candidates == []
+    assert progress == [(0, 1001), (1000, 1001), (1001, 1001)]
+
+
 def test_visual_candidate_lookup_scans_fingerprints_during_bucket_rebuild(
     tmp_path: Path,
 ) -> None:

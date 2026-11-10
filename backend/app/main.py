@@ -2907,6 +2907,12 @@ def worker_state() -> WorkerState:
                     active_inbox_catalog_photos_total=active_count(
                         "inbox_catalog_photos_total"
                     ),
+                    active_inbox_visual_candidates_checked=active_count(
+                        "inbox_visual_candidates_checked"
+                    ),
+                    active_inbox_visual_candidates_total=active_count(
+                        "inbox_visual_candidates_total"
+                    ),
                     active_inbox_items_checked=active_count("inbox_items_checked"),
                     active_inbox_exact_matches=active_count("inbox_exact_matches"),
                     active_inbox_possible_matches=active_count(

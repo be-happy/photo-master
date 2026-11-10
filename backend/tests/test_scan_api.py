@@ -2231,6 +2231,8 @@ def test_worker_activity_reports_concurrent_tasks(test_client, monkeypatch) -> N
             "current_path": "/inbox/in-progress.jpg",
             "inbox_catalog_photos_checked": "125",
             "inbox_catalog_photos_total": "900",
+            "inbox_visual_candidates_checked": "250",
+            "inbox_visual_candidates_total": "1000",
             "inbox_items_checked": "36",
             "inbox_exact_matches": "12",
             "inbox_possible_matches": "7",
@@ -2271,6 +2273,8 @@ def test_worker_activity_reports_concurrent_tasks(test_client, monkeypatch) -> N
     assert inbox_task["active_photo_path"] == "/inbox/in-progress.jpg"
     assert inbox_task["active_inbox_catalog_photos_checked"] == 125
     assert inbox_task["active_inbox_catalog_photos_total"] == 900
+    assert inbox_task["active_inbox_visual_candidates_checked"] == 250
+    assert inbox_task["active_inbox_visual_candidates_total"] == 1000
     assert inbox_task["active_inbox_items_checked"] == 36
     assert inbox_task["active_inbox_exact_matches"] == 12
     assert inbox_task["active_inbox_possible_matches"] == 7
