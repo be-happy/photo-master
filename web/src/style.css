@@ -262,7 +262,7 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
 .comparison-details dd.comparison-metadata-missing { color: var(--muted); font-style: italic; }
 .comparison-details-path { grid-column: 1 / -1; min-width: 0; }
 .video-metadata { margin-top: 12px; color: var(--accent) !important; font-size: 11px !important; }
-.video-storyboard { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; margin-top: 0; }
+.video-storyboard { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; margin-top: 10px; }
 .video-storyboard img { width: 100%; height: auto; aspect-ratio: 16 / 9; object-fit: cover; background: #11120f; }
 .activity-workspace, .report-workspace { display: grid; gap: 15px; }
 .activity-summary { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; margin-bottom: 18px; }
