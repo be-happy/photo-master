@@ -464,6 +464,13 @@ This document tracks completed and planned work. Checked items are complete. See
   - Make decode failures and unavailable codecs visible as processing issues without deleting catalog records or changing originals. Preserve pause/resume and durable task progress; prevent long video tasks from consuming photo-worker capacity.
   - Test supported-extension classification, metadata and frame extraction, corrupt/unreadable inputs, exact duplicate behavior, dedicated-queue routing and pause/retry behavior, Inbox handling, and read-only preservation of originals. Update README and run focused backend tests, web tests, and the production build.
   - Validation: full backend suite, web tests and production build, Compose configuration, and the dedicated video-worker image build pass. An FFmpeg end-to-end decode generated a three-frame storyboard successfully; Library Source treats visual fingerprints as not applicable to video files.
+- [x] Show Inbox scan and per-file work in Activity history:
+  - Rename “Recent Library scans” to “Recent scans” and combine recent Library and Inbox scans in creation-time order, clearly labeling each type and showing its relevant status, progress, and errors.
+  - Keep Library photo-processing history distinct. Add separate recent Inbox processing and Inbox matching histories, including matching retries, with Inbox-relative file path, task status, recorded time, and errors.
+  - Use durable per-file task records for these histories; show task status, not per-file exact/possible/unmatched outcomes. Keep aggregate match counts in scan summaries.
+  - Keep scan history to the 20 most recent combined scans and per-file histories to 50 entries each; preserve existing Activity refresh behavior. Do not change Inbox scan or matching behavior.
+  - Test combined scan ordering and bounds, separate analysis/matching histories, retries, queued/processing/completed/failed states, and errors. Update README and run focused backend tests, web tests, and the production web build.
+  - Validation: all 122 tests in `test_scan_api.py` and `test_inbox.py` pass, all 22 web tests pass, and the production web build succeeds.
 - [ ] Refine scan progress, search and preview details, error reporting, and responsive layout based on use.
 
 ## Before regular use

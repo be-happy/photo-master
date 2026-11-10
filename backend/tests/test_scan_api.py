@@ -821,6 +821,33 @@ def test_stale_library_scan_is_reported_and_can_be_recovered(
         assert "marked interrupted" in interrupted.error
 
 
+def test_recent_inbox_scans_are_returned_newest_first_and_bounded(test_client) -> None:
+    client, test_session = test_client
+    with test_session() as db:
+        scans = [
+            InboxScan(
+                status="completed",
+                total_items=index,
+                exact_matches=index,
+                created_at=datetime(2026, 1, 1, tzinfo=timezone.utc)
+                + timedelta(minutes=index),
+            )
+            for index in range(21)
+        ]
+        db.add_all(scans)
+        db.commit()
+        scan_ids = [str(scan.id) for scan in reversed(scans)]
+
+    response = client.get("/api/inbox/scans")
+
+    assert response.status_code == 200
+    results = response.json()
+    assert len(results) == 20
+    assert [scan["id"] for scan in results] == scan_ids[:20]
+    assert results[0]["total_items"] == 20
+    assert results[0]["exact_matches"] == 20
+
+
 def test_scan_with_old_queue_marker_can_be_recovered(test_client, monkeypatch) -> None:
     client, test_session = test_client
 
@@ -1923,6 +1950,8 @@ def test_worker_activity_includes_worker_heartbeat_and_recent_errors(test_client
     inbox_queued_item_id = uuid4()
     inbox_stale_item_id = uuid4()
     inbox_match_retry_item_id = uuid4()
+    inbox_failed_item_id = uuid4()
+    inbox_completed_match_item_id = uuid4()
 
     class FakeRedis:
         def get(self, key):
@@ -2072,6 +2101,25 @@ def test_worker_activity_includes_worker_heartbeat_and_recent_errors(test_client
                     file_path="/inbox/no-longer-processing.jpg",
                     status="queued",
                 ),
+                ScanItem(
+                    id=inbox_failed_item_id,
+                    scan_type="inbox",
+                    scan_id=completed_inbox_scan.id,
+                    item_kind="file",
+                    relative_path="failed.jpg",
+                    file_path="/inbox/failed.jpg",
+                    status="failed",
+                    error="Could not read image",
+                ),
+                ScanItem(
+                    id=inbox_completed_match_item_id,
+                    scan_type="inbox",
+                    scan_id=completed_inbox_scan.id,
+                    item_kind="match",
+                    relative_path="completed-match.jpg",
+                    file_path="/inbox/completed-match.jpg",
+                    status="complete",
+                ),
             ]
         )
         job = PhotoJob(
@@ -2139,6 +2187,36 @@ def test_worker_activity_includes_worker_heartbeat_and_recent_errors(test_client
         item for item in result["recent_jobs"] if item["photo_id"] == str(photo_id)
     )
     assert recent_photo_job["error"] == "image file is truncated"
+    recent_processing_ids = {
+        item["id"] for item in result["recent_inbox_processing"]
+    }
+    assert str(inbox_processing_item_id) in recent_processing_ids
+    assert str(inbox_queued_item_id) in recent_processing_ids
+    assert all(
+        item["item_kind"] == "file" for item in result["recent_inbox_processing"]
+    )
+    failed_inbox_task = next(
+        item
+        for item in result["recent_inbox_processing"]
+        if item["id"] == str(inbox_failed_item_id)
+    )
+    assert failed_inbox_task["status"] == "failed"
+    assert failed_inbox_task["error"] == "Could not read image"
+    recent_matching_ids = {
+        item["id"] for item in result["recent_inbox_matching"]
+    }
+    assert str(inbox_match_item_id) in recent_matching_ids
+    assert str(inbox_match_retry_item_id) in recent_matching_ids
+    assert all(
+        item["item_kind"] in {"match", "match_retry"}
+        for item in result["recent_inbox_matching"]
+    )
+    completed_match_task = next(
+        item
+        for item in result["recent_inbox_matching"]
+        if item["id"] == str(inbox_completed_match_item_id)
+    )
+    assert completed_match_task["status"] == "complete"
     photo_response = client.get("/api/photos")
     assert photo_response.json()[0]["processing_error"] == "image file is truncated"
 

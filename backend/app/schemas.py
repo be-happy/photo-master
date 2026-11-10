@@ -91,6 +91,16 @@ class RecentJob(BaseModel):
     created_at: datetime
 
 
+class RecentInboxTask(BaseModel):
+    id: UUID
+    scan_id: UUID
+    item_kind: Literal["file", "match", "match_retry"]
+    relative_path: str
+    status: str
+    error: str | None
+    created_at: datetime
+
+
 class WorkerState(BaseModel):
     paused: bool
     pending_jobs: int
@@ -106,6 +116,8 @@ class WorkerState(BaseModel):
     orphaned_processing_jobs: int = 0
     workers: list[WorkerInfo]
     recent_jobs: list[RecentJob]
+    recent_inbox_processing: list[RecentInboxTask]
+    recent_inbox_matching: list[RecentInboxTask]
 
 
 class WorkerQueueInfo(BaseModel):

@@ -1886,6 +1886,7 @@ def test_unmatched_inbox_item_can_retry_matching_against_updated_library_index(
     file_path.write_bytes(b"saved inbox analysis")
     file_stat = file_path.stat()
     sha256 = "a" * 64
+    retry_created_at = datetime(2000, 1, 1)
 
     with test_session() as db:
         source = Source(root_path=str(photo_root))
@@ -1930,11 +1931,26 @@ def test_unmatched_inbox_item_can_retry_matching_against_updated_library_index(
                     file_path=str(file_path),
                     status="complete",
                 ),
+                ScanItem(
+                    scan_type="inbox",
+                    scan_id=scan.id,
+                    item_kind="match_retry",
+                    relative_path="new-match.jpg",
+                    file_path=str(file_path),
+                    status="complete",
+                    created_at=retry_created_at,
+                ),
             ]
         )
         db.commit()
         scan_id = scan.id
         photo_id = photo.id
+        retry_task_id = db.scalar(
+            select(ScanItem.id).where(
+                ScanItem.scan_id == scan.id,
+                ScanItem.item_kind == "match_retry",
+            )
+        )
         inbox_item_id = db.scalar(
             select(InboxItem.id).where(InboxItem.relative_path == "new-match.jpg")
         )
@@ -1955,6 +1971,7 @@ def test_unmatched_inbox_item_can_retry_matching_against_updated_library_index(
         scan = db.get(InboxScan, scan_id)
         assert scan.items_total == 2
         assert scan.items_finished == 2
+        assert db.get(ScanItem, retry_task_id).created_at > retry_created_at
 
     duplicate_response = client.post(f"/api/inbox/items/{inbox_item_id}/retry-match")
     assert duplicate_response.status_code == 409

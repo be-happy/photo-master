@@ -82,6 +82,7 @@ from app.schemas import (
     PreviewIssueReport,
     PreviewRetryResult,
     RecentJob,
+    RecentInboxTask,
     ReportBucket,
     ScanResult,
     TrashInventory,
@@ -1977,6 +1978,22 @@ def recover_inbox_scan(scan_id: UUID) -> InboxScanResult:
         return _inbox_scan_result(db, replacement)
 
 
+@app.get("/api/inbox/scans", response_model=list[InboxScanResult])
+def list_inbox_scans() -> list[InboxScanResult]:
+    try:
+        with SessionLocal() as db:
+            scans = db.scalars(
+                select(InboxScan)
+                .order_by(InboxScan.created_at.desc())
+                .limit(20)
+            ).all()
+            return [_inbox_scan_result(db, scan) for scan in scans]
+    except Exception as error:
+        raise HTTPException(
+            status_code=503, detail=f"Could not inspect Inbox scans: {error}"
+        ) from error
+
+
 @app.get("/api/inbox", response_model=InboxResult)
 def inbox_items(
     limit: int = Query(default=200, ge=1, le=500),
@@ -2172,6 +2189,7 @@ def _prepare_inbox_match_retry(db, item: InboxItem) -> ScanItem:
         )
     else:
         scan_item.file_path = str(path)
+        scan_item.created_at = utc_now()
 
     scan = db.scalar(
         select(InboxScan).where(InboxScan.id == item.scan_id).with_for_update()
@@ -2647,6 +2665,30 @@ def worker_state() -> WorkerState:
             )
             for job, file_path in recent_rows
         ]
+        recent_inbox_processing = [
+            RecentInboxTask.model_validate(item, from_attributes=True)
+            for item in db.scalars(
+                select(ScanItem)
+                .where(
+                    ScanItem.scan_type == "inbox",
+                    ScanItem.item_kind == "file",
+                )
+                .order_by(ScanItem.created_at.desc())
+                .limit(50)
+            ).all()
+        ]
+        recent_inbox_matching = [
+            RecentInboxTask.model_validate(item, from_attributes=True)
+            for item in db.scalars(
+                select(ScanItem)
+                .where(
+                    ScanItem.scan_type == "inbox",
+                    ScanItem.item_kind.in_(("match", "match_retry")),
+                )
+                .order_by(ScanItem.created_at.desc())
+                .limit(50)
+            ).all()
+        ]
         active_library_scans = set(
             db.scalars(
                 select(Scan.id).where(Scan.status.in_(("queued", "scanning")))
@@ -2942,6 +2984,8 @@ def worker_state() -> WorkerState:
         orphaned_processing_jobs=max((processing or 0) - active_processing_jobs, 0),
         workers=workers,
         recent_jobs=recent_jobs,
+        recent_inbox_processing=recent_inbox_processing,
+        recent_inbox_matching=recent_inbox_matching,
     )
 
 

@@ -1,4 +1,5 @@
 import { FormEvent, Fragment, useCallback, useEffect, useRef, useState } from "react";
+import { combineActivityScans } from "./activity";
 import { buildCameraReportTree, type CameraReportNode } from "./cameraReport";
 import {
   defaultSourceStatusFilters,
@@ -69,6 +70,28 @@ type Scan = {
   message: string | null;
 };
 
+type InboxScan = {
+  id: string;
+  status: string;
+  created_at: string;
+  total_items: number;
+  exact_matches: number;
+  possible_matches: number;
+  unmatched: number;
+  damaged: number;
+  matching_items: number;
+  catalog_photos_total: number;
+  catalog_photos_finished: number;
+  items_total: number;
+  items_finished: number;
+  items_failed: number;
+  error: string | null;
+  task_state: string | null;
+  active_stage: string | null;
+  current_path: string | null;
+  recovery_available: boolean;
+};
+
 type WorkerState = {
   paused: boolean;
   pending_jobs: number;
@@ -118,6 +141,18 @@ type WorkerState = {
     error: string | null;
     created_at: string;
   }[];
+  recent_inbox_processing: RecentInboxTask[];
+  recent_inbox_matching: RecentInboxTask[];
+};
+
+type RecentInboxTask = {
+  id: string;
+  scan_id: string;
+  item_kind: "file" | "match" | "match_retry";
+  relative_path: string;
+  status: string;
+  error: string | null;
+  created_at: string;
 };
 
 type WorkerQueueInventory = {
@@ -447,27 +482,7 @@ type InboxReviewSession = {
 };
 
 type InboxState = {
-  scan: {
-    id: string;
-    status: string;
-    created_at: string;
-    total_items: number;
-    exact_matches: number;
-    possible_matches: number;
-    unmatched: number;
-    damaged: number;
-    matching_items: number;
-    catalog_photos_total: number;
-    catalog_photos_finished: number;
-    items_total: number;
-    items_finished: number;
-    items_failed: number;
-    error: string | null;
-    task_state: string | null;
-    active_stage: string | null;
-    current_path: string | null;
-    recovery_available: boolean;
-  } | null;
+  scan: InboxScan | null;
   items: InboxItem[];
 };
 
@@ -979,6 +994,7 @@ function App() {
     "library" | "source" | "inbox" | "trash" | "activity" | "report" | "preview-issues"
   >("library");
   const [scans, setScans] = useState<Scan[]>([]);
+  const [inboxScans, setInboxScans] = useState<InboxScan[]>([]);
   const folderScansAwaitingCountRefresh = useRef(new Set<string>());
   const [workers, setWorkers] = useState<WorkerState>({
     paused: false,
@@ -995,6 +1011,8 @@ function App() {
     orphaned_processing_jobs: 0,
     workers: [],
     recent_jobs: [],
+    recent_inbox_processing: [],
+    recent_inbox_matching: [],
   });
   const [queueInventory, setQueueInventory] = useState<WorkerQueueInventory>({
     paused: false,
@@ -1082,6 +1100,7 @@ function App() {
       ? inboxStatusCount(inbox.scan, inboxFilterStatus)
       : inbox.scan.total_items
     : 0;
+  const recentScans = combineActivityScans(scans, inboxScans);
 
   const refresh = useCallback(async (
     loadPhotos = true,
@@ -1099,9 +1118,11 @@ function App() {
       if (checkTrashFiles) trashParams.set("check_files", "true");
       if (inboxFilterStatus) inboxParams.set("status", inboxFilterStatus);
       const scanRequest = api<Scan[]>("/scans");
+      const inboxScanRequest = api<InboxScan[]>("/inbox/scans");
       const workerRequest = api<WorkerState>("/workers");
       const queueRequest = api<WorkerQueueInventory>("/queues");
       void scanRequest.then(setScans).catch(() => undefined);
+      void inboxScanRequest.then(setInboxScans).catch(() => undefined);
       void workerRequest.then(setWorkers).catch(() => undefined);
       void queueRequest.then(setQueueInventory).catch(() => undefined);
       const [
@@ -1109,6 +1130,7 @@ function App() {
         inboxResult,
         trashResult,
         scanResult,
+        inboxScanResult,
         workerResult,
         libraryResult,
         queueResult,
@@ -1119,6 +1141,7 @@ function App() {
         api<InboxState>(`/inbox?${inboxParams.toString()}`),
         api<TrashInventory>(`/trash?${trashParams.toString()}`),
         scanRequest,
+        inboxScanRequest,
         workerRequest,
         api<LibraryState>("/library"),
         queueRequest,
@@ -1163,7 +1186,8 @@ function App() {
         setTrash(trashResult.items);
       }
       setScans(scanResult);
-      setWorkers(workerResult);
+        setInboxScans(inboxScanResult);
+        setWorkers(workerResult);
       setLibrary(libraryResult);
       setQueueInventory(queueResult);
       setNotice("");
@@ -1741,8 +1765,7 @@ function App() {
     }
   }
 
-  async function recoverInboxScan() {
-    const scan = inbox.scan;
+  async function recoverInboxScan(scan: InboxScan | null = inbox.scan) {
     if (!scan?.recovery_available || busy) return;
     const confirmed = window.confirm(
       "This Inbox scan has no active worker task. Mark it interrupted and start a replacement scan?",
@@ -2463,7 +2486,7 @@ function App() {
                   : activeView === "source"
                     ? "Browse the configured source and inspect saved catalog details."
                 : activeView === "activity"
-                  ? "Worker health and photo processing details."
+                  ? "Worker health, queue state, and recent scan and processing activity."
                   : activeView === "preview-issues"
                     ? "Review failed or incomplete previews and retry eligible originals."
                   : "Explore catalog size and metadata at a glance."}
@@ -2529,7 +2552,7 @@ function App() {
           <div className="catalog-header">
             <div>
               <h2>Activity & workers</h2>
-              <p>Worker heartbeats, active work, queue and recent photo-processing outcomes.</p>
+              <p>Worker heartbeats, active work, queues, and recent scan and processing activity.</p>
             </div>
             <div className="activity-header-actions">
               <button
@@ -2762,59 +2785,119 @@ function App() {
           </section>
           <div className="activity-recent-grid">
             <section className="activity-card activity-compact-panel">
-              <h3>Recent Library scans</h3>
-              <p>Folder scans appear here as soon as they are queued, including scans waiting for traversal.</p>
-              {scans.length === 0 ? (
-                <p className="muted-panel">No Library scans have been recorded yet.</p>
+              <h3>Recent scans</h3>
+              <p>Library and Inbox scans appear here in the order they were started.</p>
+              {recentScans.length === 0 ? (
+                <p className="muted-panel">No scans have been recorded yet.</p>
               ) : (
                 <div className="scan-activity-list">
-                  {scans.map((scan) => (
-                    <article
-                      className={`scan-activity-row ${scan.status === "failed" ? "failed" : ""}`}
-                      key={scan.id}
-                    >
-                      <div className="scan-activity-heading">
-                        <strong>{scan.scope_path || "Library root"}</strong>
-                        <span className={`job-status ${scan.status}`}>
-                          {scan.status.replaceAll("_", " ")}
-                        </span>
-                        <time>{new Date(scan.created_at).toLocaleString()}</time>
-                      </div>
-                      <p>
-                        {scan.task_state === "queued"
-                          ? "Queued for traversal; waiting for a worker or earlier scan."
-                          : scan.active_stage ?? (
-                            scan.status === "queued" || scan.status === "scanning"
-                              ? "Waiting for scan progress."
-                              : "Scan finished."
-                          )}
-                      </p>
-                      <p>
-                        {scan.items_finished.toLocaleString()}/{scan.items_total.toLocaleString()} file items ·{" "}
-                        {scan.jobs_finished.toLocaleString()}/{scan.jobs_total.toLocaleString()} photo jobs ·{" "}
-                        {scan.discovered_files.toLocaleString()} files discovered
-                      </p>
-                      {scan.current_path && <code>{scan.current_path}</code>}
-                      {scan.warning && <p>{scan.warning}</p>}
-                      {scan.status === "confirm_empty" ? (
-                        <p className="scan-activity-error">
-                          This older empty scan is treated as unavailable; catalog entries were left unchanged.
-                        </p>
-                      ) : (
-                        scan.error && <p className="scan-activity-error">{scan.error}</p>
-                      )}
-                      {scan.recovery_available && (
-                        <button
-                          className="button quiet"
-                          type="button"
-                          disabled={busy}
-                          onClick={() => void recoverScan(scan.id)}
+                  {recentScans.map((entry) => {
+                    if (entry.kind === "library") {
+                      const scan = entry.scan;
+                      return (
+                        <article
+                          className={`scan-activity-row ${scan.status === "failed" ? "failed" : ""}`}
+                          key={`library-${scan.id}`}
                         >
-                          Restart interrupted scan
-                        </button>
-                      )}
-                    </article>
-                  ))}
+                          <div className="scan-activity-heading">
+                            <strong>Library · {scan.scope_path || "root"}</strong>
+                            <span className={`job-status ${scan.status}`}>
+                              {scan.status.replaceAll("_", " ")}
+                            </span>
+                            <time>{new Date(scan.created_at).toLocaleString()}</time>
+                          </div>
+                          <p>
+                            {scan.task_state === "queued"
+                              ? "Queued for traversal; waiting for a worker or earlier scan."
+                              : scan.active_stage ?? (
+                                scan.status === "queued" || scan.status === "scanning"
+                                  ? "Waiting for scan progress."
+                                  : "Scan finished."
+                              )}
+                          </p>
+                          <p>
+                            {scan.items_finished.toLocaleString()}/{scan.items_total.toLocaleString()} file items ·{" "}
+                            {scan.jobs_finished.toLocaleString()}/{scan.jobs_total.toLocaleString()} photo jobs ·{" "}
+                            {scan.discovered_files.toLocaleString()} files discovered
+                          </p>
+                          {scan.current_path && <code>{scan.current_path}</code>}
+                          {scan.warning && <p>{scan.warning}</p>}
+                          {scan.status === "confirm_empty" ? (
+                            <p className="scan-activity-error">
+                              This older empty scan is treated as unavailable; catalog entries were left unchanged.
+                            </p>
+                          ) : (
+                            scan.error && <p className="scan-activity-error">{scan.error}</p>
+                          )}
+                          {scan.recovery_available && (
+                            <button
+                              className="button quiet"
+                              type="button"
+                              disabled={busy}
+                              onClick={() => void recoverScan(scan.id)}
+                            >
+                              Restart interrupted scan
+                            </button>
+                          )}
+                        </article>
+                      );
+                    }
+
+                    const scan = entry.scan;
+                    return (
+                      <article
+                        className={`scan-activity-row ${scan.status === "failed" ? "failed" : ""}`}
+                        key={`inbox-${scan.id}`}
+                      >
+                        <div className="scan-activity-heading">
+                          <strong>Inbox</strong>
+                          <span className={`job-status ${scan.status}`}>
+                            {scan.status.replaceAll("_", " ")}
+                          </span>
+                          <time>{new Date(scan.created_at).toLocaleString()}</time>
+                        </div>
+                        <p>
+                          {scan.task_state === "queued"
+                            ? "Queued for Inbox traversal."
+                            : scan.active_stage ?? (
+                              scan.status === "queued" || scan.status === "scanning"
+                                ? "Waiting for scan progress."
+                                : "Scan finished."
+                            )}
+                        </p>
+                        <p>
+                          {scan.catalog_photos_finished.toLocaleString()}/
+                          {scan.catalog_photos_total.toLocaleString()} images analyzed ·{" "}
+                          {scan.items_finished.toLocaleString()}/{scan.items_total.toLocaleString()} analysis/matching tasks ·{" "}
+                          {scan.items_failed.toLocaleString()} task failures
+                        </p>
+                        {(scan.status === "completed" ||
+                          (scan.status === "failed" &&
+                            scan.items_total > 0 &&
+                            scan.items_finished >= scan.items_total)) && (
+                          <p>
+                            {scan.total_items.toLocaleString()} images ·{" "}
+                            {scan.exact_matches.toLocaleString()} exact ·{" "}
+                            {scan.possible_matches.toLocaleString()} possible ·{" "}
+                            {scan.unmatched.toLocaleString()} unmatched ·{" "}
+                            {scan.damaged.toLocaleString()} damaged
+                          </p>
+                        )}
+                        {scan.current_path && <code>{scan.current_path}</code>}
+                        {scan.error && <p className="scan-activity-error">{scan.error}</p>}
+                        {scan.recovery_available && (
+                          <button
+                            className="button quiet"
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void recoverInboxScan(scan)}
+                          >
+                            Restart interrupted scan
+                          </button>
+                        )}
+                      </article>
+                    );
+                  })}
                 </div>
               )}
             </section>
@@ -2832,6 +2915,49 @@ function App() {
                       </div>
                       <code>{job.file_path}</code>
                       {job.error && <p>{job.error}</p>}
+                    </article>
+                  ))}
+                </div>
+              )}
+            </section>
+            <section className="activity-card activity-compact-panel">
+              <h3>Recent Inbox processing</h3>
+              {workers.recent_inbox_processing.length === 0 ? (
+                <p className="muted-panel">No Inbox processing tasks have been recorded yet.</p>
+              ) : (
+                <div className="job-list">
+                  {workers.recent_inbox_processing.map((task) => (
+                    <article className={`job-row ${task.status === "failed" ? "job-failed" : ""}`} key={task.id}>
+                      <div className="job-heading">
+                        <span className={`job-status ${task.status}`}>
+                          {task.status.replaceAll("_", " ")}
+                        </span>
+                        <time>{new Date(task.created_at).toLocaleString()}</time>
+                      </div>
+                      <code>{task.relative_path}</code>
+                      {task.error && <p>{task.error}</p>}
+                    </article>
+                  ))}
+                </div>
+              )}
+            </section>
+            <section className="activity-card activity-compact-panel">
+              <h3>Recent Inbox matching</h3>
+              {workers.recent_inbox_matching.length === 0 ? (
+                <p className="muted-panel">No Inbox matching tasks have been recorded yet.</p>
+              ) : (
+                <div className="job-list">
+                  {workers.recent_inbox_matching.map((task) => (
+                    <article className={`job-row ${task.status === "failed" ? "job-failed" : ""}`} key={task.id}>
+                      <div className="job-heading">
+                        <span className={`job-status ${task.status}`}>
+                          {task.item_kind === "match_retry" ? "retry · " : ""}
+                          {task.status.replaceAll("_", " ")}
+                        </span>
+                        <time>{new Date(task.created_at).toLocaleString()}</time>
+                      </div>
+                      <code>{task.relative_path}</code>
+                      {task.error && <p>{task.error}</p>}
                     </article>
                   ))}
                 </div>
