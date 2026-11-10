@@ -2919,6 +2919,8 @@ def process_inbox_item(self, item_id: str, scan_id_text: str) -> None:
                         "lens_model",
                         "width",
                         "height",
+                        "latitude",
+                        "longitude",
                     ):
                         setattr(inbox_item, key, None)
                 db.commit()

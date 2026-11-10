@@ -1,6 +1,7 @@
 from sqlalchemy import create_engine, inspect, text
 
 from app.db import (
+    ensure_inbox_location_metadata_columns,
     ensure_video_metadata_columns,
     ensure_video_storyboard_fingerprint_columns,
 )
@@ -44,6 +45,28 @@ def test_video_metadata_migration_preserves_existing_rows_and_is_idempotent() ->
                     "video_frame_count FROM inbox_items"
                 )
             ).one() == (11, 0, None, None, 0)
+    finally:
+        engine.dispose()
+
+
+def test_inbox_location_metadata_migration_is_idempotent() -> None:
+    engine = create_engine("sqlite://")
+    try:
+        with engine.begin() as connection:
+            connection.execute(text("CREATE TABLE inbox_items (id INTEGER PRIMARY KEY)"))
+            connection.execute(text("INSERT INTO inbox_items (id) VALUES (11)"))
+
+        ensure_inbox_location_metadata_columns(engine)
+        ensure_inbox_location_metadata_columns(engine)
+
+        columns = {
+            column["name"] for column in inspect(engine).get_columns("inbox_items")
+        }
+        assert columns == {"id", "latitude", "longitude"}
+        with engine.connect() as connection:
+            assert connection.execute(
+                text("SELECT id, latitude, longitude FROM inbox_items")
+            ).one() == (11, None, None)
     finally:
         engine.dispose()
 

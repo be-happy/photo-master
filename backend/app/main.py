@@ -2081,6 +2081,8 @@ def inbox_items(
                     lens_model=item.lens_model,
                     width=item.width,
                     height=item.height,
+                    latitude=item.latitude,
+                    longitude=item.longitude,
                     matches=matches_by_item.get(item.id, []),
                     visual_matches=visual_matches_by_item.get(item.id, []),
                 )

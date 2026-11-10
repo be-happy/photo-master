@@ -258,6 +258,7 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
 .comparison-details > div { min-width: 0; }
 .comparison-details dt { margin-bottom: 2px; color: var(--muted); }
 .comparison-details dd { margin: 0; color: #d1d4c9; line-height: 1.45; overflow-wrap: anywhere; }
+.comparison-details dd.comparison-metadata-missing { color: var(--muted); font-style: italic; }
 .comparison-details-path { grid-column: 1 / -1; }
 .video-metadata { margin-top: 12px; color: var(--accent) !important; font-size: 11px !important; }
 .video-storyboard { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; margin-top: 7px; }

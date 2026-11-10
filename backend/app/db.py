@@ -38,6 +38,7 @@ def init_db() -> None:
     ensure_scan_pipeline_columns(engine)
     ensure_scan_scope_column(engine)
     ensure_video_metadata_columns(engine)
+    ensure_inbox_location_metadata_columns(engine)
     ensure_video_storyboard_fingerprint_columns(engine)
     ensure_visual_bucket_index(engine)
 
@@ -340,6 +341,19 @@ def ensure_video_metadata_columns(bind: Engine) -> None:
                             f"{column_name} {column_type}"
                         )
                     )
+
+
+def ensure_inbox_location_metadata_columns(bind: Engine) -> None:
+    columns = {column["name"] for column in inspect(bind).get_columns("inbox_items")}
+    for column_name in ("latitude", "longitude"):
+        if column_name not in columns:
+            with bind.begin() as connection:
+                connection.execute(
+                    text(
+                        f"ALTER TABLE inbox_items ADD COLUMN "
+                        f"{column_name} FLOAT"
+                    )
+                )
 
 
 def ensure_video_storyboard_fingerprint_columns(bind: Engine) -> None:

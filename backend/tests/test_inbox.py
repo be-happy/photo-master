@@ -183,7 +183,13 @@ def test_inbox_scan_classifies_exact_unmatched_and_damaged_files(
         if path.suffix.lower() == ".cr2":
             create_thumbnail(original, destination)
             return extract_metadata(original), *visual_analysis_fingerprints(original)
-        return analyze_regular_photo(path, destination)
+        metadata, visual_hash, color_hash, region_hashes = analyze_regular_photo(
+            path, destination
+        )
+        if path.name == "copy.jpg":
+            metadata["latitude"] = 43.6532
+            metadata["longitude"] = -79.3832
+        return metadata, visual_hash, color_hash, region_hashes
 
     monkeypatch.setattr(tasks, "analyze_photo", analyze_with_mock_cr2)
     with Image.open(original) as source:
@@ -384,6 +390,8 @@ def test_inbox_scan_classifies_exact_unmatched_and_damaged_files(
     assert result["copy.jpg"]["captured_at"] == "2021-06-07T08:09:00"
     assert result["copy.jpg"]["camera_make"] == "Inbox Camera"
     assert result["copy.jpg"]["lens_model"] == "Inbox Lens"
+    assert result["copy.jpg"]["latitude"] == 43.6532
+    assert result["copy.jpg"]["longitude"] == -79.3832
     assert result["copy.jpg"]["file_size"] == inbox_copy.stat().st_size
     assert result["copy.jpg"]["matches"][0]["captured_at"] == "2020-02-03T04:05:00"
     assert result["copy.jpg"]["matches"][0]["file_size"] == original.stat().st_size

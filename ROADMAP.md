@@ -37,6 +37,13 @@ This document tracks completed and planned work. Checked items are complete. See
 
 ## Near term
 
+- [x] Show available metadata explicitly in Inbox comparisons:
+  - Present incoming-item and Library-candidate metadata with consistent labels, including capture date, camera make/model, lens, dimensions, GPS coordinates, file size, and path.
+  - Show “Not available” for absent metadata rather than hiding fields, so differences and gaps are visible side by side.
+  - For videos, include duration and codec where available; preserve the existing storyboard previews and match labels.
+  - Ensure the Inbox comparison API supplies GPS coordinates for incoming items, and cover API serialization and UI rendering for present/missing fields, photos, and videos.
+  - Update README and run focused backend tests, web tests, and the production web build.
+  - Validation: all 86 Inbox and schema-migration backend tests pass, all 20 web tests pass, and the production web build succeeds.
 - [x] Add TIFF still-image support:
   - Recognize `.tif` and `.tiff` in the centralized supported-image extension set for both Library and Inbox scans.
   - Treat each TIFF file as one catalog photo. For multi-page TIFFs, use only the first page for dimensions, metadata, preview, and visual fingerprints; keep exact hashes over the complete original file.

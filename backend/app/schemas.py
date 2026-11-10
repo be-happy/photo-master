@@ -346,6 +346,8 @@ class InboxItemResult(BaseModel):
     lens_model: str | None
     width: int | None
     height: int | None
+    latitude: float | None = None
+    longitude: float | None = None
     matches: list[PhotoResult]
     visual_matches: list[VisualMatchResult]
 

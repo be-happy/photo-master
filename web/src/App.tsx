@@ -15,6 +15,7 @@ import {
 } from "./sourceInventoryCache";
 import { takeCompletedFolderScanCountScopes } from "./sourceScanCounts";
 import { updateInboxItem } from "./inboxRetry";
+import { comparisonMetadataEntries } from "./comparisonMetadata";
 import {
   addNotification,
   markNotificationsRead,
@@ -412,6 +413,8 @@ type InboxItem = {
   lens_model: string | null;
   width: number | null;
   height: number | null;
+  latitude: number | null;
+  longitude: number | null;
   matches: Photo[];
   visual_matches: { photo: Photo; distance: number }[];
 };
@@ -423,6 +426,8 @@ type InboxPreviewDetailsProps = {
   lensModel: string | null;
   width: number | null;
   height: number | null;
+  latitude: number | null;
+  longitude: number | null;
   fileSize: number;
   path: string;
   isVideo: boolean;
@@ -598,6 +603,8 @@ function InboxPreviewDetails({
   lensModel,
   width,
   height,
+  latitude,
+  longitude,
   fileSize,
   path,
   isVideo,
@@ -606,42 +613,53 @@ function InboxPreviewDetails({
   videoFrameCount,
   storyboardEndpoint,
 }: InboxPreviewDetailsProps) {
-  const camera = [cameraMake, cameraModel].filter(Boolean).join(" ");
+  const metadata = comparisonMetadataEntries({
+    capturedAt,
+    cameraMake,
+    cameraModel,
+    lensModel,
+    width,
+    height,
+    latitude,
+    longitude,
+    fileSize: formatBytes(fileSize),
+    path,
+    isVideo,
+    videoDuration: videoDuration === null ? null : formatDuration(videoDuration),
+    videoCodec,
+  });
   return (
     <dl className="comparison-details">
-      {capturedAt && (
-        <div><dt>Captured</dt><dd>{new Date(capturedAt).toLocaleString()}</dd></div>
-      )}
-      {camera && <div><dt>Camera</dt><dd>{camera}</dd></div>}
-      {lensModel && <div><dt>Lens</dt><dd>{lensModel}</dd></div>}
-      {width !== null && height !== null && (
-        <div><dt>Dimensions</dt><dd>{width} × {height}</dd></div>
-      )}
+      {metadata.map(({ label, value }) => (
+        <div
+          className={label === "Path" ? "comparison-details-path" : undefined}
+          key={label}
+        >
+          <dt>{label}</dt>
+          <dd className={value === "Not available" ? "comparison-metadata-missing" : undefined}>
+            {value}
+          </dd>
+        </div>
+      ))}
       {isVideo && (
-        <>
-          <div><dt>Duration</dt><dd>{formatDuration(videoDuration)}</dd></div>
-          {videoCodec && <div><dt>Video codec</dt><dd>{videoCodec}</dd></div>}
-          {videoFrameCount > 0 && (
-            <div className="comparison-details-path">
-              <dt>Storyboard</dt>
-              <dd>
-                <div className="video-storyboard">
-                  {Array.from({ length: videoFrameCount }, (_, index) => (
-                    <img
-                      key={index}
-                      src={`${storyboardEndpoint}/${index}`}
-                      alt={`Video frame ${index + 1}`}
-                      loading="lazy"
-                    />
-                  ))}
-                </div>
-              </dd>
-            </div>
-          )}
-        </>
+        videoFrameCount > 0 && (
+          <div className="comparison-details-path">
+            <dt>Storyboard</dt>
+            <dd>
+              <div className="video-storyboard">
+                {Array.from({ length: videoFrameCount }, (_, index) => (
+                  <img
+                    key={index}
+                    src={`${storyboardEndpoint}/${index}`}
+                    alt={`Video frame ${index + 1}`}
+                    loading="lazy"
+                  />
+                ))}
+              </div>
+            </dd>
+          </div>
+        )
       )}
-      <div><dt>File size</dt><dd>{formatBytes(fileSize)}</dd></div>
-      <div className="comparison-details-path"><dt>Path</dt><dd>{path}</dd></div>
     </dl>
   );
 }
@@ -4467,6 +4485,8 @@ function App() {
                   lensModel={selectedInboxItem.lens_model}
                   width={selectedInboxItem.width}
                   height={selectedInboxItem.height}
+                  latitude={selectedInboxItem.latitude}
+                  longitude={selectedInboxItem.longitude}
                   fileSize={selectedInboxItem.file_size}
                   path={selectedInboxItem.relative_path}
                   isVideo={selectedInboxItem.is_video}
@@ -4487,6 +4507,8 @@ function App() {
                     lensModel={match.lens_model}
                     width={match.width}
                     height={match.height}
+                    latitude={match.latitude}
+                    longitude={match.longitude}
                     fileSize={match.file_size}
                     path={match.file_path}
                     isVideo={match.is_video}
@@ -4508,6 +4530,8 @@ function App() {
                     lensModel={photo.lens_model}
                     width={photo.width}
                     height={photo.height}
+                    latitude={photo.latitude}
+                    longitude={photo.longitude}
                     fileSize={photo.file_size}
                     path={photo.file_path}
                     isVideo={photo.is_video}
