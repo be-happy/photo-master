@@ -254,15 +254,15 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
 .comparison-grid figcaption { margin-bottom: 9px; color: var(--accent); font-size: 11px; font-weight: 600; }
 .comparison-grid img, .comparison-grid .comparison-unavailable { width: 100%; height: clamp(180px, 35vh, 380px); object-fit: contain; background: #11120f; }
 .comparison-grid figure p { margin: 9px 0 0; color: #b8baaf; font-size: 10px; line-height: 1.5; overflow-wrap: anywhere; }
-.comparison-details { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; margin: 11px 0 0; font-size: 10px; }
-.comparison-details > div { display: flex; min-width: 0; gap: 4px; }
-.comparison-details dt { flex: 0 0 auto; color: var(--muted); }
+.comparison-details { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 12px; margin: 11px 0 0; font-size: 10px; }
+.comparison-details > div { display: grid; grid-template-columns: 90px minmax(0, 1fr); align-items: baseline; min-width: 0; gap: 4px; }
+.comparison-details dt { color: var(--muted); }
 .comparison-details dt::after { content: ":"; }
 .comparison-details dd { margin: 0; color: #d1d4c9; line-height: 1.45; overflow-wrap: anywhere; }
 .comparison-details dd.comparison-metadata-missing { color: var(--muted); font-style: italic; }
-.comparison-details-path { min-width: 0; }
+.comparison-details-path { grid-column: 1 / -1; min-width: 0; }
 .video-metadata { margin-top: 12px; color: var(--accent) !important; font-size: 11px !important; }
-.video-storyboard { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; margin-top: 7px; }
+.video-storyboard { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; margin-top: 0; }
 .video-storyboard img { width: 100%; height: auto; aspect-ratio: 16 / 9; object-fit: cover; background: #11120f; }
 .activity-workspace, .report-workspace { display: grid; gap: 15px; }
 .activity-summary { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; margin-bottom: 18px; }
@@ -503,7 +503,7 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
   .catalog-header-actions .scan-state { align-items: flex-start; max-width: 100%; text-align: left; }
   .catalog-header-actions .inbox-scan-counts { justify-content: flex-start; }
   .comparison-details { grid-template-columns: minmax(0, 1fr); }
-  .comparison-details-path { grid-column: auto; }
+  .comparison-details-path { grid-column: 1 / -1; }
   .trash-action { align-items: stretch; flex-direction: column; }
   .trash-action-controls { justify-items: start; }
   .exclusions-panel { grid-template-columns: 1fr; gap: 15px; padding: 14px; }

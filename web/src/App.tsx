@@ -629,38 +629,33 @@ function InboxPreviewDetails({
     videoCodec,
   });
   return (
-    <dl className="comparison-details">
-      {metadata.map(({ label, value }) => (
-        <div
-          className={label === "Path" ? "comparison-details-path" : undefined}
-          key={label}
-        >
-          <dt>{label}</dt>
-          <dd className={value === "Not available" ? "comparison-metadata-missing" : undefined}>
-            {value}
-          </dd>
-        </div>
-      ))}
-      {isVideo && (
-        videoFrameCount > 0 && (
-          <div className="comparison-details-path">
-            <dt>Storyboard</dt>
-            <dd>
-              <div className="video-storyboard">
-                {Array.from({ length: videoFrameCount }, (_, index) => (
-                  <img
-                    key={index}
-                    src={`${storyboardEndpoint}/${index}`}
-                    alt={`Video frame ${index + 1}`}
-                    loading="lazy"
-                  />
-                ))}
-              </div>
+    <>
+      <dl className="comparison-details">
+        {metadata.map(({ label, value }) => (
+          <div
+            className={label === "Path" ? "comparison-details-path" : undefined}
+            key={label}
+          >
+            <dt>{label}</dt>
+            <dd className={value === "Not available" ? "comparison-metadata-missing" : undefined}>
+              {value}
             </dd>
           </div>
-        )
+        ))}
+      </dl>
+      {isVideo && videoFrameCount > 0 && (
+        <div className="video-storyboard">
+          {Array.from({ length: videoFrameCount }, (_, index) => (
+            <img
+              key={index}
+              src={`${storyboardEndpoint}/${index}`}
+              alt={`Video frame ${index + 1}`}
+              loading="lazy"
+            />
+          ))}
+        </div>
       )}
-    </dl>
+    </>
   );
 }
 
