@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { combineActivityScans } from "../src/activity.ts";
+import {
+  combineActivityScans,
+  sortWorkersByQueueOrder,
+} from "../src/activity.ts";
 
 test("combineActivityScans orders Library and Inbox scans newest first", () => {
   const recent = { id: "inbox-2", created_at: "2026-03-03T00:00:00Z" };
@@ -36,4 +39,25 @@ test("combineActivityScans keeps only the twenty most recent scans", () => {
   assert.equal(combined.length, 20);
   assert.equal(combined[0].scan.id, "inbox-14");
   assert.equal(combined.at(-1)?.scan.id, "library-10");
+});
+
+test("sortWorkersByQueueOrder matches the Queue status order", () => {
+  const sorted = sortWorkersByQueueOrder([
+    { name: "video-worker", queue: "video" },
+    { name: "matching-worker", queue: "matching" },
+    { name: "processing-worker-b", queue: "processing" },
+    { name: "traversal-worker", queue: "traversal" },
+    { name: "processing-worker-a", queue: "processing" },
+  ]);
+
+  assert.deepEqual(
+    sorted.map((worker) => `${worker.queue}:${worker.name}`),
+    [
+      "traversal:traversal-worker",
+      "processing:processing-worker-a",
+      "processing:processing-worker-b",
+      "matching:matching-worker",
+      "video:video-worker",
+    ],
+  );
 });

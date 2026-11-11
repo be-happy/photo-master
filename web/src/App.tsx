@@ -1,5 +1,5 @@
 import { FormEvent, Fragment, useCallback, useEffect, useRef, useState } from "react";
-import { combineActivityScans } from "./activity";
+import { combineActivityScans, sortWorkersByQueueOrder } from "./activity";
 import { buildCameraReportTree, type CameraReportNode } from "./cameraReport";
 import {
   defaultSourceStatusFilters,
@@ -107,6 +107,7 @@ type WorkerState = {
   orphaned_processing_jobs: number;
   workers: {
     name: string;
+    queue: "traversal" | "processing" | "matching" | "video";
     online: boolean;
     heartbeat_at: string;
     active_tasks: {
@@ -2244,7 +2245,9 @@ function App() {
   const currentFolderScan = scans.find(
     (scan) => scan.scope_path === (sourceFolder || null),
   );
-  const onlineWorkers = workers.workers.filter((worker) => worker.online);
+  const onlineWorkers = sortWorkersByQueueOrder(
+    workers.workers.filter((worker) => worker.online),
+  );
   const visibleSourceFolders = sourceInventory
     ? filterSourceFolders(sourceInventory.folders, sourceStatusFilters)
     : [];
@@ -2697,7 +2700,7 @@ function App() {
             </div>
           </section>
           <section className="activity-card activity-workers-panel">
-            <h3 className="section-title">Workers</h3>
+            <h3 className="section-title">Worker status monitor</h3>
             {onlineWorkers.length === 0 ? (
               <p className="muted-panel">No workers are currently online.</p>
             ) : (
@@ -2707,6 +2710,7 @@ function App() {
                   <div className="worker-card-heading">
                     <span className={`status-dot ${worker.online ? "" : "offline"}`} />
                     <strong>{worker.name}</strong>
+                    <span className="worker-queue">{worker.queue}</span>
                     <span className={worker.online ? "worker-online" : "worker-offline"}>
                       {worker.online ? (workers.paused ? "Pause requested" : "Online") : "Offline"}
                     </span>

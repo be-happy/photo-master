@@ -4,6 +4,7 @@ from datetime import date, datetime, time, timedelta, timezone
 import errno
 from heapq import merge as merge_sorted
 from itertools import chain
+import json
 import logging
 import os
 from pathlib import Path, PurePosixPath
@@ -145,6 +146,12 @@ EXCLUSION_SETTING_KEY = "scan_exclusion_patterns"
 DEFAULT_EXCLUSION_PATTERNS = [".git"]
 TRAVERSAL_QUEUE_CLEARED_ERROR = (
     "Traversal was interrupted because its queued task was cleared."
+)
+WORKER_STATUS_QUEUE_ORDER = (
+    (TRAVERSAL_QUEUE, "traversal"),
+    (WORKER_QUEUE, "processing"),
+    (MATCHING_QUEUE, "matching"),
+    (VIDEO_QUEUE, "video"),
 )
 EMPTY_SCAN_UNAVAILABLE_ERROR = (
     "No supported photos were found. The source may be unavailable; "
@@ -2614,6 +2621,8 @@ def inbox_storyboard_frame(item_id: UUID, frame_index: int) -> FileResponse:
 
 @app.get("/api/workers", response_model=WorkerState)
 def worker_state() -> WorkerState:
+    worker_roles: dict[str, str] = {}
+    worker_assignments: dict[str, tuple[str, ...]] = {}
     try:
         paused = control_redis.get("workers:paused") == "1"
         worker_rows: list[tuple[str, datetime, list[dict[str, str]]]] = []
@@ -2622,6 +2631,11 @@ def worker_state() -> WorkerState:
             heartbeat = control_redis.hgetall(key)
             if not heartbeat.get("heartbeat_at"):
                 continue
+            worker_roles[hostname] = heartbeat.get("role", "processing")
+            assignment = control_redis.get(f"workers:queues:{hostname}")
+            worker_assignments[hostname] = (
+                tuple(json.loads(assignment)) if assignment else ()
+            )
             heartbeat_at = datetime.fromisoformat(heartbeat["heartbeat_at"])
             if heartbeat_at.tzinfo is None:
                 heartbeat_at = heartbeat_at.replace(tzinfo=timezone.utc)
@@ -2904,6 +2918,21 @@ def worker_state() -> WorkerState:
 
     workers = []
     for hostname, heartbeat_at, active_tasks in worker_rows:
+        role = worker_roles.get(hostname, "processing")
+        role = (
+            role
+            if role in {"traversal", "processing", "matching", "video"}
+            else "processing"
+        )
+        assigned_queues = worker_assignments.get(hostname, ())
+        worker_queue = next(
+            (
+                queue_role
+                for queue_name, queue_role in WORKER_STATUS_QUEUE_ORDER
+                if queue_name in assigned_queues
+            ),
+            role,
+        )
         online = (utc_now() - heartbeat_at) <= timedelta(seconds=30)
         task_results = []
         for active in active_tasks:
@@ -2969,6 +2998,7 @@ def worker_state() -> WorkerState:
         workers.append(
             WorkerInfo(
                 name=hostname,
+                queue=worker_queue,
                 online=online,
                 heartbeat_at=heartbeat_at,
                 active_tasks=task_results,

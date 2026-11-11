@@ -6,6 +6,26 @@ export type ActivityScan<LibraryScan, InboxScan> =
 
 const RECENT_SCAN_LIMIT = 20;
 
+export type WorkerQueue = "traversal" | "processing" | "matching" | "video";
+
+const WORKER_QUEUE_ORDER: WorkerQueue[] = [
+  "traversal",
+  "processing",
+  "matching",
+  "video",
+];
+
+export function sortWorkersByQueueOrder<T extends {
+  name: string;
+  queue: WorkerQueue;
+}>(workers: readonly T[]): T[] {
+  return [...workers].sort(
+    (left, right) =>
+      WORKER_QUEUE_ORDER.indexOf(left.queue) - WORKER_QUEUE_ORDER.indexOf(right.queue) ||
+      left.name.localeCompare(right.name),
+  );
+}
+
 export function combineActivityScans<
   LibraryScan extends Timestamped,
   InboxScan extends Timestamped,

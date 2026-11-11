@@ -325,6 +325,7 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
 .worker-card, .job-row { min-width: 0; padding: 7px 8px; border: 1px solid var(--line); border-radius: 5px; background: #191a17; color: #d1d4c9; font-size: 9px; }
 .worker-card-heading { display: flex; align-items: center; gap: 6px; }
 .worker-card-heading strong { overflow-wrap: anywhere; font-weight: 500; }
+.worker-queue { color: var(--muted); font-size: 9px; text-transform: capitalize; }
 .worker-card .status-dot.offline { background: #f0aa91; box-shadow: none; }
 .worker-online, .job-status { margin-left: auto; color: var(--accent); text-transform: capitalize; }
 .worker-offline, .job-status.failed { margin-left: auto; color: #f0aa91; }

@@ -2145,6 +2145,7 @@ def test_worker_activity_includes_worker_heartbeat_and_recent_errors(test_client
     result = response.json()
     assert result["workers"][0]["name"] == "worker-one"
     assert result["workers"][0]["online"] is True
+    assert result["workers"][0]["queue"] == "processing"
     assert result["processing_jobs"] == 2
     assert result["library_scan_items_queued"] == 1
     assert result["library_scan_items_processing"] == 1
@@ -2219,6 +2220,50 @@ def test_worker_activity_includes_worker_heartbeat_and_recent_errors(test_client
     assert completed_match_task["status"] == "complete"
     photo_response = client.get("/api/photos")
     assert photo_response.json()[0]["processing_error"] == "image file is truncated"
+
+
+def test_worker_activity_reports_current_queue_assignment(test_client, monkeypatch) -> None:
+    client, _test_session = test_client
+    queue_assignments = {
+        "workers:queues:worker-video": '["video"]',
+        "workers:queues:worker-matching": '["matching"]',
+        "workers:queues:worker-processing": '["celery"]',
+        "workers:queues:worker-traversal": '["traversal"]',
+    }
+
+    class FakeRedis:
+        def get(self, key):
+            return queue_assignments.get(key)
+
+        def scan_iter(self, pattern):
+            if pattern == "workers:heartbeat:*":
+                return [
+                    "workers:heartbeat:worker-video",
+                    "workers:heartbeat:worker-matching",
+                    "workers:heartbeat:worker-processing",
+                    "workers:heartbeat:worker-traversal",
+                ]
+            return []
+
+        def hgetall(self, key):
+            return {
+                "heartbeat_at": datetime.now(timezone.utc).isoformat(),
+                "role": key.rsplit(":", 1)[-1].removeprefix("worker-"),
+            }
+
+    monkeypatch.setattr(main, "control_redis", FakeRedis())
+
+    response = client.get("/api/workers")
+
+    assert response.status_code == 200
+    assert {
+        worker["name"]: worker["queue"] for worker in response.json()["workers"]
+    } == {
+        "worker-video": "video",
+        "worker-matching": "matching",
+        "worker-processing": "processing",
+        "worker-traversal": "traversal",
+    }
 
 
 def test_worker_task_telemetry_stage_updates_and_clears(monkeypatch) -> None:

@@ -76,6 +76,7 @@ class WorkerTaskInfo(BaseModel):
 
 class WorkerInfo(BaseModel):
     name: str
+    queue: Literal["traversal", "processing", "matching", "video"]
     online: bool
     heartbeat_at: datetime
     active_tasks: list[WorkerTaskInfo]
