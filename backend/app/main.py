@@ -732,7 +732,11 @@ def _trash_contains_files(trash_root: Path) -> bool:
 def _archive_trash_contents(trash_root: Path) -> Path | None:
     try:
         with os.scandir(trash_root) as entries:
-            contents = [entry for entry in entries]
+            contents = [
+                entry
+                for entry in entries
+                if not entry.name.startswith("trash-")
+            ]
     except OSError as error:
         raise HTTPException(
             status_code=503,

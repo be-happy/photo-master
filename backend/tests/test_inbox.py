@@ -1488,6 +1488,10 @@ def test_inbox_scan_endpoint_prevents_parallel_scans(inbox_client, monkeypatch) 
 def test_inbox_scan_archives_existing_trash_before_scan(inbox_client, monkeypatch) -> None:
     client, test_session, _, inbox_root = inbox_client
     trash_root = main.settings.trash_root
+    existing_archive = trash_root / "trash-20240101-000000"
+    existing_archive.mkdir(parents=True)
+    (existing_archive / "old.jpg").write_bytes(b"old archive")
+
     incoming = inbox_root / "trip" / "copy.jpg"
     incoming.parent.mkdir()
     incoming.write_bytes(b"inbox file")
@@ -1535,8 +1539,11 @@ def test_inbox_scan_archives_existing_trash_before_scan(inbox_client, monkeypatc
     assert response.json()["status"] == "queued"
     assert len(queued) == 1
     assert incoming.read_bytes() == b"inbox file"
+    assert existing_archive.exists()
+    assert (existing_archive / "old.jpg").read_bytes() == b"old archive"
     archived_prefix = next(
         path.name for path in trash_root.iterdir() if path.name.startswith("trash-")
+        and path.name != existing_archive.name
     )
     archived_path = trash_root / archived_prefix / "trip" / "copy.jpg"
     assert archived_path.read_bytes() == b"trashed file"
@@ -1655,7 +1662,9 @@ def test_inbox_scan_clears_previous_records_when_trash_is_empty(
 
     assert response.status_code == 202
     assert incoming.read_bytes() == original_bytes
-    archived_entries = [path for path in trash_root.iterdir() if path.name.startswith("trash-")]
+    archived_entries = [
+        path for path in trash_root.iterdir() if path.name.startswith("trash-")
+    ]
     assert len(archived_entries) == 1
     assert (archived_entries[0] / ".DS_Store").read_bytes() == b"macOS metadata"
     assert not trash_metadata.exists()

@@ -105,7 +105,7 @@ This document tracks completed and planned work. Checked items are complete. See
   - Validation: all 4 web tests pass and the production web image builds. Browser checks confirm identical navigation positions and widths across all views, fixed-width horizontally scrollable tabs on mobile, and no page-wide horizontal overflow.
 
 - [x] Archive current Trash before starting a new Inbox scan:
-  - Before every Inbox scan, check the current Trash contents. If any files or folders are present, create a dated archive folder in `data/trash` such as `trash-YYYYMMDD-HHMMSS` and move the current Trash contents into it before starting the scan.
+  - Before every Inbox scan, check the current Trash contents. If any files or folders are present, create a dated archive subfolder in `data/trash` named like `trash-YYYYMMDD-HHMMSS` (the `trash-datetime` archive folder), then move everything currently in `data/trash` into that subfolder except the archive folder itself before starting the scan.
   - If Trash is empty, start the scan immediately without archiving.
   - Preserve the prior Trash contents as a snapshot for later review while a new Inbox scan starts fresh; keep move/restore actions guarded so a scan cannot run while a trash/restore action is still active.
   - Clear stale Inbox records only after the archive step succeeds, and remove prior Inbox item records and their dependent match/action records and managed previews before running the existing scan and matching flow. This ensures files at previously used relative paths are processed as fresh Inbox arrivals.
