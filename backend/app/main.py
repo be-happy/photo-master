@@ -729,6 +729,37 @@ def _trash_contains_files(trash_root: Path) -> bool:
     return False
 
 
+def _archive_trash_contents(trash_root: Path) -> Path | None:
+    try:
+        with os.scandir(trash_root) as entries:
+            contents = [entry for entry in entries]
+    except OSError as error:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Could not inspect Trash folder: {error}",
+        ) from error
+    if not contents:
+        return None
+
+    archive_name = "trash-" + utc_now().strftime("%Y%m%d-%H%M%S")
+    archive_path = trash_root / archive_name
+    index = 2
+    while archive_path.exists() or archive_path.is_symlink():
+        archive_path = trash_root / f"{archive_name}-{index}"
+        index += 1
+
+    try:
+        archive_path.mkdir(parents=True, exist_ok=False)
+        for entry in contents:
+            shutil.move(str(Path(entry.path)), str(archive_path / entry.name))
+    except OSError as error:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Could not archive Trash folder: {error}",
+        ) from error
+    return archive_path
+
+
 def _cleanup_empty_trash_records(db, trash_root: Path) -> bool:
     if _trash_contains_files(trash_root):
         return False
@@ -1857,23 +1888,7 @@ def start_inbox_scan() -> InboxScanResult:
                 detail=f"Could not inspect Trash folder: {error}",
             ) from error
         trash_root = _resolve_directory(settings.trash_root, "Trash")
-        if not _cleanup_empty_trash_records(db, trash_root):
-            trash_count = db.scalar(
-                select(func.count())
-                .select_from(InboxFileAction)
-                .where(InboxFileAction.status == "trashed")
-            ) or 0
-            if trash_count:
-                detail = (
-                    f"Empty Trash before starting a new Inbox scan. "
-                    f"{trash_count} item(s) remain; restore them from the Trash view "
-                    "or remove them from the configured Trash folder, then try again."
-                )
-            else:
-                detail = (
-                    "Empty the configured Trash folder before starting a new Inbox scan."
-                )
-            raise HTTPException(status_code=409, detail=detail)
+        _archive_trash_contents(trash_root)
 
         previous_items = db.scalars(select(InboxItem)).all()
         previous_item_ids = [item.id for item in previous_items]

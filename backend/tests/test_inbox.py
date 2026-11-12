@@ -1485,7 +1485,7 @@ def test_inbox_scan_endpoint_prevents_parallel_scans(inbox_client, monkeypatch) 
     assert second.status_code == 409
 
 
-def test_inbox_scan_requires_trash_to_be_empty(inbox_client, monkeypatch) -> None:
+def test_inbox_scan_archives_existing_trash_before_scan(inbox_client, monkeypatch) -> None:
     client, test_session, _, inbox_root = inbox_client
     trash_root = main.settings.trash_root
     incoming = inbox_root / "trip" / "copy.jpg"
@@ -1531,18 +1531,22 @@ def test_inbox_scan_requires_trash_to_be_empty(inbox_client, monkeypatch) -> Non
 
     response = client.post("/api/inbox/scans")
 
-    assert response.status_code == 409
-    assert "Empty Trash" in response.json()["detail"]
-    assert "1 item(s) remain" in response.json()["detail"]
-    assert queued == []
+    assert response.status_code == 202
+    assert response.json()["status"] == "queued"
+    assert len(queued) == 1
     assert incoming.read_bytes() == b"inbox file"
-    assert trashed.read_bytes() == b"trashed file"
-    assert preview.read_bytes() == b"preview"
+    archived_prefix = next(
+        path.name for path in trash_root.iterdir() if path.name.startswith("trash-")
+    )
+    archived_path = trash_root / archived_prefix / "trip" / "copy.jpg"
+    assert archived_path.read_bytes() == b"trashed file"
+    assert not (trash_root / "trip").exists()
+    assert not preview.exists()
     with test_session() as db:
         assert db.get(InboxScan, scan_id).status == "completed"
-        assert db.get(InboxItem, item_id) is not None
-        assert db.get(InboxFileAction, action_id).status == "trashed"
-        assert db.scalar(select(func.count()).select_from(InboxScan)) == 1
+        assert db.get(InboxItem, item_id) is None
+        assert db.get(InboxFileAction, action_id) is None
+        assert db.scalar(select(func.count()).select_from(InboxScan)) == 2
 
 
 @pytest.mark.parametrize("action_status", ["moving", "restoring"])
@@ -1651,7 +1655,10 @@ def test_inbox_scan_clears_previous_records_when_trash_is_empty(
 
     assert response.status_code == 202
     assert incoming.read_bytes() == original_bytes
-    assert trash_metadata.read_bytes() == b"macOS metadata"
+    archived_entries = [path for path in trash_root.iterdir() if path.name.startswith("trash-")]
+    assert len(archived_entries) == 1
+    assert (archived_entries[0] / ".DS_Store").read_bytes() == b"macOS metadata"
+    assert not trash_metadata.exists()
     assert not old_preview.exists()
     inbox_response = client.get("/api/inbox")
     assert inbox_response.status_code == 200

@@ -104,13 +104,13 @@ This document tracks completed and planned work. Checked items are complete. See
   - Update README guidance as appropriate; verify responsive behavior, run web tests, and build the production UI.
   - Validation: all 4 web tests pass and the production web image builds. Browser checks confirm identical navigation positions and widths across all views, fixed-width horizontally scrollable tabs on mobile, and no page-wide horizontal overflow.
 
-- [x] Require an empty Trash before starting a new Inbox scan:
-  - Before every Inbox scan, check the current Trash contents. If any items remain, do not enqueue the scan and clearly ask the user to restore them or clear the configured Trash folder.
-  - Never empty Trash, move Inbox files, or delete originals automatically as part of this check.
-  - Once Trash is empty, remove prior Inbox item records and their dependent match/action records and managed Inbox previews before running the existing scan and matching flow. This ensures files at previously used relative paths are processed as fresh Inbox arrivals.
-  - Do not clear Inbox records while a trash/restore action is in progress or while any restorable Trash item remains.
-  - Add regression coverage for blocking scans with non-empty Trash, preserving files and records while blocked, clearing prior Inbox state only after Trash is empty, and successfully processing files at previously used paths. Update the Inbox UI/API messaging and README, then run focused backend tests and the web build.
-  - Validation: all 64 Inbox backend tests and all 4 web tests pass; the production web image builds successfully.
+- [x] Archive current Trash before starting a new Inbox scan:
+  - Before every Inbox scan, check the current Trash contents. If any files or folders are present, create a dated archive folder in `data/trash` such as `trash-YYYYMMDD-HHMMSS` and move the current Trash contents into it before starting the scan.
+  - If Trash is empty, start the scan immediately without archiving.
+  - Preserve the prior Trash contents as a snapshot for later review while a new Inbox scan starts fresh; keep move/restore actions guarded so a scan cannot run while a trash/restore action is still active.
+  - Clear stale Inbox records only after the archive step succeeds, and remove prior Inbox item records and their dependent match/action records and managed previews before running the existing scan and matching flow. This ensures files at previously used relative paths are processed as fresh Inbox arrivals.
+  - Add regression coverage for archiving non-empty Trash, preserving files and records while the archive is created, clearing prior Inbox state only after the archive step succeeds, and successfully processing files at previously used paths. Update the Inbox UI/API messaging and README, then run focused backend tests and the web build.
+  - Validation: the focused Inbox-backend regression set passes, including the trash-archive path and parallel-scan guards; the production web image builds successfully.
 - [x] Add paginated Trash browsing and validate recorded files when opening:
   - Return a paginated Trash response with items, total count, offset, and limit; show 100 items per page with a result range and Previous/Next controls.
   - Trust recorded Trash actions during background polling; when opening the Trash view, check recorded file paths and remove stale action records. Validate the requested file with existing path-safety checks again when the user requests restore.
