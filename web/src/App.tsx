@@ -3435,11 +3435,11 @@ function App() {
                         {file.kind === "photo" && (
                           <>
                             <dl className="source-metadata">
-                              <div><dt>Captured</dt><dd>{file.captured_at ? new Date(file.captured_at).toLocaleString() : "Not present"}</dd></div>
-                              <div><dt>Camera</dt><dd>{[file.camera_make, file.camera_model].filter(Boolean).join(" ") || "Not present"}</dd></div>
-                              <div><dt>Lens</dt><dd>{file.lens_model ?? "Not present"}</dd></div>
-                              <div><dt>Dimensions</dt><dd>{file.width && file.height ? `${file.width} × ${file.height}` : "Not present"}</dd></div>
-                              <div><dt>GPS</dt><dd>{file.latitude !== null && file.longitude !== null ? `${file.latitude}, ${file.longitude}` : "Not present"}</dd></div>
+                              <div><dt>Captured</dt><dd>{file.captured_at ? new Date(file.captured_at).toLocaleString() : "-"}</dd></div>
+                              <div><dt>Camera</dt><dd>{[file.camera_make, file.camera_model].filter(Boolean).join(" ") || "-"}</dd></div>
+                              <div><dt>Lens</dt><dd>{file.lens_model ?? "-"}</dd></div>
+                              <div><dt>Dimensions</dt><dd>{file.width && file.height ? `${file.width} × ${file.height}` : "-"}</dd></div>
+                              <div><dt>GPS</dt><dd>{file.latitude !== null && file.longitude !== null ? `${file.latitude}, ${file.longitude}` : "-"}</dd></div>
                             </dl>
                             {file.processing_error && (
                               <p className="source-file-error">{file.processing_error}</p>
