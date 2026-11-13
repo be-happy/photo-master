@@ -1048,6 +1048,7 @@ function App() {
   const [selectedPhoto, setSelectedPhoto] = useState<Photo | null>(null);
   const [previewVersion, setPreviewVersion] = useState(0);
   const [reprocessingPhotoId, setReprocessingPhotoId] = useState<string | null>(null);
+  const [removingPhotoId, setRemovingPhotoId] = useState<string | null>(null);
   const [selectedInboxItem, setSelectedInboxItem] = useState<InboxItem | null>(null);
   const [inboxReviewSession, setInboxReviewSession] = useState<InboxReviewSession | null>(null);
   const [retryingInboxItemIds, setRetryingInboxItemIds] = useState<Set<string>>(() => new Set());
@@ -1644,6 +1645,41 @@ function App() {
       showResult(error instanceof Error ? error.message : "Could not check reprocessing status.");
     } finally {
       setReprocessingPhotoId(null);
+    }
+  }
+
+  async function removePhotoFromLibrary(photo: Photo) {
+    if (
+      !window.confirm(
+        `Remove "${photo.file_name}" (${photo.file_path}) from the Library catalog? Its original file will not be changed or moved. A later Library scan can add it again as a new item.`,
+      )
+    ) {
+      return;
+    }
+
+    setBusy(true);
+    setRemovingPhotoId(photo.id);
+    setNotice("");
+    try {
+      const result = await api<{ photo_id: string; message: string }>(
+        `/photos/${photo.id}`,
+        { method: "DELETE" },
+      );
+      setSelectedPhoto((current) => (
+        current?.id === photo.id ? null : current
+      ));
+      await refresh(true);
+      setSourceReload((value) => value + 1);
+      setNotice(result.message);
+    } catch (error) {
+      setNotice(
+        error instanceof Error
+          ? error.message
+          : "Could not remove this photo from the Library catalog.",
+      );
+    } finally {
+      setBusy(false);
+      setRemovingPhotoId(null);
     }
   }
 
@@ -4525,6 +4561,16 @@ function App() {
               {selectedPhoto.availability === "missing" && (
                 <p className="missing-detail">The original is unavailable; this cached preview remains in the catalog.</p>
               )}
+              <button
+                className="button quiet preview-remove"
+                type="button"
+                disabled={busy || removingPhotoId === selectedPhoto.id}
+                onClick={() => void removePhotoFromLibrary(selectedPhoto)}
+              >
+                {removingPhotoId === selectedPhoto.id
+                  ? "Removing…"
+                  : "Remove from Library"}
+              </button>
             </div>
           </section>
         </div>

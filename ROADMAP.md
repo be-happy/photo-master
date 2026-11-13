@@ -37,6 +37,14 @@ This document tracks completed and planned work. Checked items are complete. See
 
 ## Near term
 
+- [x] Remove explicitly selected photos or videos from the Library catalog:
+  - Add a per-item **Remove from Library** action in the photo/video details dialog, with a confirmation that identifies the item and states that the original file will remain untouched.
+  - Remove only the selected catalog record and app-managed data, including fingerprints/index entries, cached thumbnails/storyboards, associated Inbox matches, and per-photo processing-job history. Preserve scan records and aggregate scan history; do not move originals to Trash or modify source files.
+  - Support removing available and missing catalog entries. Reject the operation while the item has queued or active photo-processing or Library item work, an overlapping active Library scan, or active Inbox scanning/matching work that could race with match cleanup; report the conflict explicitly.
+  - After removal, the item is no longer browsable or an Inbox match candidate. If a later successful scan finds the original again, catalog it as a new item with a new ID and run normal processing. Preserve existing incomplete/inaccessible-scan safeguards.
+  - Cover photo and video removal, dependent-record and cache cleanup, active-work conflicts, unchanged originals, Inbox matching behavior, and rediscovery as a new catalog item. Update README and run focused backend/web tests and the production web build.
+  - Validation: all 208 backend tests and 23 web tests pass; the TypeScript/Vite production build succeeds.
+
 - [x] Show available metadata explicitly in Inbox comparisons:
   - Present incoming-item and Library-candidate metadata with consistent labels, including capture date, camera make/model, lens, dimensions, GPS coordinates, file size, and path.
   - Show “Not available” for absent metadata rather than hiding fields, so differences and gaps are visible side by side.

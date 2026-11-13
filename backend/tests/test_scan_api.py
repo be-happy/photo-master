@@ -13,15 +13,18 @@ from app import main, tasks
 from app.db import Base
 from app.models import (
     InboxItem,
+    InboxMatch,
     InboxScan,
     Photo,
     PhotoFingerprint,
     PhotoJob,
+    PhotoVisualBucket,
+    PhotoVisualRegionBucket,
     Scan,
     ScanItem,
     Source,
 )
-from app.previews import library_preview_path
+from app.previews import library_preview_path, storyboard_preview_path
 
 
 @pytest.fixture
@@ -749,6 +752,349 @@ def test_get_photo_returns_latest_catalog_state(test_client) -> None:
     assert response.json()["id"] == str(photo_id)
     assert response.json()["camera_make"] == "Example Camera"
     assert response.json()["processing_status"] == "complete"
+
+
+def test_remove_photo_from_library_cleans_catalog_but_preserves_original(
+    test_client, monkeypatch, tmp_path
+) -> None:
+    client, test_session = test_client
+    photo_root = tmp_path / "photos"
+    preview_root = tmp_path / "previews"
+    photo_root.mkdir()
+    preview_root.mkdir()
+    original = photo_root / "photo.jpg"
+    original.write_bytes(b"original image bytes")
+    monkeypatch.setattr(main.settings, "photo_root", photo_root)
+    monkeypatch.setattr(main.settings, "preview_root", preview_root)
+
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        inbox_scan = InboxScan(
+            status="completed",
+            total_items=1,
+            exact_matches=1,
+        )
+        scan = Scan(source_id=source.id, status="completed")
+        db.add_all([source, inbox_scan])
+        db.flush()
+        scan.source_id = source.id
+        db.add(scan)
+        db.flush()
+        photo = Photo(
+            source_id=source.id,
+            file_path=str(original),
+            file_name=original.name,
+            availability="available",
+            processing_status="complete",
+        )
+        inbox_item = InboxItem(
+            scan_id=inbox_scan.id,
+            relative_path="incoming.jpg",
+            file_name="incoming.jpg",
+            status="exact_duplicate",
+        )
+        db.add_all([photo, inbox_item])
+        db.flush()
+        fingerprint = PhotoFingerprint(
+            photo_id=photo.id,
+            file_size=19,
+            modified_ns=1,
+            sha256="a" * 64,
+            visual_hash="b" * 16,
+            visual_region_hashes="[]",
+        )
+        db.add(fingerprint)
+        db.flush()
+        db.add_all(
+            [
+                PhotoJob(
+                    scan_id=scan.id,
+                    photo_id=photo.id,
+                    status="failed",
+                ),
+                PhotoVisualBucket(photo_id=photo.id, band=0, value=1),
+                PhotoVisualRegionBucket(
+                    photo_id=photo.id,
+                    region_index=0,
+                    band=0,
+                    value=1,
+                ),
+                InboxMatch(
+                    inbox_item_id=inbox_item.id,
+                    photo_id=photo.id,
+                    match_type="exact",
+                ),
+                ScanItem(
+                    scan_type="library",
+                    scan_id=scan.id,
+                    item_kind="file",
+                    relative_path=original.name,
+                    file_path=str(original),
+                    photo_id=photo.id,
+                    status="complete",
+                ),
+            ]
+        )
+        db.commit()
+        photo_id = photo.id
+        inbox_item_id = inbox_item.id
+
+    thumbnail = library_preview_path(preview_root, photo_id)
+    thumbnail.parent.mkdir(parents=True)
+    thumbnail.write_bytes(b"thumbnail")
+    invalidations = []
+    monkeypatch.setattr(
+        main,
+        "mark_source_inventory_stale",
+        lambda redis, paths=None: invalidations.append((redis, paths)),
+    )
+
+    response = client.delete(f"/api/photos/{photo_id}")
+
+    assert response.status_code == 200
+    assert response.json()["photo_id"] == str(photo_id)
+    assert "original file was not changed" in response.json()["message"]
+    assert original.read_bytes() == b"original image bytes"
+    assert not thumbnail.exists()
+    assert client.get(f"/api/photos/{photo_id}").status_code == 404
+    assert invalidations == [(main.control_redis, ["photo.jpg"])]
+    with test_session() as db:
+        assert db.get(Photo, photo_id) is None
+        assert db.get(PhotoFingerprint, photo_id) is None
+        assert db.scalar(
+            select(PhotoJob.id).where(PhotoJob.photo_id == photo_id)
+        ) is None
+        assert db.scalar(
+            select(PhotoVisualBucket.photo_id).where(
+                PhotoVisualBucket.photo_id == photo_id
+            )
+        ) is None
+        assert db.scalar(
+            select(PhotoVisualRegionBucket.photo_id).where(
+                PhotoVisualRegionBucket.photo_id == photo_id
+            )
+        ) is None
+        inbox_item = db.get(InboxItem, inbox_item_id)
+        assert inbox_item.status == "unmatched"
+        assert db.scalar(
+            select(InboxMatch.inbox_item_id).where(
+                InboxMatch.inbox_item_id == inbox_item_id
+            )
+        ) is None
+        assert db.get(InboxScan, inbox_item.scan_id).exact_matches == 0
+        assert db.get(InboxScan, inbox_item.scan_id).unmatched == 1
+        scan_item = db.scalar(
+            select(ScanItem).where(
+                ScanItem.scan_type == "library",
+                ScanItem.photo_id.is_(None),
+            )
+        )
+        assert scan_item is not None
+        assert scan_item.status == "complete"
+
+
+def test_remove_missing_video_clears_storyboards(test_client, monkeypatch, tmp_path) -> None:
+    client, test_session = test_client
+    photo_root = tmp_path / "photos"
+    preview_root = tmp_path / "previews"
+    photo_root.mkdir()
+    preview_root.mkdir()
+    monkeypatch.setattr(main.settings, "photo_root", photo_root)
+    monkeypatch.setattr(main.settings, "preview_root", preview_root)
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        db.add(source)
+        db.flush()
+        photo = Photo(
+            source_id=source.id,
+            file_path=str(photo_root / "missing.mov"),
+            file_name="missing.mov",
+            availability="missing",
+            processing_status="complete",
+            is_video=True,
+            video_frame_count=3,
+        )
+        db.add(photo)
+        db.commit()
+        photo_id = photo.id
+
+    storyboard_paths = [
+        storyboard_preview_path(preview_root, photo_id, frame_index)
+        for frame_index in range(3)
+    ]
+    for path in storyboard_paths:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"cached frame")
+    monkeypatch.setattr(main, "mark_source_inventory_stale", lambda *_args: None)
+
+    response = client.delete(f"/api/photos/{photo_id}")
+
+    assert response.status_code == 200
+    assert all(not path.exists() for path in storyboard_paths)
+    with test_session() as db:
+        assert db.get(Photo, photo_id) is None
+
+
+def test_remove_photo_rejects_queued_work_or_overlapping_scan(
+    test_client, monkeypatch, tmp_path
+) -> None:
+    client, test_session = test_client
+    photo_root = tmp_path / "photos"
+    photo_root.mkdir()
+    original = photo_root / "folder" / "photo.jpg"
+    original.parent.mkdir()
+    original.write_bytes(b"original")
+    monkeypatch.setattr(main.settings, "photo_root", photo_root)
+    monkeypatch.setattr(main.settings, "preview_root", tmp_path / "previews")
+    monkeypatch.setattr(main, "mark_source_inventory_stale", lambda *_args: None)
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        db.add(source)
+        db.flush()
+        photo = Photo(
+            source_id=source.id,
+            file_path=str(original),
+            file_name=original.name,
+        )
+        scan = Scan(source_id=source.id, status="completed")
+        db.add_all([photo, scan])
+        db.flush()
+        job = PhotoJob(scan_id=scan.id, photo_id=photo.id, status="queued")
+        db.add(job)
+        db.commit()
+        photo_id = photo.id
+
+    queued_response = client.delete(f"/api/photos/{photo_id}")
+    assert queued_response.status_code == 409
+    assert "processing work" in queued_response.json()["detail"]
+
+    with test_session() as db:
+        db.query(PhotoJob).filter(PhotoJob.photo_id == photo_id).delete()
+        source_id = db.scalar(select(Photo.source_id).where(Photo.id == photo_id))
+        completed_scan = db.scalar(
+            select(Scan).where(Scan.source_id == source_id)
+        )
+        item = ScanItem(
+            scan_type="library",
+            scan_id=completed_scan.id,
+            item_kind="file",
+            relative_path="folder/photo.jpg",
+            file_path=str(original),
+            status="queued",
+        )
+        db.add(item)
+        db.commit()
+        item_id = item.id
+
+    item_response = client.delete(f"/api/photos/{photo_id}")
+    assert item_response.status_code == 409
+    assert "queued or active Library item work" in item_response.json()["detail"]
+
+    with test_session() as db:
+        db.get(ScanItem, item_id).status = "complete"
+        db.add(
+            Scan(
+                source_id=db.scalar(select(Photo.source_id).where(Photo.id == photo_id)),
+                status="scanning",
+                scope_path="folder",
+            )
+        )
+        db.commit()
+
+    scan_response = client.delete(f"/api/photos/{photo_id}")
+    assert scan_response.status_code == 409
+    assert "active Library scan" in scan_response.json()["detail"]
+
+    with test_session() as db:
+        db.query(Scan).filter(Scan.status == "scanning").update(
+            {Scan.status: "completed"}
+        )
+        db.add(InboxScan(status="scanning"))
+        db.commit()
+
+    inbox_response = client.delete(f"/api/photos/{photo_id}")
+    assert inbox_response.status_code == 409
+    assert "active Inbox processing or matching" in inbox_response.json()["detail"]
+    with test_session() as db:
+        assert db.get(Photo, photo_id) is not None
+
+
+def test_removed_photo_is_recreated_as_new_on_library_scan(
+    test_client, monkeypatch, tmp_path
+) -> None:
+    client, test_session = test_client
+    photo_root = tmp_path / "photos"
+    preview_root = tmp_path / "previews"
+    photo_root.mkdir()
+    preview_root.mkdir()
+    original = photo_root / "photo.jpg"
+    original.write_bytes(b"unchanged original")
+    monkeypatch.setattr(main.settings, "photo_root", photo_root)
+    monkeypatch.setattr(main.settings, "preview_root", preview_root)
+    monkeypatch.setattr(main, "mark_source_inventory_stale", lambda *_args: None)
+    monkeypatch.setattr(tasks, "SessionLocal", test_session)
+    monkeypatch.setattr(tasks, "_workers_are_paused", lambda: False)
+    monkeypatch.setattr(tasks, "_set_active_task_stage", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(tasks, "_update_active_task", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(tasks, "mark_source_inventory_stale", lambda *_args: None)
+    monkeypatch.setattr(tasks, "enqueue_photo_job", lambda *_args: None)
+
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        db.add(source)
+        db.flush()
+        old_photo = Photo(
+            source_id=source.id,
+            file_path=str(original),
+            file_name=original.name,
+            availability="available",
+            processing_status="complete",
+        )
+        db.add(old_photo)
+        db.commit()
+        old_photo_id = old_photo.id
+
+    removed = client.delete(f"/api/photos/{old_photo_id}")
+    assert removed.status_code == 200
+
+    with test_session() as db:
+        source = db.scalar(select(Source).where(Source.root_path == str(photo_root)))
+        scan = Scan(source_id=source.id, status="scanning")
+        db.add(scan)
+        db.flush()
+        item = ScanItem(
+            scan_type="library",
+            scan_id=scan.id,
+            item_kind="file",
+            relative_path=original.name,
+            file_path=str(original),
+            status="queued",
+        )
+        db.add(item)
+        db.commit()
+        scan_id = scan.id
+        item_id = item.id
+
+    tasks.process_library_item.run(str(item_id), str(scan_id))
+
+    assert original.read_bytes() == b"unchanged original"
+    with test_session() as db:
+        recreated = db.scalar(
+            select(Photo).where(
+                Photo.source_id
+                == db.scalar(select(Source.id).where(Source.root_path == str(photo_root))),
+                Photo.file_path == str(original),
+            )
+        )
+        assert recreated is not None
+        assert recreated.id != old_photo_id
+        assert recreated.processing_status == "queued"
+        assert db.scalar(
+            select(PhotoJob.id).where(
+                PhotoJob.photo_id == recreated.id,
+                PhotoJob.status == "queued",
+            )
+        ) is not None
 
 
 def test_stale_library_scan_is_reported_and_can_be_recovered(

@@ -29,6 +29,11 @@ class PhotoResult(BaseModel):
     longitude: float | None
 
 
+class PhotoRemovalResult(BaseModel):
+    photo_id: UUID
+    message: str
+
+
 class ScanResult(BaseModel):
     id: UUID
     status: str

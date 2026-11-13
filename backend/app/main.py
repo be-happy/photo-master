@@ -32,6 +32,8 @@ from app.models import (
     Photo,
     PhotoFingerprint,
     PhotoJob,
+    PhotoVisualBucket,
+    PhotoVisualRegionBucket,
     Scan,
     ScanExclusion,
     ScanItem,
@@ -78,6 +80,7 @@ from app.schemas import (
     LibrarySourceFolder,
     LibrarySourceInventory,
     PhotoJobRecoveryResult,
+    PhotoRemovalResult,
     PhotoResult,
     PreviewIssue,
     PreviewIssueReport,
@@ -119,6 +122,7 @@ from app.tasks import (
     _finish_scan_item,
     scan_inbox,
     scan_library,
+    VIDEO_FRAME_COUNT,
     video_storyboard_fingerprints_current,
     migrate_misrouted_matching_tasks,
     migrate_legacy_matching_tasks,
@@ -4391,6 +4395,194 @@ def get_photo(photo_id: UUID) -> PhotoResult:
         if photo is None:
             raise HTTPException(status_code=404, detail="Photo not found")
         return PhotoResult.model_validate(photo, from_attributes=True)
+
+
+@app.delete("/api/photos/{photo_id}", response_model=PhotoRemovalResult)
+def remove_photo_from_library(photo_id: UUID) -> PhotoRemovalResult:
+    with SessionLocal() as db:
+        photo = db.scalar(
+            select(Photo).where(Photo.id == photo_id).with_for_update()
+        )
+        if photo is None:
+            raise HTTPException(status_code=404, detail="Photo not found")
+
+        active_job = db.scalar(
+            select(PhotoJob.id)
+            .where(
+                PhotoJob.photo_id == photo.id,
+                PhotoJob.status.in_(("queued", "processing")),
+            )
+            .limit(1)
+        )
+        if active_job is not None:
+            raise HTTPException(
+                status_code=409,
+                detail="Wait for this photo's processing work to finish before removing it.",
+            )
+
+        root = settings.photo_root.resolve()
+        relative_path = _relative_catalog_path(photo.file_path, root)
+        scan_item_path_conditions = [ScanItem.file_path == photo.file_path]
+        if relative_path is not None:
+            scan_item_path_conditions.append(
+                ScanItem.relative_path == relative_path
+            )
+        active_scan_item = db.scalar(
+            select(ScanItem.id)
+            .where(
+                ScanItem.scan_type == "library",
+                ScanItem.status.in_(("queued", "processing")),
+                or_(*scan_item_path_conditions),
+            )
+            .limit(1)
+        )
+        if active_scan_item is not None:
+            raise HTTPException(
+                status_code=409,
+                detail="Wait for queued or active Library item work covering this photo to finish before removing it.",
+            )
+
+        active_scans = db.scalars(
+            select(Scan).where(
+                Scan.source_id == photo.source_id,
+                Scan.status.in_(("queued", "scanning")),
+            )
+        ).all()
+        if any(
+            scan.scope_path is None
+            or relative_path is None
+            or relative_path == scan.scope_path
+            or relative_path.startswith(f"{scan.scope_path}/")
+            for scan in active_scans
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="Wait for the active Library scan covering this photo to finish before removing it.",
+            )
+
+        active_inbox_work = db.scalar(
+            select(ScanItem.id)
+            .where(
+                ScanItem.scan_type == "inbox",
+                ScanItem.item_kind.in_(("file", "match", "match_retry")),
+                ScanItem.status.in_(("queued", "processing")),
+            )
+            .limit(1)
+        )
+        active_matching_item = db.scalar(
+            select(InboxItem.id)
+            .where(InboxItem.status == "matching")
+            .limit(1)
+        )
+        active_inbox_scan = db.scalar(
+            select(InboxScan.id)
+            .where(InboxScan.status.in_(("queued", "scanning")))
+            .limit(1)
+        )
+        if (
+            active_inbox_work is not None
+            or active_matching_item is not None
+            or active_inbox_scan is not None
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="Wait for active Inbox processing or matching work to finish before removing a Library photo.",
+            )
+
+        preview_paths = {
+            library_preview_path(settings.preview_root, photo.id),
+            *(
+                storyboard_preview_path(settings.preview_root, photo.id, frame_index)
+                for frame_index in range(1, max(photo.video_frame_count, VIDEO_FRAME_COUNT))
+            ),
+        }
+        for preview_path in preview_paths:
+            try:
+                preview_path.unlink(missing_ok=True)
+            except OSError as error:
+                raise HTTPException(
+                    status_code=503,
+                    detail=f"Could not remove managed preview for {photo.file_name}: {error}",
+                ) from error
+
+        matched_item_ids = list(
+            db.scalars(
+                select(InboxMatch.inbox_item_id).where(
+                    InboxMatch.photo_id == photo.id
+                )
+            ).all()
+        )
+        db.execute(delete(InboxMatch).where(InboxMatch.photo_id == photo.id))
+        affected_scan_ids: set[UUID] = set()
+        for inbox_item_id in matched_item_ids:
+            inbox_item = db.get(InboxItem, inbox_item_id)
+            if inbox_item is None:
+                continue
+            remaining_match_types = set(
+                db.scalars(
+                    select(InboxMatch.match_type).where(
+                        InboxMatch.inbox_item_id == inbox_item.id
+                    )
+                ).all()
+            )
+            inbox_item.status = (
+                "exact_duplicate"
+                if "exact" in remaining_match_types
+                else "possible_match"
+                if remaining_match_types
+                else "unmatched"
+            )
+            affected_scan_ids.add(inbox_item.scan_id)
+
+        for inbox_scan_id in affected_scan_ids:
+            status_counts = dict(
+                db.execute(
+                    select(InboxItem.status, func.count())
+                    .where(InboxItem.scan_id == inbox_scan_id)
+                    .group_by(InboxItem.status)
+                ).all()
+            )
+            inbox_scan = db.get(InboxScan, inbox_scan_id)
+            if inbox_scan is not None:
+                inbox_scan.total_items = sum(status_counts.values())
+                inbox_scan.exact_matches = status_counts.get("exact_duplicate", 0)
+                inbox_scan.possible_matches = status_counts.get("possible_match", 0)
+                inbox_scan.unmatched = status_counts.get("unmatched", 0)
+                inbox_scan.damaged = status_counts.get("damaged", 0)
+
+        db.execute(delete(PhotoJob).where(PhotoJob.photo_id == photo.id))
+        db.execute(
+            update(ScanItem)
+            .where(
+                ScanItem.scan_type == "library",
+                ScanItem.photo_id == photo.id,
+            )
+            .values(photo_id=None)
+        )
+        db.execute(
+            delete(PhotoVisualBucket).where(PhotoVisualBucket.photo_id == photo.id)
+        )
+        db.execute(
+            delete(PhotoVisualRegionBucket).where(
+                PhotoVisualRegionBucket.photo_id == photo.id
+            )
+        )
+        db.execute(
+            delete(PhotoFingerprint).where(PhotoFingerprint.photo_id == photo.id)
+        )
+        db.delete(photo)
+        db.commit()
+
+    mark_source_inventory_stale(
+        control_redis, [relative_path] if relative_path is not None else None
+    )
+    return PhotoRemovalResult(
+        photo_id=photo_id,
+        message=(
+            "Removed the catalog entry and managed previews. "
+            "The original file was not changed; a later Library scan can add it again."
+        ),
+    )
 
 
 @app.post("/api/photos/{photo_id}/rescan", response_model=ScanResult, status_code=202)
