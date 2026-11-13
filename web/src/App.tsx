@@ -1049,6 +1049,8 @@ function App() {
   const [previewVersion, setPreviewVersion] = useState(0);
   const [reprocessingPhotoId, setReprocessingPhotoId] = useState<string | null>(null);
   const [removingPhotoId, setRemovingPhotoId] = useState<string | null>(null);
+  const [photoRemovalConfirmationId, setPhotoRemovalConfirmationId] = useState<string | null>(null);
+  const [photoRemovalError, setPhotoRemovalError] = useState<string | null>(null);
   const [selectedInboxItem, setSelectedInboxItem] = useState<InboxItem | null>(null);
   const [inboxReviewSession, setInboxReviewSession] = useState<InboxReviewSession | null>(null);
   const [retryingInboxItemIds, setRetryingInboxItemIds] = useState<Set<string>>(() => new Set());
@@ -1649,16 +1651,10 @@ function App() {
   }
 
   async function removePhotoFromLibrary(photo: Photo) {
-    if (
-      !window.confirm(
-        `Remove "${photo.file_name}" (${photo.file_path}) from the Library catalog? Its original file will not be changed or moved. A later Library scan can add it again as a new item.`,
-      )
-    ) {
-      return;
-    }
-
     setBusy(true);
     setRemovingPhotoId(photo.id);
+    setPhotoRemovalError(null);
+    setPhotoRemovalConfirmationId(null);
     setNotice("");
     try {
       const result = await api<{ photo_id: string; message: string }>(
@@ -1672,11 +1668,11 @@ function App() {
       setSourceReload((value) => value + 1);
       setNotice(result.message);
     } catch (error) {
-      setNotice(
-        error instanceof Error
-          ? error.message
-          : "Could not remove this photo from the Library catalog.",
-      );
+      const message = error instanceof Error
+        ? error.message
+        : "Could not remove this photo from the Library catalog.";
+      setPhotoRemovalError(message);
+      setNotice(message);
     } finally {
       setBusy(false);
       setRemovingPhotoId(null);
@@ -4149,6 +4145,8 @@ function App() {
                     type="button"
                     onClick={() => {
                       setPreviewVersion(0);
+                      setPhotoRemovalConfirmationId(null);
+                      setPhotoRemovalError(null);
                       setSelectedPhoto(photo);
                     }}
                     aria-label={`Preview ${photo.file_name}`}
@@ -4508,6 +4506,49 @@ function App() {
             <div className="lightbox-info">
               <h2>{selectedPhoto.file_name}</h2>
               <p>{selectedPhoto.file_path}</p>
+              {photoRemovalConfirmationId === selectedPhoto.id ? (
+                <div className="photo-removal-confirmation">
+                  <p>
+                    Remove this catalog entry and its managed previews? The original
+                    file will not be changed or moved. A later scan can add it again
+                    as a new item.
+                  </p>
+                  <div>
+                    <button
+                      className="button quiet preview-remove"
+                      type="button"
+                      disabled={busy || removingPhotoId === selectedPhoto.id}
+                      onClick={() => void removePhotoFromLibrary(selectedPhoto)}
+                    >
+                      {removingPhotoId === selectedPhoto.id
+                        ? "Removing…"
+                        : "Confirm removal"}
+                    </button>
+                    <button
+                      className="button quiet"
+                      type="button"
+                      disabled={busy}
+                      onClick={() => setPhotoRemovalConfirmationId(null)}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <button
+                  className="button quiet preview-remove"
+                  type="button"
+                  disabled={busy || removingPhotoId === selectedPhoto.id}
+                  onClick={() => setPhotoRemovalConfirmationId(selectedPhoto.id)}
+                >
+                  Remove from Library
+                </button>
+              )}
+              {photoRemovalError && (
+                <p className="job-error-detail" role="alert">
+                  {photoRemovalError}
+                </p>
+              )}
               {selectedPhoto.processing_error && (
                 <p className="job-error-detail">{selectedPhoto.processing_error}</p>
               )}
@@ -4561,16 +4602,6 @@ function App() {
               {selectedPhoto.availability === "missing" && (
                 <p className="missing-detail">The original is unavailable; this cached preview remains in the catalog.</p>
               )}
-              <button
-                className="button quiet preview-remove"
-                type="button"
-                disabled={busy || removingPhotoId === selectedPhoto.id}
-                onClick={() => void removePhotoFromLibrary(selectedPhoto)}
-              >
-                {removingPhotoId === selectedPhoto.id
-                  ? "Removing…"
-                  : "Remove from Library"}
-              </button>
             </div>
           </section>
         </div>

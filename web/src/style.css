@@ -157,6 +157,9 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
 .detail-row { display: grid; gap: 12px; margin-top: 23px; color: #d1d4c9; font-size: 11px; }
 .preview-reprocess { margin-top: 22px; }
 .preview-remove { display: block; margin-top: 10px; border-color: #70463b; color: #efb09a; }
+.photo-removal-confirmation { margin-top: 12px; padding: 10px; border: 1px solid #70463b; border-radius: 6px; background: #30231f; }
+.photo-removal-confirmation p { margin: 0; color: #f0c2b1; font-size: 10px; line-height: 1.5; }
+.photo-removal-confirmation > div { display: flex; flex-wrap: wrap; gap: 7px; }
 .missing-detail { margin-top: 22px; color: #e2bd77 !important; }
 .lightbox-close { position: absolute; z-index: 1; top: 10px; right: 10px; width: 32px; height: 32px; border: 1px solid #65675e; border-radius: 50%; color: #fff; background: #171815c9; font-size: 21px; }
 
