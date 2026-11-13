@@ -1538,6 +1538,19 @@ def video_storyboard_fingerprints_current(value: str | None) -> bool:
     return _decode_storyboard_fingerprints(value) is not None
 
 
+def _lock_match_photos(db, photo_ids: list[UUID]) -> dict[UUID, Photo]:
+    if not photo_ids:
+        return {}
+    return {
+        photo.id: photo
+        for photo in db.scalars(
+            select(Photo)
+            .where(Photo.id.in_(set(photo_ids)))
+            .with_for_update(read=True, of=Photo)
+        ).all()
+    }
+
+
 @contextmanager
 def _video_match_sample_paths(
     storyboard_paths: list[Path],
@@ -3001,6 +3014,12 @@ def process_inbox_match(self, item_id: str, scan_id_text: str) -> None:
                     )
                 ).all()
             )
+            locked_exact_photos = _lock_match_photos(db, exact_photo_ids)
+            exact_photo_ids = [
+                photo_id
+                for photo_id in exact_photo_ids
+                if photo_id in locked_exact_photos
+            ]
             match_metrics: dict[str, int | float] = {
                 "exact_lookup_ms": (
                     time.perf_counter() - exact_lookup_started
@@ -3113,6 +3132,14 @@ def process_inbox_match(self, item_id: str, scan_id_text: str) -> None:
                         if inbox_item.visual_hash and inbox_item.visual_color_hash
                         else []
                     )
+                locked_candidates = _lock_match_photos(
+                    db, [photo.id for photo, _distance in candidates]
+                )
+                candidates = [
+                    (locked_candidates[photo.id], distance)
+                    for photo, distance in candidates
+                    if photo.id in locked_candidates
+                ]
                 inbox_item.status = "possible_match" if candidates else "unmatched"
                 db.add_all(
                     InboxMatch(

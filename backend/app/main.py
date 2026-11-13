@@ -4460,35 +4460,6 @@ def remove_photo_from_library(photo_id: UUID) -> PhotoRemovalResult:
                 detail="Wait for the active Library scan covering this photo to finish before removing it.",
             )
 
-        active_inbox_work = db.scalar(
-            select(ScanItem.id)
-            .where(
-                ScanItem.scan_type == "inbox",
-                ScanItem.item_kind.in_(("file", "match", "match_retry")),
-                ScanItem.status.in_(("queued", "processing")),
-            )
-            .limit(1)
-        )
-        active_matching_item = db.scalar(
-            select(InboxItem.id)
-            .where(InboxItem.status == "matching")
-            .limit(1)
-        )
-        active_inbox_scan = db.scalar(
-            select(InboxScan.id)
-            .where(InboxScan.status.in_(("queued", "scanning")))
-            .limit(1)
-        )
-        if (
-            active_inbox_work is not None
-            or active_matching_item is not None
-            or active_inbox_scan is not None
-        ):
-            raise HTTPException(
-                status_code=409,
-                detail="Wait for active Inbox processing or matching work to finish before removing a Library photo.",
-            )
-
         preview_paths = {
             library_preview_path(settings.preview_root, photo.id),
             *(

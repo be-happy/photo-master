@@ -935,7 +935,7 @@ def test_remove_missing_video_clears_storyboards(test_client, monkeypatch, tmp_p
         assert db.get(Photo, photo_id) is None
 
 
-def test_remove_photo_rejects_queued_work_or_overlapping_scan(
+def test_remove_photo_rejects_queued_work_or_overlapping_scan_but_allows_inbox_work(
     test_client, monkeypatch, tmp_path
 ) -> None:
     client, test_session = test_client
@@ -1009,14 +1009,42 @@ def test_remove_photo_rejects_queued_work_or_overlapping_scan(
         db.query(Scan).filter(Scan.status == "scanning").update(
             {Scan.status: "completed"}
         )
-        db.add(InboxScan(status="scanning"))
+        inbox_scan = InboxScan(status="scanning", items_total=1)
+        db.add(inbox_scan)
+        db.flush()
+        db.add_all(
+            [
+                InboxItem(
+                    scan_id=inbox_scan.id,
+                    relative_path="incoming.jpg",
+                    file_name="incoming.jpg",
+                    status="matching",
+                ),
+                ScanItem(
+                    scan_type="inbox",
+                    scan_id=inbox_scan.id,
+                    item_kind="match",
+                    relative_path="incoming.jpg",
+                    file_path=str(tmp_path / "inbox" / "incoming.jpg"),
+                    status="processing",
+                ),
+                ScanItem(
+                    scan_type="inbox",
+                    scan_id=inbox_scan.id,
+                    item_kind="file",
+                    relative_path="still-processing.jpg",
+                    file_path=str(tmp_path / "inbox" / "still-processing.jpg"),
+                    status="processing",
+                ),
+            ]
+        )
         db.commit()
 
     inbox_response = client.delete(f"/api/photos/{photo_id}")
-    assert inbox_response.status_code == 409
-    assert "active Inbox processing or matching" in inbox_response.json()["detail"]
+    assert inbox_response.status_code == 200
     with test_session() as db:
-        assert db.get(Photo, photo_id) is not None
+        assert db.get(Photo, photo_id) is None
+
 
 
 def test_removed_photo_is_recreated_as_new_on_library_scan(

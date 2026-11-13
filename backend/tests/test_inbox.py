@@ -503,6 +503,96 @@ def test_legacy_inbox_fingerprint_task_does_not_read_or_refresh_library_photo(
         assert db.get(ScanItem, item_id).status == "complete"
 
 
+def test_active_inbox_match_does_not_restore_removed_library_photo(
+    inbox_client, monkeypatch
+) -> None:
+    client, test_session, photo_root, inbox_root = inbox_client
+    library_path = photo_root / "removed.jpg"
+    inbox_path = inbox_root / "incoming.jpg"
+    library_path.write_bytes(b"library original")
+    inbox_path.write_bytes(b"inbox original")
+    monkeypatch.setattr(main, "mark_source_inventory_stale", lambda *_args: None)
+
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        inbox_scan = InboxScan(status="scanning", items_total=1)
+        db.add_all([source, inbox_scan])
+        db.flush()
+        photo = Photo(
+            source_id=source.id,
+            file_path=str(library_path),
+            file_name=library_path.name,
+            availability="available",
+        )
+        db.add(photo)
+        db.flush()
+        photo_id = photo.id
+        stale_candidate = Photo(
+            id=photo.id,
+            source_id=source.id,
+            file_path=photo.file_path,
+            file_name=photo.file_name,
+        )
+        inbox_item = InboxItem(
+            scan_id=inbox_scan.id,
+            relative_path=inbox_path.name,
+            file_name=inbox_path.name,
+            file_size=inbox_path.stat().st_size,
+            modified_ns=inbox_path.stat().st_mtime_ns,
+            sha256="c" * 64,
+            visual_hash=":".join(["0000000000000000"] * 8),
+            visual_color_hash="11" * 24,
+            status="matching",
+        )
+        db.add(inbox_item)
+        db.flush()
+        scan_item = ScanItem(
+            scan_type="inbox",
+            scan_id=inbox_scan.id,
+            item_kind="match",
+            relative_path=inbox_item.relative_path,
+            file_path=str(inbox_path),
+            status="processing",
+        )
+        db.add_all(
+            [
+                PhotoFingerprint(
+                    photo_id=photo_id,
+                    file_size=library_path.stat().st_size,
+                    modified_ns=library_path.stat().st_mtime_ns,
+                    sha256="a" * 64,
+                    visual_hash=":".join(["0000000000000000"] * 8),
+                    visual_color_hash="11" * 24,
+                    visual_region_hashes="[]",
+                ),
+                scan_item,
+            ]
+        )
+        db.commit()
+        inbox_item_id = inbox_item.id
+        scan_item_id = scan_item.id
+        inbox_scan_id = inbox_scan.id
+
+    monkeypatch.setattr(
+        tasks,
+        "_visual_candidates",
+        lambda *_args, **_kwargs: [(stale_candidate, 0)],
+    )
+
+    removal_response = client.delete(f"/api/photos/{photo_id}")
+    assert removal_response.status_code == 200
+
+    tasks.process_inbox_match.run(str(scan_item_id), str(inbox_scan_id))
+
+    with test_session() as db:
+        inbox_item = db.get(InboxItem, inbox_item_id)
+        assert inbox_item.status == "unmatched"
+        assert db.scalar(
+            select(InboxMatch).where(InboxMatch.inbox_item_id == inbox_item_id)
+        ) is None
+        assert db.get(Photo, photo_id) is None
+
+
 def test_inbox_scan_does_not_backfill_missing_library_fingerprint(
     inbox_client, monkeypatch
 ) -> None:
