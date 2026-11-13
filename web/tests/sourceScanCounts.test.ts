@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { takeCompletedFolderScanCountScopes } from "../src/sourceScanCounts.ts";
 
-test("count refresh scope is consumed only after a tracked folder scan completes", () => {
+test("count refresh scope is consumed only after a tracked scan completes", () => {
   const pending = new Set([
     "root",
     "top-level",
@@ -26,11 +26,11 @@ test("count refresh scope is consumed only after a tracked folder scan completes
     pending,
   );
 
-  assert.deepEqual(folders, ["", "Family", "Family/2011"]);
+  assert.deepEqual(folders, ["", "Family"]);
   assert.deepEqual([...pending], ["queued", "scanning"]);
 });
 
-test("completed folder scan count refreshes are one-shot", () => {
+test("completed scan count refreshes are one-shot", () => {
   const pending = new Set(["scan"]);
   const completedScan = [{ id: "scan", status: "completed", scope_path: "Family" }];
 

@@ -790,7 +790,7 @@ def test_source_counts_recalculate_for_selected_scope_and_preserve_stale_markers
         "/api/library/source?folder=album/nested"
     ).json()
     assert nested["counts"]["processing_incomplete"] == 1
-    assert nested["counts_stale"] is True
+    assert nested["counts_stale"] is False
     album_after_nested_refresh = client.get(
         "/api/library/source?folder=album"
     ).json()
@@ -814,7 +814,7 @@ def test_source_counts_recalculate_for_selected_scope_and_preserve_stale_markers
         "album/nested": False,
         "album/other": False,
     }
-    assert client.get("/api/library/source").json()["counts_stale"] is True
+    assert client.get("/api/library/source").json()["counts_stale"] is False
 
     calculate_source_counts(client)
     assert client.get("/api/library/source").json()["counts_stale"] is False
@@ -1085,13 +1085,87 @@ def test_source_summary_cache_skips_repeated_catalog_and_preview_checks(
     stale_result = client.get("/api/library/source").json()
     assert stale_result["counts"] == second_result["counts"]
     assert stale_result["counts_stale"] is True
-    assert checked_photo_ids == [photo_id]
+    assert checked_photo_ids == [photo_id, photo_id]
 
-    calculate_source_counts(client)
     refreshed_result = client.get("/api/library/source").json()
     assert refreshed_result["counts"] == second_result["counts"]
     assert refreshed_result["counts_stale"] is False
     assert checked_photo_ids == [photo_id, photo_id]
+
+
+def test_stale_source_counts_auto_refresh_once_and_keep_failure_visible(
+    exclusion_app, monkeypatch
+) -> None:
+    client, test_session, photo_root = exclusion_app
+    photo_path = photo_root / "album" / "nested" / "photo.jpg"
+    photo_path.parent.mkdir(parents=True)
+    photo_path.write_bytes(b"cataloged")
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        db.add(source)
+        db.flush()
+        photo = Photo(
+            source_id=source.id,
+            file_path=str(photo_path),
+            file_name=photo_path.name,
+            processing_status="complete",
+        )
+        db.add(photo)
+        db.commit()
+        photo_id = photo.id
+
+    calculate_source_counts(client)
+    with test_session() as db:
+        db.get(Photo, photo_id).processing_status = "failed"
+        db.commit()
+    main.mark_source_inventory_stale(
+        main.control_redis, ["album/nested/photo.jpg"]
+    )
+
+    scheduled = []
+
+    def capture_background_task(self, func, *args, **kwargs):
+        scheduled.append((func, args, kwargs))
+
+    monkeypatch.setattr(BackgroundTasks, "add_task", capture_background_task)
+    first = client.get("/api/library/source?folder=album/nested").json()
+    second = client.get("/api/library/source?folder=album/nested").json()
+    assert first["counts_stale"] is True
+    assert first["refresh_pending"] is True
+    assert second["refresh_pending"] is True
+    assert len(scheduled) == 1
+    assert scheduled[0][1][-1] == "album"
+
+    original_build_summary = main._build_library_source_summary
+
+    def fail_summary(*_args, **_kwargs):
+        raise OSError("summary unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(main, "_build_library_source_summary", fail_summary)
+        func, args, kwargs = scheduled[0]
+        func(*args, **kwargs)
+
+    failed = client.get("/api/library/source?folder=album/nested").json()
+    assert failed["counts_stale"] is True
+    assert failed["refresh_pending"] is False
+    assert "summary unavailable" in failed["refresh_error"]
+    assert len(scheduled) == 1
+
+    retry = client.post(
+        "/api/library/source/counts", params={"folder": "album"}
+    )
+    assert retry.status_code == 202
+    assert len(scheduled) == 2
+    func, args, kwargs = scheduled[1]
+    with monkeypatch.context() as patch:
+        patch.setattr(main, "_build_library_source_summary", original_build_summary)
+        func(*args, **kwargs)
+
+    refreshed = client.get("/api/library/source?folder=album/nested").json()
+    assert refreshed["counts_stale"] is False
+    assert refreshed["refresh_pending"] is False
+    assert refreshed["counts"]["processing_incomplete"] == 1
 
 
 def test_finalized_library_scan_invalidates_source_summary(

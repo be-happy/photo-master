@@ -1232,6 +1232,29 @@ def _refresh_library_source_summary(
         )
 
 
+def _schedule_library_source_summary_refresh(
+    background_tasks: BackgroundTasks,
+    source_id: UUID,
+    root: Path,
+    folder: str,
+) -> tuple[bool, bool]:
+    generation = source_inventory_generation(control_redis)
+    token, pending = claim_source_inventory_refresh(
+        control_redis, str(source_id), generation
+    )
+    if token is None:
+        return False, pending
+    background_tasks.add_task(
+        _refresh_library_source_summary,
+        source_id,
+        root,
+        generation,
+        token,
+        folder,
+    )
+    return True, False
+
+
 @app.post("/api/library/source/counts", status_code=202)
 def refresh_library_source_counts(
     background_tasks: BackgroundTasks,
@@ -1246,11 +1269,10 @@ def refresh_library_source_counts(
             status_code=409,
             detail="Scan the Library before calculating Source counts.",
         )
-    generation = source_inventory_generation(control_redis)
-    token, pending = claim_source_inventory_refresh(
-        control_redis, str(source.id), generation
+    scheduled, pending = _schedule_library_source_summary_refresh(
+        background_tasks, source.id, root, normalized_folder
     )
-    if token is None:
+    if not scheduled:
         if pending:
             raise HTTPException(
                 status_code=409,
@@ -1260,14 +1282,6 @@ def refresh_library_source_counts(
             status_code=503,
             detail="Could not start the Library Source count calculation.",
         )
-    background_tasks.add_task(
-        _refresh_library_source_summary,
-        source.id,
-        root,
-        generation,
-        token,
-        normalized_folder,
-    )
     return {
         "folder": normalized_folder,
         "message": (
@@ -1280,6 +1294,7 @@ def refresh_library_source_counts(
 
 @app.get("/api/library/source", response_model=LibrarySourceInventory)
 def library_source_inventory(
+    background_tasks: BackgroundTasks,
     folder: str = Query(default=""),
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
@@ -1344,13 +1359,6 @@ def library_source_inventory(
                 "folder_counts": {},
                 "folders": {},
             }
-
-    refresh_pending = False
-    refresh_error = None
-    if source_id is not None:
-        refresh_pending, refresh_error = get_source_inventory_refresh_state(
-            control_redis, str(source_id), generation
-        )
 
     folders = {
         folder_path: name
@@ -1799,6 +1807,8 @@ def library_source_inventory(
                     )
                 )
 
+    refresh_pending = False
+    refresh_error = None
     stale_folders = get_source_inventory_stale_folders(control_redis)
     folder_stale = (
         "*" in stale_folders
@@ -1810,12 +1820,36 @@ def library_source_inventory(
     library_counts_stale = (
         "*" in stale_folders or LIBRARY_STALE_MARKER in stale_folders
     )
+    counts_stale = folder_stale if normalized_folder else library_counts_stale
+    if source_id is not None:
+        refresh_pending, refresh_error = get_source_inventory_refresh_state(
+            control_redis, str(source_id), generation
+        )
+    if (
+        source_id is not None
+        and counts_stale
+        and not refresh_pending
+        and not refresh_error
+    ):
+        refresh_folder = (
+            "" if not normalized_folder else normalized_folder.split("/", 1)[0]
+        )
+        scheduled, pending = _schedule_library_source_summary_refresh(
+            background_tasks, source_id, root, refresh_folder
+        )
+        if not scheduled and not pending:
+            refresh_error = "Could not start the automatic Library Source count refresh."
+        refresh_pending, stored_refresh_error = get_source_inventory_refresh_state(
+            control_redis, str(source_id), generation
+        )
+        if stored_refresh_error:
+            refresh_error = stored_refresh_error
     return LibrarySourceInventory(
         root=str(root),
         source_status=source_status,
         last_scan_at=last_scan_at,
         refresh_pending=refresh_pending,
-        counts_stale=folder_stale if normalized_folder else library_counts_stale,
+        counts_stale=counts_stale,
         refresh_error=refresh_error,
         folder=normalized_folder,
         folder_available=folder_available,

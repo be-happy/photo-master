@@ -871,7 +871,7 @@ function LibrarySourceCountsView({
       {countItems.map(([label, count], index) => {
         const staleCatalogCount = index === 0 && known && stale;
         const value = known ? count.toLocaleString() : "?";
-        const tooltip = `${label}${stale && known ? " — Previous count; recalculate to update" : ""}`;
+        const tooltip = `${label}${stale && known ? " — Previous count; refresh pending" : ""}`;
         return (
           <Fragment key={label}>
             {index > 0 && (
@@ -996,7 +996,7 @@ function App() {
   >("library");
   const [scans, setScans] = useState<Scan[]>([]);
   const [inboxScans, setInboxScans] = useState<InboxScan[]>([]);
-  const folderScansAwaitingCountRefresh = useRef(new Set<string>());
+  const libraryScansAwaitingCountRefresh = useRef(new Set<string>());
   const [workers, setWorkers] = useState<WorkerState>({
     paused: false,
     pending_jobs: 0,
@@ -1226,7 +1226,7 @@ function App() {
   useEffect(() => {
     const folders = takeCompletedFolderScanCountScopes(
       scans,
-      folderScansAwaitingCountRefresh.current,
+      libraryScansAwaitingCountRefresh.current,
     );
     for (const folder of folders) {
       void recalculateSourceCounts(folder);
@@ -1535,6 +1535,7 @@ function App() {
     setBusy(true);
     try {
       const scan = await api<Scan>("/scans", { method: "POST" });
+      libraryScansAwaitingCountRefresh.current.add(scan.id);
       await refresh(false);
       setNotice(scan.message ?? "");
     } catch (error) {
@@ -1560,7 +1561,7 @@ function App() {
         method: "POST",
         body: JSON.stringify({ folder }),
       });
-      folderScansAwaitingCountRefresh.current.add(scan.id);
+      libraryScansAwaitingCountRefresh.current.add(scan.id);
       await refresh(false);
       setSourceReload((value) => value + 1);
       setNotice(scan.message ?? `Started a scan of ${folderLabel}.`);
@@ -1581,6 +1582,13 @@ function App() {
       notify(result.message);
       setSourceReload((value) => value + 1);
     } catch (error) {
+      if (
+        error instanceof Error
+        && error.message === "A Library Source count calculation is already running."
+      ) {
+        setSourceReload((value) => value + 1);
+        return;
+      }
       notify(
         error instanceof Error
           ? error.message
@@ -3090,9 +3098,11 @@ function App() {
                       )}
                       {sourceInventory.counts_stale && (
                         <p className="source-refresh-status" role="status">
-                          {sourceFolder
-                            ? `~ marks previous counts; recalculate ${sourceFolder.split("/")[0]} or the whole Library to update them.`
-                            : "~ marks previous counts; recalculate the whole Library to update them."}
+                          {sourceInventory.refresh_error
+                            ? `${sourceFolder ? `~ marks previous counts for ${sourceFolder.split("/")[0]}` : "~ marks previous whole-Library counts"}; refresh failed. Use Calculate counts to retry.`
+                            : sourceFolder
+                              ? `~ marks previous counts for ${sourceFolder.split("/")[0]}; refreshing automatically.`
+                              : "~ marks previous whole-Library counts; refreshing automatically."}
                         </p>
                       )}
                       {sourceInventory.refresh_error && (
