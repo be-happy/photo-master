@@ -69,10 +69,11 @@ This document tracks completed and planned work. Checked items are complete. See
   - Keep the existing three storyboard previews shown in the UI, and fingerprint seven evenly spaced video frames for matching. Reuse the visible previews at 10%, 50%, and 90%; extract the four intermediate samples temporarily.
   - Identify low-information frames using grayscale standard deviation, rejecting black/near-blank frames without automatically excluding dark but detailed scenes. Exclude those frames from matching evidence.
   - Compare corresponding normalized positions and require at least two informative frame pairs to pass the existing visual criteria before suggesting a possible match. Rank candidates by informative-frame support and distance; if too few informative pairs exist, report no possible match rather than relying on blank-frame similarity.
+  - When both video durations are available, reject candidates whose durations differ by more than 4:1 to avoid treating a few coincidentally similar frames as evidence for unrelated clips.
   - Preserve the Inbox rule against reading Library originals. Store the expanded per-frame fingerprint/quality data compactly, and keep additional analysis frames temporary rather than expanding the visible storyboard.
   - Version the Library fingerprint refresh so all existing Library videos are reprocessed once with the new sample format; preserve deferred handling for unavailable originals. Reanalyze accessible Inbox videos with stale sample data before retrying their match.
   - Cover black and near-blank false positives, dark but detailed footage, valid re-encoded matches, clips with too few informative samples, the reported `MOV02540.MPG` false-positive pattern, stale fingerprint refresh, and read-only original preservation. Update README and run focused backend tests.
-  - Validation: all 191 backend tests pass, including the blank-frame regression, dark-detail classification, seven-sample extraction, stale Library refresh, and Inbox retry coverage.
+  - Validation: backend tests cover blank-frame and duration-mismatch false positives, dark-detail classification, seven-sample extraction, stale Library refresh, and Inbox retry behavior.
 
 - [x] Reprocess existing Library video fingerprints, deferring videos whose originals are unavailable:
   - Provide a one-time bulk operation for already cataloged videos. Queue eligible videos whose originals are accessible, without changing or moving originals.

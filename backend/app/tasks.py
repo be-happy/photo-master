@@ -181,6 +181,7 @@ _VISUAL_MATCH_PROGRESS_INTERVAL = 1000
 _MAX_VIDEO_FRAME_HASH_DISTANCE = 8
 _MIN_VIDEO_FRAME_COLOR_SIMILARITY = 0.7
 _MIN_VIDEO_FRAME_SUPPORT = 2
+_MIN_VIDEO_DURATION_RATIO = 0.25
 _MAX_VIDEO_MATCH_RESULTS = 5
 
 
@@ -1521,8 +1522,22 @@ def _decode_storyboard_fingerprints(
 
 
 def _video_storyboard_distance(
-    query_value: str | None, catalog_value: str | None
+    query_value: str | None,
+    catalog_value: str | None,
+    query_duration_seconds: float | None = None,
+    catalog_duration_seconds: float | None = None,
 ) -> tuple[int, int] | None:
+    if (
+        query_duration_seconds is not None
+        and catalog_duration_seconds is not None
+        and query_duration_seconds > 0
+        and catalog_duration_seconds > 0
+        and min(query_duration_seconds, catalog_duration_seconds)
+        / max(query_duration_seconds, catalog_duration_seconds)
+        < _MIN_VIDEO_DURATION_RATIO
+    ):
+        return None
+
     query_frames = _decode_storyboard_fingerprints(query_value)
     catalog_frames = _decode_storyboard_fingerprints(catalog_value)
     if query_frames is None or catalog_frames is None:
@@ -1597,6 +1612,7 @@ def _video_visual_candidates(
     storyboard_fingerprints: str | None,
     metrics: dict[str, int | float] | None = None,
     progress_callback: Callable[[int, int], None] | None = None,
+    query_duration_seconds: float | None = None,
 ) -> list[tuple[Photo, int]]:
     if _decode_storyboard_fingerprints(storyboard_fingerprints) is None:
         return []
@@ -1605,6 +1621,7 @@ def _video_visual_candidates(
         select(
             Photo.id,
             Photo.file_path,
+            Photo.video_duration_seconds,
             PhotoFingerprint.storyboard_fingerprints,
         )
         .join(PhotoFingerprint, PhotoFingerprint.photo_id == Photo.id)
@@ -1624,11 +1641,19 @@ def _video_visual_candidates(
 
     scoring_started = time.perf_counter()
     ranked_candidates = []
-    for row_index, (photo_id, file_path, catalog_fingerprints) in enumerate(
+    for row_index, (
+        photo_id,
+        file_path,
+        catalog_duration_seconds,
+        catalog_fingerprints,
+    ) in enumerate(
         rows, start=1
     ):
         score = _video_storyboard_distance(
-            storyboard_fingerprints, catalog_fingerprints
+            storyboard_fingerprints,
+            catalog_fingerprints,
+            query_duration_seconds,
+            catalog_duration_seconds,
         )
         if score is not None:
             support, distance = score
@@ -3638,6 +3663,7 @@ def process_inbox_match(self, item_id: str, scan_id_text: str) -> None:
                         storyboard_fingerprints,
                         match_metrics,
                         report_candidate_progress,
+                        query_duration_seconds=inbox_item.video_duration_seconds,
                     )
                 else:
                     _set_active_task_stage(

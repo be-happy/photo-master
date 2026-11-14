@@ -1523,6 +1523,52 @@ def test_video_visual_candidates_are_available_video_only_and_limited(
     assert metrics["visual_candidate_photo_load_ms"] >= 0
 
 
+def test_video_visual_candidates_reject_extreme_duration_mismatch(
+    inbox_client,
+) -> None:
+    _client, test_session, photo_root, _inbox_root = inbox_client
+    frame = {
+        "hash": "0000000000000000",
+        "color": "11" * 24,
+        "informative": True,
+    }
+    fingerprints = json.dumps([frame] * tasks.VIDEO_MATCH_SAMPLE_COUNT)
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        db.add(source)
+        db.flush()
+        path = photo_root / "short-video.mov"
+        photo = Photo(
+            source_id=source.id,
+            file_path=str(path),
+            file_name=path.name,
+            availability="available",
+            is_video=True,
+            video_duration_seconds=2.6,
+        )
+        db.add(photo)
+        db.flush()
+        db.add(
+            PhotoFingerprint(
+                photo_id=photo.id,
+                file_size=1,
+                modified_ns=0,
+                sha256="0" * 64,
+                storyboard_fingerprints=fingerprints,
+            )
+        )
+        db.flush()
+
+        assert tasks._video_visual_candidates(
+            db, fingerprints, query_duration_seconds=284.33
+        ) == []
+        candidates = tasks._video_visual_candidates(
+            db, fingerprints, query_duration_seconds=10.0
+        )
+
+    assert [candidate.id for candidate, _distance in candidates] == [photo.id]
+
+
 def test_incomplete_inbox_scan_does_not_reconcile_unsupported_files(
     inbox_client, monkeypatch
 ) -> None:
