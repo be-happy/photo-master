@@ -3203,7 +3203,6 @@ function App() {
                   disabled={
                     busy ||
                     sourceLoading ||
-                    sourceInventory?.scan_active ||
                     !sourceInventory?.folder_available
                   }
                 >
@@ -3384,7 +3383,6 @@ function App() {
                               disabled={
                                 busy ||
                                 sourceLoading ||
-                                sourceInventory.scan_active ||
                                 folder.available === false
                               }
                               onClick={() => void startFolderScan(folder.relative_path)}
