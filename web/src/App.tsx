@@ -332,6 +332,8 @@ type LibrarySourceInventory = {
   refresh_pending: boolean;
   counts_stale: boolean;
   refresh_error: string | null;
+  scan_active: boolean;
+  scan_scope_path: string | null;
   folder: string;
   folder_available: boolean;
   folder_is_new: boolean;
@@ -854,10 +856,12 @@ function LibrarySourceCountsView({
   counts,
   known = true,
   stale = false,
+  updating = false,
 }: {
   counts: LibrarySourceCounts;
   known?: boolean;
   stale?: boolean;
+  updating?: boolean;
 }) {
   const countItems = [
     ["Catalog photos", counts.cataloged_photos],
@@ -869,9 +873,15 @@ function LibrarySourceCountsView({
   return (
     <div className="source-folder-counts" role="group" aria-label="Catalog photo counts">
       {countItems.map(([label, count], index) => {
-        const staleCatalogCount = index === 0 && known && stale;
+        const staleCatalogCount = index === 0 && known && stale && !updating;
         const value = known ? count.toLocaleString() : "?";
-        const tooltip = `${label}${stale && known ? " — Previous count; refresh pending" : ""}`;
+        const tooltip = `${label}${
+          updating
+            ? " — Updating during a scan; this count may be incomplete"
+            : stale && known
+              ? " — Previous count; refresh pending"
+              : ""
+        }`;
         return (
           <Fragment key={label}>
             {index > 0 && (
@@ -892,6 +902,21 @@ function LibrarySourceCountsView({
         );
       })}
     </div>
+  );
+}
+
+function sourceFolderCountsUpdating(
+  folder: string,
+  scanActive: boolean,
+  scanScopePath: string | null,
+): boolean {
+  if (!scanActive) return false;
+  if (!scanScopePath) return true;
+  return (
+    !folder ||
+    folder === scanScopePath ||
+    folder.startsWith(`${scanScopePath}/`) ||
+    scanScopePath.startsWith(`${folder}/`)
   );
 }
 
@@ -1349,13 +1374,18 @@ function App() {
   }, [activeView, sourceFolder, sourceOffset, sourceReload, sourceStatusFilters]);
 
   useEffect(() => {
-    if (activeView !== "source" || !sourceInventory?.refresh_pending) return;
+    if (
+      activeView !== "source" ||
+      (!sourceInventory?.refresh_pending && !sourceInventory?.scan_active)
+    ) {
+      return;
+    }
     const timer = window.setInterval(
       () => setSourceReload((current) => current + 1),
       1500,
     );
     return () => window.clearInterval(timer);
-  }, [activeView, sourceInventory?.refresh_pending]);
+  }, [activeView, sourceInventory?.refresh_pending, sourceInventory?.scan_active]);
 
   async function showUnsupportedFiles(
     selection: { location: "library" | "inbox"; extension: string | null },
@@ -3011,8 +3041,8 @@ function App() {
             <div>
               <h2>Configured Library source</h2>
               <p>
-                Counts stay saved until you recalculate them. Availability and discovery are
-                checked only for the folder currently open; folder browsing reads metadata only.
+                Counts update as scans process photos. Availability and discovery are checked
+                only for the folder currently open; folder browsing reads metadata only.
               </p>
             </div>
             <div className="source-header-actions">
@@ -3081,7 +3111,24 @@ function App() {
                         counts={sourceInventory.counts}
                         known={sourceInventory.counts_known}
                         stale={sourceInventory.counts_stale}
+                        updating={sourceFolderCountsUpdating(
+                          sourceFolder,
+                          sourceInventory.scan_active,
+                          sourceInventory.scan_scope_path,
+                        )}
                       />
+                      {sourceFolderCountsUpdating(
+                        sourceFolder,
+                        sourceInventory.scan_active,
+                        sourceInventory.scan_scope_path,
+                      ) && (
+                        <p className="source-refresh-status" role="status">
+                          Scanning{" "}
+                          {sourceInventory.scan_scope_path || "the Library"} one folder at a
+                          time. Counts update as photos are processed and may be incomplete
+                          until the scan finishes.
+                        </p>
+                      )}
                       {sourceLoading && (
                         <p className="source-refresh-status" role="status">
                           Updating Source results. Showing previous results for{" "}
@@ -3096,7 +3143,7 @@ function App() {
                           finishes.
                         </p>
                       )}
-                      {sourceInventory.counts_stale && (
+                      {sourceInventory.counts_stale && !sourceInventory.scan_active && (
                         <p className="source-refresh-status" role="status">
                           {sourceInventory.refresh_error
                             ? `${sourceFolder ? `~ marks previous counts for ${sourceFolder.split("/")[0]}` : "~ marks previous whole-Library counts"}; refresh failed. Use Calculate counts to retry.`
@@ -3119,7 +3166,11 @@ function App() {
                     type="button"
                     aria-label={`Calculate counts for ${sourceFolder}`}
                     title="Calculate folder counts"
-                    disabled={sourceLoading || sourceInventory?.refresh_pending}
+                    disabled={
+                      sourceLoading ||
+                      sourceInventory?.refresh_pending ||
+                      sourceInventory?.scan_active
+                    }
                     onClick={() => void recalculateSourceCounts(sourceFolder)}
                   >
                     <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -3132,7 +3183,11 @@ function App() {
                   type="button"
                   aria-label="Calculate all counts"
                   title="Calculate all counts"
-                  disabled={!sourceInventory || sourceInventory.refresh_pending}
+                  disabled={
+                    !sourceInventory ||
+                    sourceInventory.refresh_pending ||
+                    sourceInventory.scan_active
+                  }
                   onClick={() => void recalculateSourceCounts()}
                 >
                   <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -3145,7 +3200,12 @@ function App() {
                   aria-label={`Scan ${sourceFolder || "Library root"} folder`}
                   title="Scan this folder"
                   onClick={() => void startFolderScan()}
-                  disabled={busy || sourceLoading || !sourceInventory?.folder_available}
+                  disabled={
+                    busy ||
+                    sourceLoading ||
+                    sourceInventory?.scan_active ||
+                    !sourceInventory?.folder_available
+                  }
                 >
                   <svg viewBox="0 0 24 24" aria-hidden="true">
                     <path d="M3.5 7h6l2 2h9a1.5 1.5 0 0 1 1.5 1.5v7a1.5 1.5 0 0 1-1.5 1.5h-17A1.5 1.5 0 0 1 2 17.5v-9A1.5 1.5 0 0 1 3.5 7Z" />
@@ -3304,7 +3364,12 @@ function App() {
                               type="button"
                               aria-label={`Calculate counts for ${folder.relative_path}`}
                               title="Calculate folder counts"
-                              disabled={busy || sourceLoading || sourceInventory.refresh_pending}
+                              disabled={
+                                busy ||
+                                sourceLoading ||
+                                sourceInventory.refresh_pending ||
+                                sourceInventory.scan_active
+                              }
                               onClick={() => void recalculateSourceCounts(folder.relative_path)}
                             >
                               <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -3316,7 +3381,12 @@ function App() {
                               type="button"
                               aria-label={`Scan folder ${folder.relative_path}`}
                               title="Scan folder"
-                              disabled={busy || sourceLoading || folder.available === false}
+                              disabled={
+                                busy ||
+                                sourceLoading ||
+                                sourceInventory.scan_active ||
+                                folder.available === false
+                              }
                               onClick={() => void startFolderScan(folder.relative_path)}
                             >
                               <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -3330,6 +3400,11 @@ function App() {
                           counts={folder.counts}
                           known={folder.counts_known}
                           stale={folder.counts_stale}
+                          updating={sourceFolderCountsUpdating(
+                            folder.relative_path,
+                            sourceInventory.scan_active,
+                            sourceInventory.scan_scope_path,
+                          )}
                         />
                       </div>
                     ))}

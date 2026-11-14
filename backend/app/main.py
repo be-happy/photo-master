@@ -36,7 +36,10 @@ from app.models import (
     PhotoVisualRegionBucket,
     Scan,
     ScanExclusion,
+    ScanExternalPath,
     ScanItem,
+    ScanPhotoContribution,
+    ScanSourceCount,
     Source,
     UnsupportedFile,
     utc_now,
@@ -1033,6 +1036,17 @@ def recover_library_scan(scan_id: UUID) -> ScanResult:
             "Scan was marked interrupted because no queued or active worker task was found."
         )
         scan.finished_at = utc_now()
+        db.execute(
+            delete(ScanPhotoContribution).where(
+                ScanPhotoContribution.scan_id == scan.id
+            )
+        )
+        db.execute(
+            delete(ScanSourceCount).where(ScanSourceCount.scan_id == scan.id)
+        )
+        db.execute(
+            delete(ScanExternalPath).where(ScanExternalPath.scan_id == scan.id)
+        )
         scope_path = scan.scope_path
         db.commit()
         message = f"Marked interrupted scan {scan.id} failed and started a replacement scan."
@@ -1264,10 +1278,27 @@ def refresh_library_source_counts(
     root = settings.photo_root.resolve()
     with SessionLocal() as db:
         source = db.scalar(select(Source).where(Source.root_path == str(root)))
+        active_scan = (
+            db.scalar(
+                select(Scan.id)
+                .where(
+                    Scan.source_id == source.id,
+                    Scan.status.in_(("queued", "scanning")),
+                )
+                .limit(1)
+            )
+            if source is not None
+            else None
+        )
     if source is None:
         raise HTTPException(
             status_code=409,
             detail="Scan the Library before calculating Source counts.",
+        )
+    if active_scan is not None:
+        raise HTTPException(
+            status_code=409,
+            detail="Source counts are updating during an active Library scan.",
         )
     scheduled, pending = _schedule_library_source_summary_refresh(
         background_tasks, source.id, root, normalized_folder
@@ -1329,6 +1360,34 @@ def library_source_inventory(
         source_id = source.id if source else None
         source_status = source.status if source else "not_scanned"
         last_scan_at = source.last_scan_at if source else None
+        active_scan = (
+            db.scalar(
+                select(Scan)
+                .where(
+                    Scan.source_id == source_id,
+                    Scan.status.in_(("queued", "scanning")),
+                )
+                .order_by(
+                    case((Scan.status == "scanning", 0), else_=1),
+                    Scan.created_at.desc(),
+                )
+                .limit(1)
+            )
+            if source_id is not None
+            else None
+        )
+        scan_count_rows = (
+            {
+                row.folder_path: row
+                for row in db.scalars(
+                    select(ScanSourceCount).where(
+                        ScanSourceCount.scan_id == active_scan.id
+                    )
+                ).all()
+            }
+            if active_scan is not None
+            else {}
+        )
 
     generation = source_inventory_generation(control_redis)
     summary_cached = False
@@ -1368,10 +1427,13 @@ def library_source_inventory(
         and "/" not in folder_path[len(folder_prefix) :]
     }
     folder_counts: dict[str, dict[str, int]] = summary["folder_counts"]
-    current_counts = (
-        summary["source_counts"]
-        if not normalized_folder
-        else folder_counts.get(
+    live_current_counts = scan_count_rows.get(normalized_folder)
+    if live_current_counts is not None:
+        current_counts = json.loads(live_current_counts.counts)
+    elif not normalized_folder:
+        current_counts = summary["source_counts"]
+    else:
+        current_counts = folder_counts.get(
             normalized_folder,
             {
                 "cataloged_photos": 0,
@@ -1381,15 +1443,21 @@ def library_source_inventory(
                 "visual_fingerprint_missing": 0,
             },
         )
-    )
     saved_folder_paths = set(summary["folders"])
     counts_known = bool(
-        source_id is not None
-        and summary_cached
-        and (
-            summary.get("library_counts_known", False)
-            if not normalized_folder
-            else normalized_folder in saved_folder_paths
+        (
+            active_scan is not None
+            and live_current_counts is not None
+            and live_current_counts.counts_known
+        )
+        or (
+            source_id is not None
+            and summary_cached
+            and (
+                summary.get("library_counts_known", False)
+                if not normalized_folder
+                else normalized_folder in saved_folder_paths
+            )
         )
     )
     folder_is_new = bool(
@@ -1829,6 +1897,7 @@ def library_source_inventory(
         source_id is not None
         and counts_stale
         and not refresh_pending
+        and active_scan is None
         and not refresh_error
     ):
         refresh_folder = (
@@ -1851,6 +1920,8 @@ def library_source_inventory(
         refresh_pending=refresh_pending,
         counts_stale=counts_stale,
         refresh_error=refresh_error,
+        scan_active=active_scan is not None,
+        scan_scope_path=active_scan.scope_path if active_scan else None,
         folder=normalized_folder,
         folder_available=folder_available,
         folder_is_new=folder_is_new,
@@ -1862,21 +1933,31 @@ def library_source_inventory(
                 relative_path=relative_path,
                 available=None,
                 is_new=relative_path in discovered_folder_paths,
-                counts_known=relative_path in saved_folder_paths,
+                counts_known=(
+                    (
+                        relative_path in scan_count_rows
+                        and scan_count_rows[relative_path].counts_known
+                    )
+                    or relative_path in saved_folder_paths
+                ),
                 counts_stale=(
                     "*" in stale_folders
                     or relative_path.split("/", 1)[0] in stale_folders
                 ),
                 counts=LibrarySourceCounts(
-                    **folder_counts.get(
-                        relative_path,
-                        {
-                            "cataloged_photos": 0,
-                            "processing_incomplete": 0,
-                            "preview_unavailable": 0,
-                            "exact_fingerprint_missing": 0,
-                            "visual_fingerprint_missing": 0,
-                        },
+                    **(
+                        json.loads(scan_count_rows[relative_path].counts)
+                        if relative_path in scan_count_rows
+                        else folder_counts.get(
+                            relative_path,
+                            {
+                                "cataloged_photos": 0,
+                                "processing_incomplete": 0,
+                                "preview_unavailable": 0,
+                                "exact_fingerprint_missing": 0,
+                                "visual_fingerprint_missing": 0,
+                            },
+                        )
                     )
                 ),
             )
@@ -3389,6 +3470,22 @@ def _fail_queued_photo_jobs(*, is_video: bool) -> tuple[int, set[UUID]]:
                 scan.error = scan.error or error_message
                 scan.finished_at = utc_now()
                 scan_ids.add(scan.id)
+        if scan_ids:
+            db.execute(
+                delete(ScanPhotoContribution).where(
+                    ScanPhotoContribution.scan_id.in_(scan_ids)
+                )
+            )
+            db.execute(
+                delete(ScanSourceCount).where(
+                    ScanSourceCount.scan_id.in_(scan_ids)
+                )
+            )
+            db.execute(
+                delete(ScanExternalPath).where(
+                    ScanExternalPath.scan_id.in_(scan_ids)
+                )
+            )
         db.commit()
     return len(rows), scan_ids
 
@@ -3512,6 +3609,23 @@ def clear_worker_queue(request: WorkerQueueClearRequest) -> WorkerQueueClearResu
                     scan.status = "failed"
                     scan.error = TRAVERSAL_QUEUE_CLEARED_ERROR
                     scan.finished_at = utc_now()
+                if scans:
+                    scan_ids = [scan.id for scan in scans]
+                    db.execute(
+                        delete(ScanPhotoContribution).where(
+                            ScanPhotoContribution.scan_id.in_(scan_ids)
+                        )
+                    )
+                    db.execute(
+                        delete(ScanSourceCount).where(
+                            ScanSourceCount.scan_id.in_(scan_ids)
+                        )
+                    )
+                    db.execute(
+                        delete(ScanExternalPath).where(
+                            ScanExternalPath.scan_id.in_(scan_ids)
+                        )
+                    )
                 for scan in inbox_scans:
                     scan.status = "failed"
                     scan.error = TRAVERSAL_QUEUE_CLEARED_ERROR

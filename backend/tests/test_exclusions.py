@@ -23,7 +23,9 @@ from app.models import (
     PhotoJob,
     Scan,
     ScanExclusion,
+    ScanExternalPath,
     ScanItem,
+    ScanSourceCount,
     Source,
     UnsupportedFile,
 )
@@ -45,6 +47,30 @@ def exclusion_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         tasks.process_library_item,
         "apply_async",
         lambda args, task_id=None: tasks.process_library_item.run(*args),
+    )
+    pending_library_directories = []
+    draining_library_directories = False
+    release_traversal_lock = tasks._release_traversal_lock
+
+    def enqueue_library_directory(args, task_id=None, **_kwargs):
+        pending_library_directories.append(args)
+        return SimpleNamespace(id=task_id)
+
+    def release_and_drain_library_directories(task_id):
+        nonlocal draining_library_directories
+        release_traversal_lock(task_id)
+        if draining_library_directories:
+            return
+        draining_library_directories = True
+        try:
+            while pending_library_directories:
+                tasks.scan_library.run(*pending_library_directories.pop(0))
+        finally:
+            draining_library_directories = False
+
+    monkeypatch.setattr(tasks.scan_library, "apply_async", enqueue_library_directory)
+    monkeypatch.setattr(
+        tasks, "_release_traversal_lock", release_and_drain_library_directories
     )
     monkeypatch.setattr(
         tasks.process_photo,
@@ -99,6 +125,11 @@ def calculate_source_counts(client, folder: str = ""):
     )
     assert response.status_code == 202
     return response
+
+
+def run_queued_library_scan_tasks(queued_tasks) -> None:
+    while queued_tasks:
+        tasks.scan_library.run(*queued_tasks.pop(0))
 
 
 def test_scan_start_snapshots_shared_exclusions(exclusion_app, monkeypatch) -> None:
@@ -164,6 +195,13 @@ def test_git_is_excluded_by_default_from_library_and_inbox(
         "_update_active_task",
         lambda _task_id, _task, **updates: progress_updates.append(updates),
     )
+    pending_directories = []
+
+    def enqueue_directory(args, task_id=None, **_kwargs):
+        if len(args) == 3:
+            pending_directories.append(args)
+
+    monkeypatch.setattr(tasks.scan_library, "apply_async", enqueue_directory)
 
     with test_session() as db:
         scan = db.get(Scan, UUID(library_response.json()["id"]))
@@ -171,6 +209,7 @@ def test_git_is_excluded_by_default_from_library_and_inbox(
         scan_id = scan.id
 
     tasks.scan_library.run(str(scan_id), str(source_id))
+    run_queued_library_scan_tasks(pending_directories)
 
     with test_session() as db:
         assert {photo.file_name for photo in db.query(Photo).all()} == {
@@ -194,6 +233,231 @@ def test_git_is_excluded_by_default_from_library_and_inbox(
     assert isinstance(item_updates[0]["scan_id"], str)
     assert progress_updates[-1]["library_jobs_queued"] == 2
     assert progress_updates[-1]["library_files_discovered"] == 2
+
+
+def test_library_scan_queues_only_one_directory_level_at_a_time(
+    exclusion_app, monkeypatch
+) -> None:
+    _, test_session, photo_root = exclusion_app
+    (photo_root / "nested" / "deep").mkdir(parents=True)
+    for path in (
+        photo_root / "root.jpg",
+        photo_root / "nested" / "nested.jpg",
+        photo_root / "nested" / "deep" / "deep.jpg",
+    ):
+        path.write_bytes(b"photo bytes")
+    queued_directories = []
+    queued_files = []
+    monkeypatch.setattr(
+        tasks.scan_library,
+        "apply_async",
+        lambda args, **kwargs: queued_directories.append(args),
+    )
+    monkeypatch.setattr(
+        tasks.process_library_item,
+        "apply_async",
+        lambda args, **kwargs: queued_files.append(args),
+    )
+
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        db.add(source)
+        db.flush()
+        scan = Scan(source_id=source.id, status="queued")
+        db.add(scan)
+        db.commit()
+        scan_id = scan.id
+        source_id = source.id
+
+    tasks.scan_library.run(str(scan_id), str(source_id))
+    assert len(queued_directories) == 1
+    assert queued_files == []
+    tasks.scan_library.run(*queued_directories.pop(0))
+    assert len(queued_directories) == 1
+    assert len(queued_files) == 1
+    with test_session() as db:
+        assert {
+            item.relative_path
+            for item in db.query(ScanItem).filter_by(scan_id=scan_id).all()
+        } == {"", "root.jpg", "nested"}
+        assert db.get(Scan, scan_id).discovered_files == 1
+
+    tasks.scan_library.run(*queued_directories.pop(0))
+    assert len(queued_directories) == 1
+    assert len(queued_files) == 2
+    with test_session() as db:
+        assert db.get(Scan, scan_id).discovered_files == 2
+        assert {
+            item.relative_path
+            for item in db.query(ScanItem).filter_by(scan_id=scan_id).all()
+        } == {"", "root.jpg", "nested", "nested/nested.jpg", "nested/deep"}
+
+
+def test_active_folder_scan_updates_source_and_ancestor_counts(
+    exclusion_app, monkeypatch
+) -> None:
+    client, test_session, photo_root = exclusion_app
+    album = photo_root / "album"
+    album.mkdir()
+    empty_folder = album / "empty"
+    empty_folder.mkdir()
+    photo_path = album / "new.jpg"
+    Image.new("RGB", (20, 20), color="red").save(photo_path)
+    monkeypatch.setattr(
+        tasks.settings, "preview_root", photo_root.parent / "previews"
+    )
+    queued_directories = []
+    queued_files = []
+    queued_photo_jobs = []
+    monkeypatch.setattr(
+        tasks.scan_library,
+        "apply_async",
+        lambda args, **kwargs: queued_directories.append(args),
+    )
+    monkeypatch.setattr(
+        tasks.process_library_item,
+        "apply_async",
+        lambda args, **kwargs: queued_files.append(args),
+    )
+    monkeypatch.setattr(
+        tasks.process_photo,
+        "apply_async",
+        lambda args, **kwargs: queued_photo_jobs.append(args),
+    )
+
+    with test_session() as db:
+        source = Source(root_path=str(photo_root), status="online")
+        db.add(source)
+        db.flush()
+        scan = Scan(source_id=source.id, status="queued", scope_path="album")
+        db.add(scan)
+        db.commit()
+        source_id = source.id
+        scan_id = scan.id
+
+    from app.source_inventory_cache import set_source_inventory_summary
+
+    source_counts = {
+        "cataloged_photos": 3,
+        "processing_incomplete": 2,
+        "preview_unavailable": 2,
+        "exact_fingerprint_missing": 2,
+        "visual_fingerprint_missing": 2,
+    }
+    album_counts = {
+        "cataloged_photos": 2,
+        "processing_incomplete": 1,
+        "preview_unavailable": 1,
+        "exact_fingerprint_missing": 1,
+        "visual_fingerprint_missing": 1,
+    }
+    assert set_source_inventory_summary(
+        tasks.control_redis,
+        str(source_id),
+        {
+            "library_counts_known": True,
+            "source_counts": source_counts,
+            "folder_counts": {"album": album_counts},
+            "folders": {"album": "album"},
+        },
+    )
+
+    tasks.scan_library.run(str(scan_id), str(source_id))
+    live_folder = client.get("/api/library/source?folder=album").json()
+    assert live_folder["scan_active"] is True
+    assert live_folder["counts"]["cataloged_photos"] == 0
+    assert (
+        client.post("/api/library/source/counts?folder=album").status_code == 409
+    )
+    live_root = client.get("/api/library/source").json()
+    assert live_root["counts"]["cataloged_photos"] == 1
+
+    tasks.scan_library.run(*queued_directories.pop(0))
+    assert len(queued_files) == 1
+    assert len(queued_directories) == 1
+    tasks.scan_library.run(*queued_directories.pop(0))
+    empty_folder_counts = client.get(
+        "/api/library/source?folder=album/empty"
+    ).json()
+    assert empty_folder_counts["counts_known"] is True
+    assert empty_folder_counts["counts"]["cataloged_photos"] == 0
+
+    file_task_args = queued_files.pop(0)
+    tasks.process_library_item.run(*file_task_args)
+    tasks.process_library_item.run(*file_task_args)
+
+    live_folder = client.get("/api/library/source?folder=album").json()
+    assert live_folder["counts"]["cataloged_photos"] == 1
+    assert live_folder["counts"]["processing_incomplete"] == 1
+    live_root = client.get("/api/library/source").json()
+    assert live_root["counts"]["cataloged_photos"] == 2
+    assert live_root["counts"]["processing_incomplete"] == 2
+    assert len(queued_photo_jobs) == 1
+    with test_session() as db:
+        assert db.get(Scan, scan_id).traversal_complete is True
+        album_count = db.query(ScanSourceCount).filter_by(
+            scan_id=scan_id, folder_path="album"
+        ).one()
+        assert json.loads(album_count.counts)["cataloged_photos"] == 1
+    tasks.process_photo.run(*queued_photo_jobs.pop(0))
+
+    with test_session() as db:
+        assert db.get(Scan, scan_id).status == "completed"
+        assert db.query(ScanSourceCount).filter_by(scan_id=scan_id).count() == 0
+    client.get("/api/library/source?folder=album")
+    completed_counts = client.get("/api/library/source?folder=album").json()
+    assert completed_counts["scan_active"] is False
+    assert completed_counts["counts"]["cataloged_photos"] == 1
+    assert completed_counts["counts"]["processing_incomplete"] == 0
+    assert completed_counts["counts"]["preview_unavailable"] == 0
+    assert completed_counts["counts"]["exact_fingerprint_missing"] == 0
+    assert completed_counts["counts"]["visual_fingerprint_missing"] == 0
+
+
+def test_source_counts_use_running_scan_before_a_newer_queued_scan(exclusion_app) -> None:
+    client, test_session, photo_root = exclusion_app
+    (photo_root / "first").mkdir()
+    now = datetime.now(timezone.utc)
+    live_counts = {
+        "cataloged_photos": 7,
+        "processing_incomplete": 0,
+        "preview_unavailable": 0,
+        "exact_fingerprint_missing": 0,
+        "visual_fingerprint_missing": 0,
+    }
+
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        db.add(source)
+        db.flush()
+        running_scan = Scan(
+            source_id=source.id,
+            status="scanning",
+            scope_path="first",
+            created_at=now,
+        )
+        queued_scan = Scan(
+            source_id=source.id,
+            status="queued",
+            scope_path="second",
+            created_at=now + timedelta(seconds=1),
+        )
+        db.add_all([running_scan, queued_scan])
+        db.flush()
+        db.add(
+            ScanSourceCount(
+                scan_id=running_scan.id,
+                folder_path="",
+                counts=json.dumps(live_counts),
+                counts_known=True,
+            )
+        )
+        db.commit()
+
+    result = client.get("/api/library/source").json()
+    assert result["scan_active"] is True
+    assert result["scan_scope_path"] == "first"
+    assert result["counts"]["cataloged_photos"] == 7
 
 
 def test_library_excluded_photo_is_not_marked_missing(exclusion_app) -> None:
@@ -373,11 +637,14 @@ def test_incomplete_library_scan_does_not_reconcile_unsupported_files(
         scan_id = scan.id
         source_id = source.id
 
-    def incomplete_walk(*_args, **kwargs):
-        yield str(photo_root), [], []
-        kwargs["onerror"](PermissionError("scan traversal blocked"))
+    original_scandir = tasks.os.scandir
 
-    monkeypatch.setattr(tasks.os, "walk", incomplete_walk)
+    def incomplete_scandir(path):
+        if Path(path) == photo_root:
+            raise PermissionError("scan traversal blocked")
+        return original_scandir(path)
+
+    monkeypatch.setattr(tasks.os, "scandir", incomplete_scandir)
     tasks.scan_library.run(str(scan_id), str(source_id))
 
     with test_session() as db:
@@ -1683,7 +1950,7 @@ def test_folder_scan_only_reconciles_entries_inside_scanned_folder(
     response = client.post("/api/scans/folder", json={"folder": "target"})
     assert response.status_code == 202, response.text
     assert response.json()["scope_path"] == "target"
-    tasks.scan_library.run(*enqueued[0])
+    run_queued_library_scan_tasks(enqueued)
 
     with test_session() as db:
         assert db.get(Photo, removed_id).availability == "missing"
@@ -1719,11 +1986,14 @@ def test_incomplete_folder_scan_preserves_unseen_catalog_photos(
         scan_id = scan.id
         source_id = source.id
 
-    def incomplete_walk(*_args, **kwargs):
-        kwargs["onerror"](OSError("cannot read folder"))
-        return iter(())
+    original_scandir = tasks.os.scandir
 
-    monkeypatch.setattr(tasks.os, "walk", incomplete_walk)
+    def incomplete_scandir(path):
+        if Path(path) == target:
+            raise OSError("cannot read folder")
+        return original_scandir(path)
+
+    monkeypatch.setattr(tasks.os, "scandir", incomplete_scandir)
     tasks.scan_library.run(str(scan_id), str(source_id))
 
     with test_session() as db:
@@ -1764,7 +2034,7 @@ def test_empty_folder_scan_preserves_catalog_without_confirmation(
         lambda args, task_id: enqueued.append(args),
     )
     response = client.post("/api/scans/folder", json={"folder": "empty-target"})
-    tasks.scan_library.run(*enqueued[0])
+    run_queued_library_scan_tasks(enqueued)
     scan_id = UUID(response.json()["id"])
 
     with test_session() as db:
@@ -1976,7 +2246,7 @@ def test_folder_scan_reprocesses_video_with_stale_storyboard_format(
             item_kind="file",
             relative_path=source_path.name,
             file_path=str(source_path),
-            status="processing",
+            status="queued",
         )
         db.add_all(
             [
@@ -2405,6 +2675,63 @@ def test_empty_external_bind_path_is_partial_and_preserves_external_records(
         assert scan.jobs_finished == scan.jobs_total == 1
 
 
+def test_external_subtree_with_only_unsupported_files_is_verified(
+    exclusion_app, monkeypatch
+) -> None:
+    _, test_session, photo_root = exclusion_app
+    external_root = photo_root.parent / "external-library"
+    external_root.mkdir()
+    (external_root / "notes.xyz").write_bytes(b"unsupported")
+    (photo_root / "external").symlink_to(external_root, target_is_directory=True)
+    monkeypatch.setattr(
+        tasks.settings, "photo_library_symlink_root", str(external_root)
+    )
+
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        db.add(source)
+        db.flush()
+        scan = Scan(
+            source_id=source.id,
+            status="scanning",
+            traversal_complete=True,
+            discovered_files=1,
+            items_total=1,
+            items_finished=1,
+        )
+        db.add(scan)
+        db.flush()
+        db.add_all(
+            [
+                ScanExternalPath(scan_id=scan.id, relative_path="external"),
+                ScanItem(
+                    scan_type="library",
+                    scan_id=scan.id,
+                    item_kind="file",
+                    relative_path="external/notes.xyz",
+                    file_path=str(photo_root / "external" / "notes.xyz"),
+                    status="complete",
+                ),
+                UnsupportedFile(
+                    location="library",
+                    relative_path="external/notes.xyz",
+                    file_size=10,
+                    modified_ns=0,
+                    last_seen_scan_id=scan.id,
+                ),
+            ]
+        )
+        db.commit()
+        scan_id = scan.id
+
+    tasks._finalize_library_scan(scan_id)
+
+    with test_session() as db:
+        scan = db.get(Scan, scan_id)
+        assert scan.status == "completed"
+        assert scan.warning is None
+
+
 def test_permission_error_in_external_symlink_preserves_only_that_subtree(
     exclusion_app, monkeypatch
 ) -> None:
@@ -2413,6 +2740,8 @@ def test_permission_error_in_external_symlink_preserves_only_that_subtree(
     external_root.mkdir()
     linked_path = photo_root / "external"
     linked_path.symlink_to(external_root, target_is_directory=True)
+    private_path = external_root / "private"
+    private_path.mkdir()
     (photo_root / "reachable.jpg").write_bytes(b"reachable")
     monkeypatch.setattr(tasks.settings, "photo_library_symlink_root", str(external_root))
     monkeypatch.setattr(tasks, "_update_active_task", lambda *args, **kwargs: None)
@@ -2420,17 +2749,14 @@ def test_permission_error_in_external_symlink_preserves_only_that_subtree(
         tasks.process_photo, "apply_async", lambda *args, **kwargs: None
     )
 
-    def walk_with_external_permission_error(
-        root, *, topdown, onerror, followlinks
-    ):
-        yield str(photo_root), ["external"], ["reachable.jpg"]
-        onerror(
-            PermissionError(
-                13, "Permission denied", str(linked_path / "private")
-            )
-        )
+    original_scandir = tasks.os.scandir
 
-    monkeypatch.setattr(tasks.os, "walk", walk_with_external_permission_error)
+    def scandir_with_external_permission_error(path):
+        if Path(path) == linked_path / "private":
+            raise PermissionError(13, "Permission denied", str(private_path))
+        return original_scandir(path)
+
+    monkeypatch.setattr(tasks.os, "scandir", scandir_with_external_permission_error)
 
     with test_session() as db:
         source = Source(root_path=str(photo_root))
@@ -2538,7 +2864,7 @@ def test_unavailable_external_root_is_preserved_after_empty_scan(
 
     with test_session() as db:
         scan = db.get(Scan, scan_id)
-        assert scan.status == "failed"
+        assert scan.status == "partial"
         assert scan.warning
         assert db.get(Photo, photo_id).last_seen_scan_id == scan_id
 

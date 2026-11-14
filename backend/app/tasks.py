@@ -62,7 +62,10 @@ from app.models import (
     PhotoVisualRegionBucket,
     Scan,
     ScanExclusion,
+    ScanExternalPath,
     ScanItem,
+    ScanPhotoContribution,
+    ScanSourceCount,
     Source,
     UnsupportedFile,
     utc_now,
@@ -72,7 +75,10 @@ from app.previews import (
     inbox_storyboard_preview_path,
     storyboard_preview_path,
 )
-from app.source_inventory_cache import mark_source_inventory_stale
+from app.source_inventory_cache import (
+    get_source_inventory_summary,
+    mark_source_inventory_stale,
+)
 from app.processing import (
     VIDEO_EXTENSIONS,
     SUPPORTED_EXTENSIONS,
@@ -315,6 +321,17 @@ def _pending_work_counts() -> tuple[bool, bool, bool]:
                 .select_from(InboxScan)
                 .where(InboxScan.status == "queued")
             )
+            or db.scalar(
+                select(func.count())
+                .select_from(ScanItem)
+                .join(Scan, Scan.id == ScanItem.scan_id)
+                .where(
+                    ScanItem.scan_type == "library",
+                    ScanItem.item_kind == "directory",
+                    ScanItem.status == "queued",
+                    Scan.status.in_(("queued", "scanning")),
+                )
+            )
         )
         matching_pending = bool(
             db.scalar(
@@ -345,6 +362,7 @@ def _pending_work_counts() -> tuple[bool, bool, bool]:
                 .join(Scan, Scan.id == ScanItem.scan_id)
                 .where(
                     ScanItem.scan_type == "library",
+                    ScanItem.item_kind != "directory",
                     ScanItem.status == "queued",
                     Scan.status.in_(("queued", "scanning")),
                 )
@@ -870,14 +888,19 @@ def _mark_library_scan_queued(scan_id: str) -> None:
 
 def _serialize_traversal(function):
     @wraps(function)
-    def wrapped(self, scan_id: str, *args, **kwargs):
-        task_id = self.request.id or scan_id
+    def wrapped(self, first_id: str, *args, **kwargs):
+        if function.__name__ == "scan_library_directory":
+            scan_id = args[0]
+            task_id = self.request.id or first_id
+        else:
+            scan_id = first_id
+            task_id = self.request.id or scan_id
         if not _acquire_traversal_lock(task_id):
             if function.__name__ == "scan_library":
                 _mark_library_scan_queued(scan_id)
             raise self.retry(countdown=5)
         try:
-            if function.__name__ == "scan_library":
+            if function.__name__ in {"scan_library", "scan_library_directory"}:
                 with SessionLocal() as db:
                     scan = db.get(Scan, UUID(scan_id))
                     if scan is None or scan.status not in {"queued", "scanning"}:
@@ -888,7 +911,7 @@ def _serialize_traversal(function):
                 if has_older_pending_scan:
                     _mark_library_scan_queued(scan_id)
                     raise self.retry(countdown=5)
-            return function(self, scan_id, *args, **kwargs)
+            return function(self, first_id, *args, **kwargs)
         finally:
             _release_traversal_lock(task_id)
 
@@ -1695,6 +1718,263 @@ def _record_unsupported_file(
     record.last_seen_scan_id = scan_id
 
 
+_SOURCE_COUNT_KEYS = (
+    "cataloged_photos",
+    "processing_incomplete",
+    "preview_unavailable",
+    "exact_fingerprint_missing",
+    "visual_fingerprint_missing",
+)
+
+
+def _zero_source_counts() -> dict[str, int]:
+    return {key: 0 for key in _SOURCE_COUNT_KEYS}
+
+
+def _source_count_ancestors(relative_path: str) -> list[str]:
+    folder_path = str(Path(relative_path).parent)
+    if folder_path == ".":
+        return [""]
+    parts = folder_path.split("/")
+    return ["/".join(parts[:index]) for index in range(len(parts), 0, -1)] + [""]
+
+
+def _scan_source_count_row(db, scan_id: UUID, folder_path: str) -> ScanSourceCount:
+    row = db.scalar(
+        select(ScanSourceCount).where(
+            ScanSourceCount.scan_id == scan_id,
+            ScanSourceCount.folder_path == folder_path,
+        )
+    )
+    if row is None:
+        row = ScanSourceCount(
+            scan_id=scan_id,
+            folder_path=folder_path,
+            counts=json.dumps(_zero_source_counts()),
+            counts_known=False,
+        )
+        db.add(row)
+        db.flush()
+    return row
+
+
+def _mark_scan_source_folder_known(
+    db, scan_id: UUID, folder_path: str
+) -> None:
+    row = _scan_source_count_row(db, scan_id, folder_path)
+    row.counts_known = True
+
+
+def _add_source_counts(
+    db, scan_id: UUID, relative_path: str, delta: dict[str, int]
+) -> None:
+    for folder_path in _source_count_ancestors(relative_path):
+        row = _scan_source_count_row(db, scan_id, folder_path)
+        counts = json.loads(row.counts)
+        for key in _SOURCE_COUNT_KEYS:
+            counts[key] = max(0, counts.get(key, 0) + delta.get(key, 0))
+        row.counts = json.dumps(counts, separators=(",", ":"))
+
+
+def _preserve_excluded_library_directory_counts(
+    db, scan_id: UUID, relative_path: str
+) -> None:
+    if db.scalar(
+        select(ScanSourceCount.id)
+        .where(
+            ScanSourceCount.scan_id == scan_id,
+            ScanSourceCount.folder_path == "",
+        )
+        .with_for_update()
+    ) is None:
+        return
+    summary = get_source_inventory_summary(
+        control_redis,
+        str(db.scalar(select(Scan.source_id).where(Scan.id == scan_id))),
+    ) or {}
+    folder_counts = summary.get("folder_counts") or {}
+    prefix = f"{relative_path}/"
+    for folder_path, counts in folder_counts.items():
+        if folder_path == relative_path or folder_path.startswith(prefix):
+            row = _scan_source_count_row(db, scan_id, folder_path)
+            row.counts = json.dumps(counts, separators=(",", ":"))
+            row.counts_known = True
+    preserved_counts = folder_counts.get(relative_path) or _zero_source_counts()
+    ancestors = _source_count_ancestors(f"{relative_path}/__count__")[1:]
+    for folder_path in ancestors:
+        row = _scan_source_count_row(db, scan_id, folder_path)
+        counts = json.loads(row.counts)
+        for key in _SOURCE_COUNT_KEYS:
+            counts[key] = counts.get(key, 0) + preserved_counts.get(key, 0)
+        row.counts = json.dumps(counts, separators=(",", ":"))
+
+
+def _preserve_excluded_library_file_count(
+    db, scan_id: UUID, relative_path: str, file_path: Path
+) -> None:
+    scan = db.get(Scan, scan_id)
+    if scan is None:
+        return
+    photo = db.scalar(
+        select(Photo).where(
+            Photo.source_id == scan.source_id,
+            Photo.file_path == str(file_path),
+        )
+    )
+    if photo is not None:
+        _apply_scan_photo_count_contribution(db, scan_id, photo, relative_path)
+
+
+def _photo_source_count_contribution(db, photo: Photo) -> dict[str, int]:
+    fingerprint = db.get(PhotoFingerprint, photo.id)
+    return {
+        "cataloged_photos": 1,
+        "processing_incomplete": int(photo.processing_status != "complete"),
+        "preview_unavailable": int(
+            not library_preview_path(settings.preview_root, photo.id).is_file()
+        ),
+        "exact_fingerprint_missing": int(
+            fingerprint is None or not fingerprint.sha256
+        ),
+        "visual_fingerprint_missing": int(
+            not photo.is_video
+            and (
+                fingerprint is None
+                or not fingerprint.visual_hash
+                or not fingerprint.visual_color_hash
+            )
+        ),
+    }
+
+
+def _apply_scan_photo_count_contribution(
+    db, scan_id: UUID, photo: Photo, relative_path: str
+) -> None:
+    if db.scalar(
+        select(ScanSourceCount.id)
+        .where(
+            ScanSourceCount.scan_id == scan_id,
+            ScanSourceCount.folder_path == "",
+        )
+        .with_for_update()
+    ) is None:
+        return
+    contribution = db.scalar(
+        select(ScanPhotoContribution).where(
+            ScanPhotoContribution.scan_id == scan_id,
+            ScanPhotoContribution.photo_id == photo.id,
+        )
+    )
+    new_counts = _photo_source_count_contribution(db, photo)
+    old_counts = json.loads(contribution.counts) if contribution else _zero_source_counts()
+    old_path = contribution.relative_path if contribution else relative_path
+    _add_source_counts(
+        db,
+        scan_id,
+        old_path,
+        {key: -value for key, value in old_counts.items()},
+    )
+    _add_source_counts(db, scan_id, relative_path, new_counts)
+    if contribution is None:
+        contribution = ScanPhotoContribution(
+            scan_id=scan_id,
+            photo_id=photo.id,
+            relative_path=relative_path,
+        )
+        db.add(contribution)
+    contribution.relative_path = relative_path
+    contribution.counts = json.dumps(new_counts, separators=(",", ":"))
+
+
+def _initialize_scan_source_counts(db, scan: Scan) -> None:
+    existing = db.scalar(
+        select(ScanSourceCount.id)
+        .where(
+            ScanSourceCount.scan_id == scan.id,
+            ScanSourceCount.folder_path == "",
+        )
+        .limit(1)
+    )
+    if existing is not None:
+        return
+
+    summary = get_source_inventory_summary(control_redis, str(scan.source_id)) or {}
+    source_counts = summary.get("source_counts") or _zero_source_counts()
+    folder_counts = summary.get("folder_counts") or {}
+    folder_names = summary.get("folders") or {}
+    for folder_path, counts in folder_counts.items():
+        db.add(
+            ScanSourceCount(
+                scan_id=scan.id,
+                folder_path=folder_path,
+                counts=json.dumps(counts),
+                counts_known=True,
+            )
+        )
+    root_counts = dict(source_counts)
+    root_known = bool(summary.get("library_counts_known", False))
+    scope_path = scan.scope_path or ""
+    if not scope_path:
+        root_counts = _zero_source_counts()
+        for row in db.scalars(
+            select(ScanSourceCount).where(ScanSourceCount.scan_id == scan.id)
+        ):
+            row.counts = json.dumps(_zero_source_counts())
+            row.counts_known = True
+        root_known = True
+    else:
+        scoped_counts = dict(folder_counts.get(scope_path) or _zero_source_counts())
+        scope_prefix = f"{scope_path}/"
+        for folder_path in folder_counts:
+            if folder_path == scope_path or folder_path.startswith(scope_prefix):
+                row = db.scalar(
+                    select(ScanSourceCount).where(
+                        ScanSourceCount.scan_id == scan.id,
+                        ScanSourceCount.folder_path == folder_path,
+                    )
+                )
+                if row is not None:
+                    row.counts = json.dumps(_zero_source_counts())
+                    row.counts_known = True
+        scope_parts = scope_path.split("/")
+        ancestors = [
+            "/".join(scope_parts[:index])
+            for index in range(len(scope_parts) - 1, -1, -1)
+        ]
+        for ancestor in ancestors:
+            if ancestor == "":
+                for key in _SOURCE_COUNT_KEYS:
+                    root_counts[key] = max(
+                        0, root_counts.get(key, 0) - scoped_counts.get(key, 0)
+                    )
+                continue
+            row = _scan_source_count_row(db, scan.id, ancestor)
+            counts = json.loads(row.counts)
+            for key in _SOURCE_COUNT_KEYS:
+                counts[key] = max(
+                    0, counts.get(key, 0) - scoped_counts.get(key, 0)
+                )
+            row.counts = json.dumps(counts, separators=(",", ":"))
+        row = _scan_source_count_row(db, scan.id, scope_path)
+        row.counts = json.dumps(_zero_source_counts())
+        row.counts_known = True
+        for index in range(1, len(scope_path.split("/"))):
+            folder_path = "/".join(scope_path.split("/")[:index])
+            if folder_path not in folder_names:
+                row = _scan_source_count_row(db, scan.id, folder_path)
+                row.counts_known = False
+
+    db.add(
+        ScanSourceCount(
+            scan_id=scan.id,
+            folder_path="",
+            counts=json.dumps(root_counts, separators=(",", ":")),
+            counts_known=root_known,
+        )
+    )
+    db.flush()
+
+
 def _reconcile_unsupported_files(
     db,
     *,
@@ -1807,6 +2087,72 @@ def _preserve_library_prefixes(
             record.last_seen_scan_id = scan_id
 
 
+def _record_library_external_path(db, scan_id: UUID, prefix: str) -> None:
+    existing = db.scalar(
+        select(ScanExternalPath.id).where(
+            ScanExternalPath.scan_id == scan_id,
+            ScanExternalPath.relative_path == prefix,
+        )
+    )
+    if existing is None:
+        db.add(ScanExternalPath(scan_id=scan_id, relative_path=prefix))
+
+
+def _clear_scan_source_count_state(db, scan_id: UUID) -> None:
+    db.execute(
+        delete(ScanPhotoContribution).where(
+            ScanPhotoContribution.scan_id == scan_id
+        )
+    )
+    db.execute(
+        delete(ScanSourceCount).where(ScanSourceCount.scan_id == scan_id)
+    )
+    db.execute(
+        delete(ScanExternalPath).where(ScanExternalPath.scan_id == scan_id)
+    )
+
+
+def _preserve_library_prefix(db, root: Path, scan_id: UUID, prefix: str) -> None:
+    scan = db.get(Scan, scan_id)
+    if scan is None:
+        return
+    absolute_path = f"{root.as_posix().rstrip('/')}/{prefix}"
+    absolute_prefix = f"{absolute_path}/"
+    photos = db.scalars(
+        select(Photo).where(
+            Photo.source_id == scan.source_id,
+            or_(
+                Photo.file_path == absolute_path,
+                func.substr(Photo.file_path, 1, len(absolute_prefix))
+                == absolute_prefix,
+            ),
+        )
+    ).all()
+    for photo in photos:
+        photo.last_seen_scan_id = scan_id
+        relative_path = _relative_catalog_path(photo.file_path, root)
+        if relative_path is not None:
+            _apply_scan_photo_count_contribution(
+                db, scan_id, photo, relative_path
+            )
+    relative_prefix = f"{prefix}/"
+    db.execute(
+        update(UnsupportedFile)
+        .where(
+            UnsupportedFile.location == "library",
+            or_(
+                UnsupportedFile.relative_path == prefix,
+                func.substr(
+                    UnsupportedFile.relative_path, 1, len(relative_prefix)
+                )
+                == relative_prefix,
+            ),
+        )
+        .values(last_seen_scan_id=scan_id)
+    )
+    _record_library_external_path(db, scan_id, prefix)
+
+
 def _queue_scan_item(
     db,
     *,
@@ -1815,6 +2161,7 @@ def _queue_scan_item(
     item_kind: str,
     relative_path: str,
     file_path: str,
+    resolved_path: str | None = None,
     photo_id: UUID | None = None,
 ) -> UUID:
     item = db.scalar(
@@ -1832,6 +2179,7 @@ def _queue_scan_item(
             item_kind=item_kind,
             relative_path=relative_path,
             file_path=file_path,
+            resolved_path=resolved_path,
             photo_id=photo_id,
         )
         db.add(item)
@@ -1851,11 +2199,12 @@ def _queue_scan_item(
         if item.status in {"complete", "failed"}:
             return item.id
         item.file_path = file_path
+        item.resolved_path = resolved_path
         item.photo_id = photo_id
     db.commit()
     try:
         if scan_type == "library":
-            task = process_library_item
+            task = scan_library if item_kind == "directory" else process_library_item
         elif item_kind == "match":
             task = process_inbox_match
         else:
@@ -1869,8 +2218,13 @@ def _queue_scan_item(
             and Path(file_path).suffix.lower() in VIDEO_EXTENSIONS
         ):
             task_options["queue"] = VIDEO_QUEUE
+        if scan_type == "library" and item_kind == "directory":
+            source_id = db.scalar(select(Scan.source_id).where(Scan.id == scan_id))
+            task_args = [str(scan_id), str(source_id), str(item.id)]
+        else:
+            task_args = [str(item.id), str(scan_id)]
         task.apply_async(
-            args=[str(item.id), str(scan_id)],
+            args=task_args,
             task_id=str(item.id),
             **task_options,
         )
@@ -1987,6 +2341,10 @@ def _finish_scan_item(item_id: UUID, error: Exception | None = None) -> None:
         item.status = "failed" if error else "complete"
         item.error = truncate_error_message(str(error)) if error else None
         scan_model = Scan if item.scan_type == "library" else InboxScan
+        if error and item.scan_type == "library":
+            scan = db.get(Scan, item.scan_id)
+            if scan is not None and not scan.error:
+                scan.error = item.error
         if item.scan_type == "inbox" and item.item_kind == "catalog_fingerprint":
             values = {
                 "catalog_photos_finished": scan_model.catalog_photos_finished + 1
@@ -2000,6 +2358,23 @@ def _finish_scan_item(item_id: UUID, error: Exception | None = None) -> None:
             .where(scan_model.id == item.scan_id)
             .values(**values)
         )
+        if item.scan_type == "library" and item.item_kind == "directory":
+            pending_directories = db.scalar(
+                select(func.count())
+                .select_from(ScanItem)
+                .where(
+                    ScanItem.scan_type == "library",
+                    ScanItem.scan_id == item.scan_id,
+                    ScanItem.item_kind == "directory",
+                    ScanItem.status.in_(("queued", "processing")),
+                )
+            ) or 0
+            if pending_directories == 0:
+                db.execute(
+                    update(Scan)
+                    .where(Scan.id == item.scan_id)
+                    .values(traversal_complete=True)
+                )
         db.commit()
     if item.scan_type == "library":
         _finalize_library_scan(item.scan_id)
@@ -2022,6 +2397,7 @@ def _finalize_library_scan(scan_id: UUID) -> None:
             scan.status = "failed"
             scan.error = "Library scan source no longer exists"
             scan.finished_at = utc_now()
+            _clear_scan_source_count_state(db, scan_id)
             db.commit()
             return
         if scan.items_failed:
@@ -2029,6 +2405,7 @@ def _finalize_library_scan(scan_id: UUID) -> None:
             scan.error = scan.error or f"{scan.items_failed} library item task(s) failed"
             source.status = "error"
             scan.finished_at = utc_now()
+            _clear_scan_source_count_state(db, scan_id)
             db.commit()
             mark_source_inventory_stale(
                 control_redis,
@@ -2037,6 +2414,34 @@ def _finalize_library_scan(scan_id: UUID) -> None:
             return
         root = settings.photo_root.resolve()
         patterns = _scan_exclusion_patterns(db, "library", scan_id)
+        preserved_external_paths = []
+        for external_path in db.scalars(
+            select(ScanExternalPath).where(ScanExternalPath.scan_id == scan_id)
+        ).all():
+            prefix = f"{external_path.relative_path}/"
+            scanned_files = db.scalar(
+                select(func.count())
+                .select_from(ScanItem)
+                .where(
+                    ScanItem.scan_type == "library",
+                    ScanItem.scan_id == scan_id,
+                    ScanItem.item_kind == "file",
+                    ScanItem.relative_path.startswith(prefix),
+                )
+            ) or 0
+            if not scanned_files:
+                _preserve_library_prefix(
+                    db, root, scan_id, external_path.relative_path
+                )
+                preserved_external_paths.append(external_path.relative_path)
+        if preserved_external_paths:
+            warning = (
+                "Partial library scan. Could not verify external library paths: "
+                + ", ".join(sorted(preserved_external_paths))
+                + ". Existing catalog and unsupported-file entries under those paths "
+                "were preserved; run another scan when the paths are available."
+            )
+            scan.warning = f"{scan.warning}; {warning}" if scan.warning else warning
         photos = db.scalars(select(Photo).where(Photo.source_id == source.id)).all()
         previous_photo_count = sum(
             1
@@ -2049,6 +2454,7 @@ def _finalize_library_scan(scan_id: UUID) -> None:
                 relative is not None
                 and (not scan.scope_path or _path_matches_prefix(relative, scan.scope_path))
                 and not is_excluded(relative, patterns)
+                and photo.last_seen_scan_id != scan_id
             )
         )
         for photo in photos:
@@ -2068,6 +2474,7 @@ def _finalize_library_scan(scan_id: UUID) -> None:
                 "catalog entries were left unchanged."
             )
             scan.finished_at = utc_now()
+            _clear_scan_source_count_state(db, scan_id)
             db.commit()
             return
         stale_photos = [
@@ -2115,6 +2522,7 @@ def _finalize_library_scan(scan_id: UUID) -> None:
         )
         if scan.status in {"failed", "completed", "partial"}:
             scan.finished_at = utc_now()
+            _clear_scan_source_count_state(db, scan_id)
         db.commit()
         mark_source_inventory_stale(
             control_redis, [scan.scope_path] if scan.scope_path else None
@@ -2162,7 +2570,9 @@ def _finalize_inbox_scan(scan_id: UUID) -> None:
 
 @celery_app.task(bind=True, name="app.scan_library", max_retries=None)
 @_serialize_traversal
-def scan_library(self, scan_id: str, source_id: str) -> None:
+def scan_library(
+    self, scan_id: str, source_id: str, directory_item_id: str | None = None
+) -> None:
     scan_uuid = UUID(scan_id)
     source_uuid = UUID(source_id)
     root = settings.photo_root.resolve()
@@ -2175,12 +2585,40 @@ def scan_library(self, scan_id: str, source_id: str) -> None:
         if scan is None or source is None:
             raise ValueError(f"Scan {scan_id} or source {source_id} no longer exists")
         patterns = _scan_exclusion_patterns(db, "library", scan_uuid)
-        scope_path = scan.scope_path
-        scan.status = "scanning"
-        source.root_path = str(root)
-        db.commit()
+        if directory_item_id is None:
+            scope_path = scan.scope_path
+            scan_root = root.joinpath(*Path(scope_path).parts) if scope_path else root
+            directory_relative_path = scope_path or ""
+        else:
+            directory_item = db.scalar(
+                select(ScanItem)
+                .where(ScanItem.id == UUID(directory_item_id))
+                .with_for_update()
+            )
+            if (
+                directory_item is None
+                or directory_item.scan_id != scan_uuid
+                or directory_item.item_kind != "directory"
+            ):
+                raise ValueError(f"Library directory item {directory_item_id} no longer exists")
+            if directory_item.status in {"complete", "failed"}:
+                return
+            if _workers_are_paused():
+                if directory_item.status != "queued":
+                    directory_item.status = "queued"
+                    db.commit()
+                raise self.retry(countdown=5)
+            if (
+                directory_item.status == "processing"
+                and not (self.request.delivery_info or {}).get("redelivered", False)
+            ):
+                return
+            directory_item.status = "processing"
+            db.commit()
+            scope_path = scan.scope_path
+            scan_root = Path(directory_item.file_path)
+            directory_relative_path = directory_item.relative_path
 
-    scan_root = root.joinpath(*Path(scope_path).parts) if scope_path else root
     try:
         resolved_scan_root = scan_root.resolve(strict=True)
     except OSError as error:
@@ -2195,17 +2633,75 @@ def scan_library(self, scan_id: str, source_id: str) -> None:
         scan_root_error = OSError(
             f"Library folder resolves outside configured roots: {scan_root}"
         )
+    if (
+        directory_item_id is not None
+        and resolved_scan_root is not None
+        and directory_item.resolved_path
+        and Path(directory_item.resolved_path) != resolved_scan_root
+    ):
+        scan_root_error = OSError(
+            f"Library folder target changed during scan: {scan_root}"
+        )
     if scan_root_error is not None or resolved_scan_root is None or not resolved_scan_root.is_dir():
+        external_path_unavailable = bool(
+            directory_item_id is not None
+            and _configured_external_symlink_target(scan_root, external_roots)
+        )
         with SessionLocal() as db:
             scan = db.get(Scan, scan_uuid)
             source = db.get(Source, source_uuid)
             if scan and source:
-                if scope_path is None:
+                if scope_path is None and directory_item_id is None:
                     source.status = "offline"
-                scan.status = "failed"
-                scan.error = f"Photo folder is unavailable: {scan_root}"
-                scan.finished_at = utc_now()
-                db.commit()
+                elif directory_item_id is not None:
+                    source.status = "error"
+                if directory_item_id is None:
+                    scan.status = "failed"
+                    scan.error = f"Photo folder is unavailable: {scan_root}"
+                    scan.finished_at = utc_now()
+                    db.commit()
+                else:
+                    if external_path_unavailable:
+                        _preserve_library_prefix(
+                            db, root, scan_uuid, directory_relative_path
+                        )
+                        scan.warning = (
+                            "Partial library scan. Could not verify external library paths: "
+                            f"{directory_relative_path}. Existing catalog and unsupported-file "
+                            "entries under that path were preserved; run another scan when "
+                            "the path is available."
+                        )
+                        source.status = "error"
+                        db.commit()
+                    else:
+                        db.commit()
+                    _finish_scan_item(
+                        UUID(directory_item_id),
+                        None
+                        if external_path_unavailable
+                        else OSError(f"Photo folder is unavailable: {scan_root}"),
+                    )
+        return
+
+    if directory_item_id is None:
+        with SessionLocal() as db:
+            scan = db.get(Scan, scan_uuid)
+            source = db.get(Source, source_uuid)
+            if scan is None or source is None:
+                raise ValueError(f"Scan {scan_id} or source {source_id} no longer exists")
+            scan.status = "scanning"
+            source.root_path = str(root)
+            _initialize_scan_source_counts(db, scan)
+            db.commit()
+            _queue_scan_item(
+                db,
+                scan_type="library",
+                scan_id=scan_uuid,
+                item_kind="directory",
+                relative_path=directory_relative_path,
+                file_path=str(scan_root),
+                resolved_path=str(resolved_scan_root),
+            )
         return
 
     try:
@@ -2214,15 +2710,13 @@ def scan_library(self, scan_id: str, source_id: str) -> None:
             source = db.get(Source, source_uuid)
             if scan is None or source is None:
                 raise ValueError(f"Scan {scan_id} or source {source_id} no longer exists")
-            previous_photos = db.scalars(
-                select(Photo).where(Photo.source_id == source_uuid)
-            ).all()
-            unsupported_records = _unsupported_file_records(db, "library")
-            discovered_files = 0
-            visited_directories: set[Path] = set()
-            external_link_prefixes: set[str] = set()
-            external_prefix_file_counts: dict[str, int] = {}
-            preserved_prefixes: set[str] = set()
+            directory_item = db.get(ScanItem, UUID(directory_item_id))
+            if directory_item is None:
+                raise ValueError(f"Library directory item {directory_item_id} no longer exists")
+            directory_relative_path = directory_item.relative_path
+            _mark_scan_source_folder_known(
+                db, scan_uuid, directory_relative_path
+            )
             unavailable_paths: set[str] = set()
 
             def report_unavailable_link(link_path: Path) -> bool:
@@ -2230,136 +2724,100 @@ def scan_library(self, scan_id: str, source_id: str) -> None:
                 if target is None:
                     return False
                 relative_link = link_path.relative_to(root).as_posix()
-                preserved_prefixes.add(relative_link)
                 unavailable_paths.add(relative_link)
+                _preserve_library_prefix(db, root, scan_uuid, relative_link)
                 return True
 
-            def on_walk_error(error: OSError) -> None:
-                failed_path = Path(error.filename) if error.filename else None
-                if failed_path is not None:
-                    matching_prefixes = [
-                        prefix
-                        for prefix in external_link_prefixes
-                        if _path_matches_prefix(
-                            failed_path.relative_to(root).as_posix()
-                            if _is_within(failed_path, root)
-                            else "",
-                            prefix,
-                        )
-                    ]
-                    if matching_prefixes:
-                        prefix = sorted(matching_prefixes, key=len)[-1]
-                        unavailable_paths.add(prefix)
-                        preserved_prefixes.add(prefix)
-                        return
-                    if report_unavailable_link(failed_path):
-                        return
-                raise error
-
-            for directory, dirnames, filenames in os.walk(
-                scan_root, topdown=True, onerror=on_walk_error, followlinks=True
-            ):
-                directory_path = Path(directory)
-                resolved_directory = directory_path.resolve(strict=True)
-                if resolved_directory in visited_directories:
-                    dirnames[:] = []
-                    continue
-                if not _is_within(resolved_directory, root) and not any(
-                    _is_within(resolved_directory, external_root)
-                    for external_root in external_roots
-                ):
-                    raise OSError(
-                        f"Library directory is outside the configured roots: {directory_path}"
-                    )
-                visited_directories.add(resolved_directory)
-                if directory_path != root:
-                    relative_directory = directory_path.relative_to(root).as_posix()
-                    if is_excluded(relative_directory, patterns, is_directory=True):
-                        dirnames[:] = []
+            with os.scandir(scan_root) as entries:
+                for entry in entries:
+                    path = Path(entry.path)
+                    relative_path = path.relative_to(root).as_posix()
+                    if is_excluded(relative_path, patterns):
+                        if entry.is_dir(follow_symlinks=False) or entry.is_symlink():
+                            _preserve_excluded_library_directory_counts(
+                                db, scan_uuid, relative_path
+                            )
+                        if not entry.is_dir(follow_symlinks=False):
+                            _preserve_excluded_library_file_count(
+                                db, scan_uuid, relative_path, path
+                            )
                         continue
-                included_directories = []
-                for dirname in dirnames:
-                    child_path = directory_path / dirname
-                    relative_child = child_path.relative_to(root).as_posix()
-                    if is_excluded(relative_child, patterns, is_directory=True):
-                        continue
-                    if child_path.is_symlink():
+                    target = path
+                    if entry.is_symlink():
                         try:
                             target = _resolve_library_symlink(
-                                child_path, root, external_roots
+                                path, root, external_roots
                             )
-                        except OSError:
-                            if report_unavailable_link(child_path):
-                                continue
-                            raise
-                        try:
                             target_stat = target.stat()
                         except OSError:
-                            if report_unavailable_link(child_path):
+                            if report_unavailable_link(path):
                                 continue
                             raise
-                        if not stat_module.S_ISDIR(target_stat.st_mode):
-                            raise OSError(f"Library symlink is not a directory: {child_path}")
-                        if target in visited_directories:
+                    else:
+                        target_stat = entry.stat(follow_symlinks=False)
+
+                    is_directory = stat_module.S_ISDIR(target_stat.st_mode)
+                    if is_excluded(
+                        relative_path, patterns, is_directory=is_directory
+                    ):
+                        if is_directory:
+                            _preserve_excluded_library_directory_counts(
+                                db, scan_uuid, relative_path
+                            )
+                        else:
+                            _preserve_excluded_library_file_count(
+                                db, scan_uuid, relative_path, path
+                            )
+                        continue
+
+                    if is_directory:
+                        resolved_target = target.resolve(strict=True)
+                        if resolved_target == resolved_scan_root or _is_within(
+                            resolved_scan_root, resolved_target
+                        ):
                             continue
-                        if any(
-                            _is_within(target, external_root)
+                        existing_target = db.scalar(
+                            select(ScanItem.id).where(
+                                ScanItem.scan_type == "library",
+                                ScanItem.scan_id == scan_uuid,
+                                ScanItem.item_kind == "directory",
+                                ScanItem.resolved_path == str(resolved_target),
+                            )
+                        )
+                        if existing_target is not None:
+                            continue
+                        if entry.is_symlink() and any(
+                            _is_within(resolved_target, external_root)
                             for external_root in external_roots
                         ):
-                            external_link_prefixes.add(relative_child)
-                            external_prefix_file_counts[relative_child] = 0
-                    included_directories.append(dirname)
-                dirnames[:] = included_directories
-                for filename in filenames:
-                    path = Path(directory) / filename
-                    relative_path = path.relative_to(root).as_posix()
-                    for prefix in external_link_prefixes:
-                        if _path_matches_prefix(relative_path, prefix):
-                            external_prefix_file_counts[prefix] += 1
-                    if path.is_symlink():
-                        try:
-                            target = _resolve_library_symlink(path, root, external_roots)
-                        except OSError:
-                            if report_unavailable_link(path):
-                                continue
-                            raise
-                        try:
-                            target_stat = target.stat()
-                        except OSError:
-                            if report_unavailable_link(path):
-                                continue
-                            raise
-                        if stat_module.S_ISDIR(target_stat.st_mode):
-                            raise OSError(f"Library directory symlink was not traversed: {path}")
-                        if not stat_module.S_ISREG(target_stat.st_mode):
-                            raise OSError(f"Library symlink is not a regular file: {path}")
-                    if is_excluded(relative_path, patterns):
-                        continue
-                    file_stat = path.stat()
-                    if not stat_module.S_ISREG(file_stat.st_mode):
-                        continue
-                    if path.suffix.lower() not in SUPPORTED_EXTENSIONS:
-                        _update_active_task(
-                            self.request.id or scan_id,
-                            self,
-                            current_path=str(path),
-                            library_files_discovered=discovered_files,
-                        )
+                            _record_library_external_path(
+                                db, scan_uuid, relative_path
+                            )
                         _queue_scan_item(
                             db,
                             scan_type="library",
                             scan_id=scan_uuid,
-                            item_kind="file",
+                            item_kind="directory",
                             relative_path=relative_path,
                             file_path=str(path),
+                            resolved_path=str(resolved_target),
                         )
                         continue
-                    discovered_files += 1
-                    _update_active_task(
-                        self.request.id or scan_id,
-                        self,
-                        current_path=str(path),
-                        library_files_discovered=discovered_files,
+
+                    if not stat_module.S_ISREG(target_stat.st_mode):
+                        if entry.is_symlink():
+                            raise OSError(
+                                f"Library symlink is not a regular file: {path}"
+                            )
+                        continue
+
+                    existing_file = db.scalar(
+                        select(ScanItem.id).where(
+                            ScanItem.scan_type == "library",
+                            ScanItem.scan_id == scan_uuid,
+                            ScanItem.item_kind == "file",
+                            ScanItem.relative_path == relative_path,
+                        )
                     )
                     _queue_scan_item(
                         db,
@@ -2369,42 +2827,43 @@ def scan_library(self, scan_id: str, source_id: str) -> None:
                         relative_path=relative_path,
                         file_path=str(path),
                     )
+                    if (
+                        existing_file is None
+                        and path.suffix.lower() in SUPPORTED_EXTENSIONS
+                    ):
+                        db.execute(
+                            update(Scan)
+                            .where(Scan.id == scan_uuid)
+                            .values(discovered_files=Scan.discovered_files + 1)
+                        )
+                    discovered_files = db.scalar(
+                        select(Scan.discovered_files).where(Scan.id == scan_uuid)
+                    ) or 0
+                    _update_active_task(
+                        self.request.id or scan_id,
+                        self,
+                        current_path=str(path),
+                        library_files_discovered=discovered_files,
+                    )
 
-            preserved_prefixes.update(
-                prefix
-                for prefix, file_count in external_prefix_file_counts.items()
-                if file_count == 0
-            )
-            unavailable_paths.update(
-                prefix
-                for prefix in external_prefix_file_counts
-                if prefix in preserved_prefixes
-            )
-            if preserved_prefixes:
-                _preserve_library_prefixes(
-                    root,
-                    scan_uuid,
-                    previous_photos,
-                    unsupported_records,
-                    preserved_prefixes,
-                    patterns,
-                )
             if unavailable_paths:
-                scan.warning = (
+                warning = (
                     "Partial library scan. Could not verify external library paths: "
                     + ", ".join(sorted(unavailable_paths))
                     + ". Existing catalog and unsupported-file entries under those paths "
                     "were preserved; run another scan when the paths are available."
                 )
+                scan.warning = (
+                    f"{scan.warning}; {warning}" if scan.warning else warning
+                )
                 source.status = "error"
-
-            _set_active_task_stage(
-                self.request.id or scan_id, self, "Reconciling missing photos"
-            )
             queued_photo_jobs = db.scalar(
                 select(func.count())
                 .select_from(PhotoJob)
                 .where(PhotoJob.scan_id == scan_uuid)
+            ) or 0
+            discovered_files = db.scalar(
+                select(Scan.discovered_files).where(Scan.id == scan_uuid)
             ) or 0
             _update_active_task(
                 self.request.id or scan_id,
@@ -2413,21 +2872,62 @@ def scan_library(self, scan_id: str, source_id: str) -> None:
                 library_files_discovered=discovered_files,
                 library_jobs_queued=queued_photo_jobs,
             )
-            for photo in previous_photos:
-                relative_path = _relative_catalog_path(photo.file_path, root)
-                if relative_path is not None and is_excluded(relative_path, patterns):
-                    photo.last_seen_scan_id = scan_uuid
-            scan.discovered_files = discovered_files
-            scan.traversal_complete = True
             scan.status = "scanning"
-            if unavailable_paths:
-                source.status = "error"
             db.commit()
-            _finalize_library_scan(scan_uuid)
-            mark_source_inventory_stale(
-                control_redis, [scope_path] if scope_path else None
-            )
+            _finish_scan_item(UUID(directory_item_id))
     except OSError as error:
+        if directory_item_id is not None:
+            preserved_prefix = None
+            with SessionLocal() as db:
+                item = db.get(ScanItem, UUID(directory_item_id))
+                if item is not None:
+                    preserved_prefix = next(
+                        iter(
+                            sorted(
+                                (
+                                    external_path.relative_path
+                                    for external_path in db.scalars(
+                                        select(ScanExternalPath).where(
+                                            ScanExternalPath.scan_id == scan_uuid
+                                        )
+                                    ).all()
+                                    if _path_matches_prefix(
+                                        item.relative_path,
+                                        external_path.relative_path,
+                                    )
+                                ),
+                                key=len,
+                                reverse=True,
+                            )
+                        ),
+                        None,
+                    )
+                    if preserved_prefix is not None:
+                        _preserve_library_prefix(
+                            db, root, scan_uuid, preserved_prefix
+                        )
+                        scan = db.get(Scan, scan_uuid)
+                        source = db.get(Source, source_uuid)
+                        if scan is not None and source is not None:
+                            warning = (
+                                "Partial library scan. Could not verify external library paths: "
+                                f"{preserved_prefix}. Existing catalog and unsupported-file "
+                                "entries under that path were preserved; run another scan when "
+                                "the path is available."
+                            )
+                            if not scan.warning or preserved_prefix not in scan.warning:
+                                scan.warning = (
+                                    f"{scan.warning}; {warning}"
+                                    if scan.warning
+                                    else warning
+                                )
+                            source.status = "error"
+                            db.commit()
+            if preserved_prefix is not None:
+                _finish_scan_item(UUID(directory_item_id))
+                return
+            _finish_scan_item(UUID(directory_item_id), error)
+            return
         with SessionLocal() as db:
             scan = db.get(Scan, scan_uuid)
             source = db.get(Source, source_uuid)
@@ -2436,17 +2936,22 @@ def scan_library(self, scan_id: str, source_id: str) -> None:
                 scan.status = "failed"
                 scan.error = f"Folder scan was incomplete; missing-file reconciliation was skipped: {error}"
                 scan.finished_at = utc_now()
+                _clear_scan_source_count_state(db, scan_uuid)
                 db.commit()
         mark_source_inventory_stale(
             control_redis, [scope_path] if scope_path else None
         )
     except Exception as error:
+        if directory_item_id is not None:
+            _finish_scan_item(UUID(directory_item_id), error)
+            raise
         with SessionLocal() as db:
             scan = db.get(Scan, scan_uuid)
             if scan:
                 scan.status = "failed"
                 scan.error = truncate_error_message(str(error))
                 scan.finished_at = utc_now()
+                _clear_scan_source_count_state(db, scan_uuid)
                 db.commit()
         mark_source_inventory_stale(
             control_redis, [scope_path] if scope_path else None
@@ -2458,7 +2963,11 @@ def scan_library(self, scan_id: str, source_id: str) -> None:
 def process_library_item(self, item_id: str, scan_id: str) -> None:
     item_uuid = UUID(item_id)
     with SessionLocal() as db:
-        item = db.get(ScanItem, item_uuid)
+        item = db.scalar(
+            select(ScanItem)
+            .where(ScanItem.id == item_uuid)
+            .with_for_update()
+        )
         if item is None:
             raise ValueError(f"Library item {item_id} no longer exists")
         if item.status in {"complete", "failed"}:
@@ -2468,6 +2977,11 @@ def process_library_item(self, item_id: str, scan_id: str) -> None:
                 item.status = "queued"
                 db.commit()
             raise self.retry(countdown=5)
+        if (
+            item.status == "processing"
+            and not (self.request.delivery_info or {}).get("redelivered", False)
+        ):
+            return
         item.status = "processing"
         db.commit()
         scan = db.get(Scan, item.scan_id)
@@ -2592,6 +3106,10 @@ def process_library_item(self, item_id: str, scan_id: str) -> None:
                 if changed:
                     photo.processing_error = None
                     photo.processing_status = "queued"
+                _apply_scan_photo_count_contribution(
+                    db, scan_id, photo, relative_path
+                )
+                if changed:
                     job = db.scalar(
                         select(PhotoJob).where(
                             PhotoJob.scan_id == scan_id,
@@ -2627,6 +3145,12 @@ def process_library_item(self, item_id: str, scan_id: str) -> None:
                                 if failed_photo:
                                     failed_photo.processing_status = "failed"
                                     failed_photo.processing_error = str(error)
+                                    _apply_scan_photo_count_contribution(
+                                        failed_db,
+                                        scan_id,
+                                        failed_photo,
+                                        relative_path,
+                                    )
                                 if failed_scan:
                                     failed_scan.error = (
                                         f"Could not enqueue {path.name}: {error}"
@@ -3292,6 +3816,10 @@ def process_photo(self, job_id: str) -> None:
             if photo:
                 photo.processing_status = "failed"
                 photo.processing_error = str(error)
+                if relative_photo_path is not None:
+                    _apply_scan_photo_count_contribution(
+                        db, scan_id, photo, relative_photo_path
+                    )
                 if is_video:
                     fingerprint = db.get(PhotoFingerprint, photo.id)
                     if fingerprint is not None:
@@ -3325,12 +3853,14 @@ def process_photo(self, job_id: str) -> None:
                         else_=Scan.finished_at,
                     ),
                 )
-                .returning(Scan.jobs_total, Scan.jobs_finished)
+                .returning(Scan.jobs_total, Scan.jobs_finished, Scan.status)
             ).one_or_none()
             if progress and progress.jobs_total and progress.jobs_finished >= progress.jobs_total:
                 invalidate_summary = True
             else:
                 invalidate_summary = False
+            if progress and progress.status in {"failed", "completed", "partial"}:
+                _clear_scan_source_count_state(db, scan_id)
             db.commit()
         if invalidate_summary:
             mark_source_inventory_stale(
@@ -3393,6 +3923,10 @@ def process_photo(self, job_id: str) -> None:
         photo.processing_status = "complete"
         photo.processing_error = None
         job.status = "complete"
+        if relative_photo_path is not None:
+            _apply_scan_photo_count_contribution(
+                db, scan.id, photo, relative_photo_path
+            )
         progress = db.execute(
             update(Scan)
             .where(Scan.id == scan.id)
@@ -3413,6 +3947,7 @@ def process_photo(self, job_id: str) -> None:
                 else "completed"
             )
             scan.finished_at = utc_now()
+            _clear_scan_source_count_state(db, scan.id)
             invalidate_summary = True
         else:
             invalidate_summary = False

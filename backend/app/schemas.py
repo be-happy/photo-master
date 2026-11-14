@@ -234,6 +234,8 @@ class LibrarySourceInventory(BaseModel):
     refresh_pending: bool = False
     counts_stale: bool = False
     refresh_error: str | None = None
+    scan_active: bool = False
+    scan_scope_path: str | None = None
     folder: str
     folder_available: bool
     folder_is_new: bool = False

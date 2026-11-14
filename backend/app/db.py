@@ -37,6 +37,7 @@ def init_db() -> None:
     ensure_scan_warning_column(engine)
     ensure_scan_pipeline_columns(engine)
     ensure_scan_scope_column(engine)
+    ensure_scan_item_resolved_path_column(engine)
     ensure_video_metadata_columns(engine)
     ensure_inbox_location_metadata_columns(engine)
     ensure_video_storyboard_fingerprint_columns(engine)
@@ -313,6 +314,15 @@ def ensure_scan_scope_column(bind: Engine) -> None:
     if "scope_path" not in columns:
         with bind.begin() as connection:
             connection.execute(text("ALTER TABLE scans ADD COLUMN scope_path VARCHAR(4096)"))
+
+
+def ensure_scan_item_resolved_path_column(bind: Engine) -> None:
+    columns = {column["name"] for column in inspect(bind).get_columns("scan_items")}
+    if "resolved_path" not in columns:
+        with bind.begin() as connection:
+            connection.execute(
+                text("ALTER TABLE scan_items ADD COLUMN resolved_path VARCHAR(4096)")
+            )
 
 
 def ensure_video_metadata_columns(bind: Engine) -> None:

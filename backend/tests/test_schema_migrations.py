@@ -2,6 +2,7 @@ from sqlalchemy import create_engine, inspect, text
 
 from app.db import (
     ensure_inbox_location_metadata_columns,
+    ensure_scan_item_resolved_path_column,
     ensure_video_metadata_columns,
     ensure_video_storyboard_fingerprint_columns,
 )
@@ -67,6 +68,31 @@ def test_inbox_location_metadata_migration_is_idempotent() -> None:
             assert connection.execute(
                 text("SELECT id, latitude, longitude FROM inbox_items")
             ).one() == (11, None, None)
+    finally:
+        engine.dispose()
+
+
+def test_scan_item_resolved_path_migration_is_idempotent() -> None:
+    engine = create_engine("sqlite://")
+    try:
+        with engine.begin() as connection:
+            connection.execute(
+                text("CREATE TABLE scan_items (id INTEGER PRIMARY KEY, file_path TEXT)")
+            )
+            connection.execute(
+                text("INSERT INTO scan_items (id, file_path) VALUES (7, '/photos')")
+            )
+
+        ensure_scan_item_resolved_path_column(engine)
+        ensure_scan_item_resolved_path_column(engine)
+
+        assert {
+            column["name"] for column in inspect(engine).get_columns("scan_items")
+        } == {"id", "file_path", "resolved_path"}
+        with engine.connect() as connection:
+            assert connection.execute(
+                text("SELECT id, file_path, resolved_path FROM scan_items")
+            ).one() == (7, "/photos", None)
     finally:
         engine.dispose()
 

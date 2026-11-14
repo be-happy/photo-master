@@ -21,7 +21,10 @@ from app.models import (
     PhotoVisualBucket,
     PhotoVisualRegionBucket,
     Scan,
+    ScanExternalPath,
     ScanItem,
+    ScanPhotoContribution,
+    ScanSourceCount,
     Source,
 )
 from app.previews import library_preview_path, storyboard_preview_path
@@ -490,6 +493,26 @@ def test_clear_traversal_queue_preserves_recovery_and_fails_descendants(
         )
         db.add_all([item, completed_item, photo, completed_photo])
         db.flush()
+        db.add_all(
+            [
+                ScanSourceCount(
+                    scan_id=scan.id,
+                    folder_path="",
+                    counts="{}",
+                    counts_known=True,
+                ),
+                ScanPhotoContribution(
+                    scan_id=scan.id,
+                    photo_id=photo.id,
+                    relative_path="folder/processed.jpg",
+                    counts="{}",
+                ),
+                ScanExternalPath(
+                    scan_id=scan.id,
+                    relative_path="folder/external",
+                ),
+            ]
+        )
         job = PhotoJob(scan_id=scan.id, photo_id=photo.id, status="queued")
         completed_job = PhotoJob(
             scan_id=scan.id, photo_id=completed_photo.id, status="complete"
@@ -521,6 +544,12 @@ def test_clear_traversal_queue_preserves_recovery_and_fails_descendants(
         assert db.get(PhotoJob, job_id).status == "failed"
         assert db.get(PhotoJob, completed_job_id).status == "complete"
         assert db.get(Photo, photo_id).processing_status == "failed"
+        assert db.query(ScanSourceCount).filter_by(scan_id=scan_id).count() == 0
+        assert (
+            db.query(ScanPhotoContribution).filter_by(scan_id=scan_id).count()
+            == 0
+        )
+        assert db.query(ScanExternalPath).filter_by(scan_id=scan_id).count() == 0
     assert original_path.read_bytes() == b"keep original bytes"
     assert client.get("/api/scans").json()[0]["recovery_available"] is True
 
@@ -1169,6 +1198,15 @@ def test_stale_library_scan_is_reported_and_can_be_recovered(
             created_at=datetime.now(timezone.utc) - timedelta(hours=3),
         )
         db.add(stale_scan)
+        db.flush()
+        db.add(
+            ScanSourceCount(
+                scan_id=stale_scan.id,
+                folder_path="",
+                counts="{}",
+                counts_known=True,
+            )
+        )
         db.commit()
         stale_scan_id = stale_scan.id
 
@@ -1193,6 +1231,7 @@ def test_stale_library_scan_is_reported_and_can_be_recovered(
         interrupted = db.get(Scan, stale_scan_id)
         assert interrupted.status == "failed"
         assert "marked interrupted" in interrupted.error
+        assert db.query(ScanSourceCount).filter_by(scan_id=stale_scan_id).count() == 0
 
 
 def test_recent_inbox_scans_are_returned_newest_first_and_bounded(test_client) -> None:

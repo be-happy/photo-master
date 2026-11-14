@@ -123,10 +123,42 @@ class ScanItem(Base):
     item_kind: Mapped[str] = mapped_column(String(30))
     relative_path: Mapped[str] = mapped_column(String(4096))
     file_path: Mapped[str] = mapped_column(String(4096))
+    resolved_path: Mapped[str | None] = mapped_column(String(4096))
     photo_id: Mapped[UUID | None] = mapped_column(Uuid)
     status: Mapped[str] = mapped_column(String(20), default="queued", index=True)
     error: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class ScanSourceCount(Base):
+    __tablename__ = "scan_source_counts"
+    __table_args__ = (UniqueConstraint("scan_id", "folder_path"),)
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
+    scan_id: Mapped[UUID] = mapped_column(ForeignKey("scans.id"), index=True)
+    folder_path: Mapped[str] = mapped_column(String(4096))
+    counts: Mapped[str] = mapped_column(Text, default="{}")
+    counts_known: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+class ScanPhotoContribution(Base):
+    __tablename__ = "scan_photo_contributions"
+    __table_args__ = (UniqueConstraint("scan_id", "photo_id"),)
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
+    scan_id: Mapped[UUID] = mapped_column(ForeignKey("scans.id"), index=True)
+    photo_id: Mapped[UUID] = mapped_column(ForeignKey("photos.id"), index=True)
+    relative_path: Mapped[str] = mapped_column(String(4096))
+    counts: Mapped[str] = mapped_column(Text, default="{}")
+
+
+class ScanExternalPath(Base):
+    __tablename__ = "scan_external_paths"
+    __table_args__ = (UniqueConstraint("scan_id", "relative_path"),)
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
+    scan_id: Mapped[UUID] = mapped_column(ForeignKey("scans.id"), index=True)
+    relative_path: Mapped[str] = mapped_column(String(4096))
 
 
 class UnsupportedFile(Base):

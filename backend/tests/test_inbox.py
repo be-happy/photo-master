@@ -2588,6 +2588,48 @@ def test_pending_work_counts_ignore_queued_items_from_failed_scans(
     assert tasks._pending_work_counts() == (False, True, False)
 
 
+def test_library_directory_work_uses_the_traversal_queue(
+    inbox_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _client, test_session, _photo_root, _inbox_root = inbox_client
+
+    class EmptyBroker:
+        def llen(self, _key):
+            return 0
+
+        def scan_iter(self, match):
+            return []
+
+    monkeypatch.setattr(tasks, "broker_redis", EmptyBroker())
+
+    with test_session() as db:
+        source = Source(root_path="/photos")
+        db.add(source)
+        db.flush()
+        scan = Scan(source_id=source.id, status="scanning")
+        db.add(scan)
+        db.flush()
+        directory_item = ScanItem(
+            scan_type="library",
+            scan_id=scan.id,
+            item_kind="directory",
+            relative_path="nested",
+            file_path="/photos/nested",
+            status="queued",
+        )
+        db.add(directory_item)
+        db.commit()
+        item_id = directory_item.id
+
+    assert tasks._pending_work_counts() == (True, False, False)
+
+    with test_session() as db:
+        db.get(ScanItem, item_id).item_kind = "file"
+        db.commit()
+
+    assert tasks._pending_work_counts() == (False, False, True)
+
+
 def test_worker_allocator_prefers_matching_for_one_slot() -> None:
     assignments = tasks._allocate_worker_queues(
         ["worker-1"],
