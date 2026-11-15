@@ -1934,15 +1934,8 @@ function App() {
         `/inbox/items/${item.id}/retry-match`,
         { method: "POST" },
       );
+      const previousStatus = item.status;
       setInbox((current) => {
-        const previousStatus = current.items.find(
-          (currentItem) =>
-            currentItem.id === item.id &&
-            (currentItem.status === "unmatched" ||
-              currentItem.status === "possible_match"),
-        )?.status;
-        if (!previousStatus) return current;
-
         const updatedItems = updateInboxItem<InboxItem>(current.items, item.id, (currentItem) => ({
           ...currentItem,
           status: "matching",
@@ -1969,6 +1962,23 @@ function App() {
           items: updatedItems,
         };
       });
+      setSelectedInboxItem((current) =>
+        current?.id === item.id
+          ? { ...current, status: "matching", error: null }
+          : current,
+      );
+      setInboxReviewSession((current) =>
+        current
+          ? {
+              ...current,
+              items: updateInboxItem(current.items, item.id, (currentItem) => ({
+                ...currentItem,
+                status: "matching",
+                error: null,
+              })),
+            }
+          : current,
+      );
       setNotice(result.message);
     } catch (error) {
       const message = error instanceof Error ? error.message : "Could not retry Inbox matching.";
@@ -4733,6 +4743,26 @@ function App() {
               <h2>Inbox comparison</h2>
               <p>{selectedInboxItem.relative_path} · {selectedInboxItem.status.replaceAll("_", " ")}</p>
               {selectedInboxItem.error && <p className="scan-error">{selectedInboxItem.error}</p>}
+              {inboxRetryErrors[selectedInboxItem.id] && (
+                <p className="scan-error" role="alert">
+                  Matching retry failed: {inboxRetryErrors[selectedInboxItem.id]}
+                </p>
+              )}
+              {selectedInboxItem.status === "possible_match" && (
+                <button
+                  className="button quiet"
+                  type="button"
+                  onClick={() => void retryInboxItemMatch(selectedInboxItem)}
+                  disabled={busy || retryingInboxItemIds.has(selectedInboxItem.id)}
+                >
+                  {retryingInboxItemIds.has(selectedInboxItem.id)
+                    ? "Queueing re-match…"
+                    : "Re-match against Library"}
+                </button>
+              )}
+              {selectedInboxItem.status === "matching" && (
+                <p role="status">Matching against Library…</p>
+              )}
             </div>
             {inboxReviewSession && (
               <div className="review-session-toolbar">
