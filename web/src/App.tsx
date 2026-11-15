@@ -4885,26 +4885,28 @@ function App() {
                   </label>
                 </div>
                 <div className="trash-action-controls">
-                  {selectedInboxItem.status === "possible_match" && (
+                  <div className="trash-action-buttons">
+                    {selectedInboxItem.status === "possible_match" && (
+                      <button
+                        className="button quiet"
+                        type="button"
+                        onClick={() => void retryInboxItemMatch(selectedInboxItem)}
+                        disabled={busy || retryingInboxItemIds.has(selectedInboxItem.id)}
+                      >
+                        {retryingInboxItemIds.has(selectedInboxItem.id)
+                          ? "Queueing re-match…"
+                          : "Re-match against Library"}
+                      </button>
+                    )}
                     <button
-                      className="button quiet"
+                      className="button primary"
                       type="button"
-                      onClick={() => void retryInboxItemMatch(selectedInboxItem)}
-                      disabled={busy || retryingInboxItemIds.has(selectedInboxItem.id)}
+                      onClick={() => void moveInboxItemToTrash(selectedInboxItem)}
+                      disabled={busy}
                     >
-                      {retryingInboxItemIds.has(selectedInboxItem.id)
-                        ? "Queueing re-match…"
-                        : "Re-match against Library"}
+                      Move incoming file to Trash
                     </button>
-                  )}
-                  <button
-                    className="button primary"
-                    type="button"
-                    onClick={() => void moveInboxItemToTrash(selectedInboxItem)}
-                    disabled={busy}
-                  >
-                    Move incoming file to Trash
-                  </button>
+                  </div>
                   <span className="trash-shortcut-hint">Ctrl+X / ⌘X</span>
                 </div>
               </div>

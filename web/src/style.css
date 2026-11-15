@@ -243,7 +243,8 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
 .trash-action p { margin: 0; color: var(--muted); font-size: 10px; line-height: 1.5; }
 .trash-confirmation-option { display: flex; align-items: center; gap: 7px; margin-top: 10px; color: #b8baaf; font-size: 10px; cursor: pointer; }
 .trash-confirmation-option input { accent-color: var(--accent); }
-.trash-action-controls { display: grid; justify-items: end; gap: 6px; flex-shrink: 0; }
+.trash-action-controls { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; flex-shrink: 0; }
+.trash-action-buttons { display: flex; align-items: center; gap: 8px; }
 .trash-shortcut-hint { color: var(--muted); font-size: 9px; }
 .trash-workspace { min-height: 300px; }
 .inbox-compare-content { position: relative; width: min(1280px, 100%); max-height: 92vh; overflow: auto; padding: 27px; border: 1px solid #44463d; border-radius: 10px; background: #20211e; box-shadow: 0 20px 90px #0009; }
@@ -511,7 +512,7 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
   .comparison-details { grid-template-columns: minmax(0, 1fr); }
   .comparison-details-path { grid-column: 1 / -1; }
   .trash-action { align-items: stretch; flex-direction: column; }
-  .trash-action-controls { justify-items: start; }
+  .trash-action-controls { align-items: flex-start; }
   .exclusions-panel { grid-template-columns: 1fr; gap: 15px; padding: 14px; }
   .exclusion-actions { align-items: flex-end; }
   .activity-summary, .report-totals { grid-template-columns: repeat(2, minmax(0, 1fr)); }
