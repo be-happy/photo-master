@@ -4748,18 +4748,6 @@ function App() {
                   Matching retry failed: {inboxRetryErrors[selectedInboxItem.id]}
                 </p>
               )}
-              {selectedInboxItem.status === "possible_match" && (
-                <button
-                  className="button quiet"
-                  type="button"
-                  onClick={() => void retryInboxItemMatch(selectedInboxItem)}
-                  disabled={busy || retryingInboxItemIds.has(selectedInboxItem.id)}
-                >
-                  {retryingInboxItemIds.has(selectedInboxItem.id)
-                    ? "Queueing re-match…"
-                    : "Re-match against Library"}
-                </button>
-              )}
               {selectedInboxItem.status === "matching" && (
                 <p role="status">Matching against Library…</p>
               )}
@@ -4897,6 +4885,18 @@ function App() {
                   </label>
                 </div>
                 <div className="trash-action-controls">
+                  {selectedInboxItem.status === "possible_match" && (
+                    <button
+                      className="button quiet"
+                      type="button"
+                      onClick={() => void retryInboxItemMatch(selectedInboxItem)}
+                      disabled={busy || retryingInboxItemIds.has(selectedInboxItem.id)}
+                    >
+                      {retryingInboxItemIds.has(selectedInboxItem.id)
+                        ? "Queueing re-match…"
+                        : "Re-match against Library"}
+                    </button>
+                  )}
                   <button
                     className="button primary"
                     type="button"
