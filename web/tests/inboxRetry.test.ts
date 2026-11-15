@@ -2,28 +2,41 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { updateInboxItem } from "../src/inboxRetry.ts";
 
-test("updating a queued Inbox retry changes only the matching item", () => {
+test("updating a queued possible-match retry preserves its suggestions", () => {
   const items = [
-    { id: "retry", status: "unmatched", error: "old error", thumbnail: "/thumbnail/retry" },
+    {
+      id: "retry",
+      status: "possible_match",
+      error: "old error",
+      thumbnail: "/thumbnail/retry",
+      visual_matches: [{ photo_id: "suggestion" }],
+    },
     { id: "other", status: "unmatched", error: null },
   ];
 
   const updatedItems = updateInboxItem(items, "retry", (item) => ({
-      ...item,
-      status: "matching",
-      error: null,
-    }));
+    ...item,
+    status: "matching",
+    error: null,
+  }));
 
   assert.equal(updatedItems.length, items.length);
   assert.deepEqual(updatedItems, [
-    { id: "retry", status: "matching", error: null, thumbnail: "/thumbnail/retry" },
+    {
+      id: "retry",
+      status: "matching",
+      error: null,
+      thumbnail: "/thumbnail/retry",
+      visual_matches: [{ photo_id: "suggestion" }],
+    },
     { id: "other", status: "unmatched", error: null },
   ]);
   assert.deepEqual(items[0], {
     id: "retry",
-    status: "unmatched",
+    status: "possible_match",
     error: "old error",
     thumbnail: "/thumbnail/retry",
+    visual_matches: [{ photo_id: "suggestion" }],
   });
 });
 

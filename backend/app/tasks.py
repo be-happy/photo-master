@@ -2561,8 +2561,6 @@ def _finalize_inbox_scan(scan_id: UUID) -> None:
             return
         if scan.items_finished < scan.items_total:
             return
-        if scan.status in {"completed", "failed"}:
-            return
         status_counts = dict(
             db.execute(
                 select(InboxItem.status, func.count())
@@ -2575,6 +2573,9 @@ def _finalize_inbox_scan(scan_id: UUID) -> None:
         scan.possible_matches = status_counts.get("possible_match", 0)
         scan.unmatched = status_counts.get("unmatched", 0)
         scan.damaged = status_counts.get("damaged", 0)
+        if scan.status in {"completed", "failed"}:
+            db.commit()
+            return
         if scan.items_failed:
             scan.status = "failed"
             scan.error = scan.error or f"{scan.items_failed} inbox item task(s) failed"
@@ -3337,6 +3338,7 @@ def process_inbox_item(self, item_id: str, scan_id_text: str) -> None:
                 db.commit()
             raise self.retry(countdown=5)
         scan_item.status = "processing"
+        item_kind = scan_item.item_kind
         db.commit()
         scan_id = scan_item.scan_id
         path = Path(scan_item.file_path)
@@ -3512,6 +3514,7 @@ def process_inbox_match(self, item_id: str, scan_id_text: str) -> None:
         db.commit()
         scan_id = scan_item.scan_id
         relative_path = scan_item.relative_path
+        item_kind = scan_item.item_kind
         path = Path(scan_item.file_path)
 
     try:
@@ -3742,7 +3745,23 @@ def process_inbox_match(self, item_id: str, scan_id_text: str) -> None:
                 )
             )
             if inbox_item is not None:
-                inbox_item.status = "match_failed"
+                if item_kind == "match_retry":
+                    match_types = set(
+                        db.scalars(
+                            select(InboxMatch.match_type).where(
+                                InboxMatch.inbox_item_id == inbox_item.id
+                            )
+                        ).all()
+                    )
+                    inbox_item.status = (
+                        "exact_duplicate"
+                        if "exact" in match_types
+                        else "possible_match"
+                        if "visual" in match_types
+                        else "unmatched"
+                    )
+                else:
+                    inbox_item.status = "match_failed"
                 inbox_item.error = truncate_error_message(
                     f"Could not match against Library: {error}"
                 )

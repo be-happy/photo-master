@@ -399,6 +399,13 @@ This document tracks completed and planned work. Checked items are complete. See
   - Requeue only matching work, using the stored Inbox analysis and current stored Library fingerprints/index. Do not reanalyze Inbox files, refresh Library fingerprints, or read Library originals.
   - Make retries durable and idempotent; prevent duplicate queueing for active/queued items, expose queued/processing state, and update the item's final outcome and live counts normally.
   - Handle unavailable or changed Inbox files and enqueue failures explicitly. Test per-item and bulk eligibility, duplicate requests, retries that find new exact/visual matches or remain unmatched, failures, scan scoping, and UI behavior.
+- [x] Allow re-matching possible Inbox items:
+  - Add a per-item **Re-match** action for items already marked `possible_match`; do not change the existing bulk retry behavior for unmatched items.
+  - Reuse saved Inbox analysis and current stored Library fingerprints/index. Do not rescan or reanalyze the Inbox item, refresh Library fingerprints, or read Library originals.
+  - Reuse the durable matching-retry task and reject duplicate retries while one is queued or processing. Keep current suggestions visible until a successful retry replaces them; preserve the prior result if the retry fails.
+  - Update item status and scan progress consistently while retrying. Surface enqueue/task failures and return the item to an actionable state when possible.
+  - Test possible-item eligibility, successful replacement with zero or more suggestions, preserved suggestions on failure, duplicate request handling, and UI behavior. Update README and run focused backend/web tests and the production web build.
+  - Validation: all 221 backend tests and 23 web tests pass; the production web image builds.
 - [x] Add pagination to the unfiltered Inbox grid:
   - Show Previous/Next controls and the visible item range out of the current scan's total, using the existing page size and stable relative-path ordering.
   - Preserve category filtering and its existing pagination; reset to the first page when changing or clearing a filter or when the active scan changes.

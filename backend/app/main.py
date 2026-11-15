@@ -2254,10 +2254,10 @@ def inbox_items(
 
 
 def _prepare_inbox_match_retry(db, item: InboxItem) -> ScanItem:
-    if item.status != "unmatched":
+    if item.status not in {"unmatched", "possible_match"}:
         raise HTTPException(
             status_code=409,
-            detail=f"Inbox item is {item.status}, not unmatched.",
+            detail=f"Inbox item is {item.status}, not eligible for re-matching.",
         )
     if not item.sha256:
         raise HTTPException(
@@ -2327,7 +2327,7 @@ def _prepare_inbox_match_retry(db, item: InboxItem) -> ScanItem:
             status_code=409,
             detail="A matching retry for this Inbox item is already queued or processing.",
         )
-    elif scan_item.status != "complete":
+    elif scan_item.status not in {"complete", "failed"}:
         raise HTTPException(
             status_code=409,
             detail=f"The previous matching retry is {scan_item.status} and cannot be repeated.",
@@ -2366,11 +2366,26 @@ def _enqueue_inbox_match_retry(scan_item: ScanItem) -> None:
                 )
             )
             if item is not None:
-                item.status = "match_failed"
+                item.status = _saved_inbox_match_status(db, item.id)
                 item.error = f"Could not enqueue Library match retry: {error}"
                 db.commit()
         _finish_scan_item(scan_item.id, error)
         raise
+
+
+def _saved_inbox_match_status(db, item_id: UUID) -> str:
+    match_types = set(
+        db.scalars(
+            select(InboxMatch.match_type).where(
+                InboxMatch.inbox_item_id == item_id
+            )
+        ).all()
+    )
+    if "exact" in match_types:
+        return "exact_duplicate"
+    if "visual" in match_types:
+        return "possible_match"
+    return "unmatched"
 
 
 @app.post(

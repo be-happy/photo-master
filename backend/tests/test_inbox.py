@@ -2129,6 +2129,179 @@ def test_unmatched_inbox_item_can_retry_matching_against_updated_library_index(
     assert duplicate_response.status_code == 409
 
 
+@pytest.mark.parametrize("new_candidate_found", [False, True])
+def test_possible_inbox_item_can_be_rematched(
+    inbox_client, monkeypatch: pytest.MonkeyPatch, new_candidate_found: bool
+) -> None:
+    client, test_session, photo_root, inbox_root = inbox_client
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        scan = InboxScan(
+            status="completed",
+            traversal_complete=True,
+            items_total=1,
+            items_finished=1,
+        )
+        db.add_all([source, scan])
+        db.flush()
+        item, _original_task = _add_unmatched_match_retry_candidate(
+            db, inbox_root, scan.id, "possible-rematch.jpg"
+        )
+        item.status = "possible_match"
+        item.visual_hash = "0" * 16
+        item.visual_color_hash = "11" * 24
+        previous_photo = Photo(
+            source_id=source.id,
+            file_path=str(photo_root / "previous.mov"),
+            file_name="previous.mov",
+            availability="available",
+        )
+        replacement_photo = Photo(
+            source_id=source.id,
+            file_path=str(photo_root / "replacement.mov"),
+            file_name="replacement.mov",
+            availability="available",
+        )
+        db.add_all([previous_photo, replacement_photo])
+        db.flush()
+        db.add(
+            InboxMatch(
+                inbox_item_id=item.id,
+                photo_id=previous_photo.id,
+                match_type="visual",
+                distance=3,
+            )
+        )
+        db.commit()
+        item_id = item.id
+        previous_photo_id = previous_photo.id
+        replacement_photo_id = replacement_photo.id
+
+    candidates = (
+        [(replacement_photo, 1)] if new_candidate_found else []
+    )
+    monkeypatch.setattr(tasks, "_visual_candidates", lambda *_args, **_kwargs: candidates)
+
+    response = client.post(f"/api/inbox/items/{item_id}/retry-match")
+
+    assert response.status_code == 202
+    with test_session() as db:
+        item = db.get(InboxItem, item_id)
+        assert item.status == ("possible_match" if new_candidate_found else "unmatched")
+        scan = db.get(InboxScan, item.scan_id)
+        assert scan.possible_matches == int(new_candidate_found)
+        assert scan.unmatched == int(not new_candidate_found)
+        match_rows = db.scalars(
+            select(InboxMatch).where(InboxMatch.inbox_item_id == item_id)
+        ).all()
+        if new_candidate_found:
+            assert [(match.photo_id, match.distance) for match in match_rows] == [
+                (replacement_photo_id, 1)
+            ]
+        else:
+            assert match_rows == []
+        assert all(match.photo_id != previous_photo_id for match in match_rows)
+
+
+def test_failed_possible_inbox_rematch_preserves_suggestions_and_can_retry(
+    inbox_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, test_session, photo_root, inbox_root = inbox_client
+    queued = []
+    monkeypatch.setattr(
+        tasks.process_inbox_match,
+        "apply_async",
+        lambda args, **_kwargs: queued.append(args),
+    )
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        scan = InboxScan(
+            status="completed",
+            traversal_complete=True,
+            items_total=1,
+            items_finished=1,
+        )
+        db.add_all([source, scan])
+        db.flush()
+        item, _original_task = _add_unmatched_match_retry_candidate(
+            db, inbox_root, scan.id, "failed-rematch.jpg"
+        )
+        item.status = "possible_match"
+        item.visual_hash = "0" * 16
+        item.visual_color_hash = "11" * 24
+        photo = Photo(
+            source_id=source.id,
+            file_path=str(photo_root / "existing.mov"),
+            file_name="existing.mov",
+            availability="available",
+        )
+        db.add(photo)
+        db.flush()
+        db.add(
+            InboxMatch(
+                inbox_item_id=item.id,
+                photo_id=photo.id,
+                match_type="visual",
+                distance=2,
+            )
+        )
+        db.commit()
+        item_id = item.id
+        photo_id = photo.id
+
+    response = client.post(f"/api/inbox/items/{item_id}/retry-match")
+    assert response.status_code == 202
+    duplicate_response = client.post(f"/api/inbox/items/{item_id}/retry-match")
+    assert duplicate_response.status_code == 409
+
+    def fail_matching(*_args, **_kwargs):
+        raise RuntimeError("candidate lookup failed")
+
+    monkeypatch.setattr(tasks, "_visual_candidates", fail_matching)
+    with pytest.raises(RuntimeError, match="candidate lookup failed"):
+        tasks.process_inbox_match.run(*queued.pop())
+
+    with test_session() as db:
+        item = db.get(InboxItem, item_id)
+        assert item.status == "possible_match"
+        assert "candidate lookup failed" in item.error
+        assert db.scalar(
+            select(InboxMatch).where(
+                InboxMatch.inbox_item_id == item_id,
+                InboxMatch.photo_id == photo_id,
+            )
+        )
+        retry_task = db.scalar(
+            select(ScanItem).where(
+                ScanItem.scan_id == item.scan_id,
+                ScanItem.item_kind == "match_retry",
+            )
+        )
+        assert retry_task.status == "failed"
+        scan = db.get(InboxScan, item.scan_id)
+        assert scan.possible_matches == 1
+        assert scan.unmatched == 0
+
+    retry_response = client.post(f"/api/inbox/items/{item_id}/retry-match")
+    assert retry_response.status_code == 202
+    monkeypatch.setattr(tasks, "_visual_candidates", lambda *_args, **_kwargs: [])
+    tasks.process_inbox_match.run(*queued.pop())
+    with test_session() as db:
+        item = db.get(InboxItem, item_id)
+        assert item.status == "unmatched"
+        assert item.error is None
+        retry_task = db.scalar(
+            select(ScanItem).where(
+                ScanItem.scan_id == item.scan_id,
+                ScanItem.item_kind == "match_retry",
+            )
+        )
+        assert retry_task.status == "complete"
+        scan = db.get(InboxScan, item.scan_id)
+        assert scan.possible_matches == 0
+        assert scan.unmatched == 1
+
+
 def test_bulk_unmatched_retry_is_scoped_and_rejects_changed_files(
     inbox_client, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2199,14 +2372,22 @@ def test_bulk_unmatched_retry_is_scoped_and_rejects_changed_files(
         assert db.get(ScanItem, other_task.id).status == "complete"
 
 
-def test_inbox_match_retry_enqueue_failure_is_visible(inbox_client, monkeypatch) -> None:
-    client, test_session, _photo_root, inbox_root = inbox_client
+@pytest.mark.parametrize("previous_status", ["unmatched", "possible_match"])
+def test_inbox_match_retry_enqueue_failure_is_visible(
+    inbox_client, monkeypatch, previous_status: str
+) -> None:
+    client, test_session, photo_root, inbox_root = inbox_client
 
     def fail_enqueue(*_args, **_kwargs):
         raise RuntimeError("broker unavailable")
 
     monkeypatch.setattr(tasks.process_inbox_match, "apply_async", fail_enqueue)
     with test_session() as db:
+        source = (
+            Source(root_path=str(photo_root))
+            if previous_status == "possible_match"
+            else None
+        )
         scan = InboxScan(
             status="completed",
             traversal_complete=True,
@@ -2214,10 +2395,30 @@ def test_inbox_match_retry_enqueue_failure_is_visible(inbox_client, monkeypatch)
             items_finished=1,
         )
         db.add(scan)
+        if source is not None:
+            db.add(source)
         db.flush()
         item, scan_item = _add_unmatched_match_retry_candidate(
             db, inbox_root, scan.id, "retry-failure.jpg"
         )
+        item.status = previous_status
+        if source is not None:
+            photo = Photo(
+                source_id=source.id,
+                file_path=str(photo_root / "saved-suggestion.mov"),
+                file_name="saved-suggestion.mov",
+                availability="available",
+            )
+            db.add(photo)
+            db.flush()
+            db.add(
+                InboxMatch(
+                    inbox_item_id=item.id,
+                    photo_id=photo.id,
+                    match_type="visual",
+                    distance=2,
+                )
+            )
         db.commit()
         item_id = item.id
         scan_item_id = scan_item.id
@@ -2227,7 +2428,13 @@ def test_inbox_match_retry_enqueue_failure_is_visible(inbox_client, monkeypatch)
     assert response.status_code == 503
     assert "broker unavailable" in response.json()["detail"]
     with test_session() as db:
-        assert db.get(InboxItem, item_id).status == "match_failed"
+        item = db.get(InboxItem, item_id)
+        assert item.status == previous_status
+        assert "broker unavailable" in item.error
+        matches = db.scalars(
+            select(InboxMatch).where(InboxMatch.inbox_item_id == item_id)
+        ).all()
+        assert bool(matches) is (previous_status == "possible_match")
         assert db.get(ScanItem, scan_item_id).status == "complete"
         retry_task = db.scalar(
             select(ScanItem).where(

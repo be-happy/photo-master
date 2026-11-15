@@ -1935,10 +1935,13 @@ function App() {
         { method: "POST" },
       );
       setInbox((current) => {
-        const wasUnmatched = current.items.some(
-          (currentItem) => currentItem.id === item.id && currentItem.status === "unmatched",
-        );
-        if (!wasUnmatched) return current;
+        const previousStatus = current.items.find(
+          (currentItem) =>
+            currentItem.id === item.id &&
+            (currentItem.status === "unmatched" ||
+              currentItem.status === "possible_match"),
+        )?.status;
+        if (!previousStatus) return current;
 
         const updatedItems = updateInboxItem<InboxItem>(current.items, item.id, (currentItem) => ({
           ...currentItem,
@@ -1950,7 +1953,15 @@ function App() {
           scan: current.scan
             ? {
                 ...current.scan,
-                unmatched: Math.max(0, current.scan.unmatched - 1),
+                unmatched: Math.max(
+                  0,
+                  current.scan.unmatched - Number(previousStatus === "unmatched"),
+                ),
+                possible_matches: Math.max(
+                  0,
+                  current.scan.possible_matches -
+                    Number(previousStatus === "possible_match"),
+                ),
                 matching_items: current.scan.matching_items + 1,
                 items_total: current.scan.items_total + 1,
               }
@@ -4478,7 +4489,8 @@ function App() {
                             ? "Matching against Library…"
                             : `${Math.ceil(item.file_size / 1024)} KB`)}
                     </span>
-                    {item.status === "unmatched" && (
+                    {(item.status === "unmatched" ||
+                      item.status === "possible_match") && (
                       <button
                         className="text-button compare-button"
                         type="button"
@@ -4487,6 +4499,8 @@ function App() {
                       >
                         {retryingInboxItemIds.has(item.id)
                           ? "Queueing retry…"
+                        : item.status === "possible_match"
+                          ? "Re-match against Library →"
                           : "Retry Library matching →"}
                       </button>
                     )}
@@ -4497,7 +4511,12 @@ function App() {
                     )}
                     {inboxRetryErrors[item.id] && (
                       <span className="scan-error" role="alert">
-                        Could not queue Library matching: {inboxRetryErrors[item.id]}
+                        Matching retry failed: {inboxRetryErrors[item.id]}
+                      </span>
+                    )}
+                    {item.status !== "matching" && item.error && (
+                      <span className="scan-error" role="alert">
+                        {item.error}
                       </span>
                     )}
                     <button
