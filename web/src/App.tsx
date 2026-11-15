@@ -1979,6 +1979,13 @@ function App() {
             }
           : current,
       );
+      if (selectedInboxItem?.id === item.id) {
+        if (inboxReviewSession?.items[inboxReviewSession.index]?.id === item.id) {
+          advanceInboxReview();
+        } else {
+          setSelectedInboxItem(null);
+        }
+      }
       setNotice(result.message);
     } catch (error) {
       const message = error instanceof Error ? error.message : "Could not retry Inbox matching.";
