@@ -1385,7 +1385,7 @@ def test_video_match_retry_reanalyzes_stale_inbox_video_fingerprints(
         assert len(json.loads(item.storyboard_fingerprints)) == 7
 
 
-def test_video_storyboard_match_requires_two_supporting_frames() -> None:
+def test_video_storyboard_match_requires_four_supporting_frames() -> None:
     matching_frame = {
         "hash": "0000000000000000",
         "color": "11" * 24,
@@ -1397,29 +1397,89 @@ def test_video_storyboard_match_requires_two_supporting_frames() -> None:
         "informative": True,
     }
     uninformative_frame = {**matching_frame, "informative": False}
-    query = json.dumps([matching_frame, matching_frame, *([uninformative_frame] * 5)])
+    query = json.dumps([matching_frame] * 4 + [uninformative_frame] * 3)
 
-    assert tasks._video_storyboard_distance(
-        query,
-        json.dumps(
-            [matching_frame, matching_frame, different_frame, *([uninformative_frame] * 4)]
-        ),
-    ) == (2, 0)
     assert (
         tasks._video_storyboard_distance(
             query,
-            json.dumps([matching_frame, different_frame, different_frame, *([uninformative_frame] * 4)]),
+            json.dumps(
+                [
+                    matching_frame,
+                    matching_frame,
+                    matching_frame,
+                    matching_frame,
+                    different_frame,
+                    *([uninformative_frame] * 2),
+                ]
+            ),
         )
-        is None
+        == (4, 0)
     )
     assert (
         tasks._video_storyboard_distance(
-            json.dumps([matching_frame, *([uninformative_frame] * 6)]),
-            json.dumps([matching_frame, *([uninformative_frame] * 6)]),
+            query,
+            json.dumps(
+                [
+                    matching_frame,
+                    matching_frame,
+                    different_frame,
+                    *([uninformative_frame] * 4),
+                ]
+            ),
         )
         is None
     )
     assert tasks._video_storyboard_distance(query, json.dumps([matching_frame] * 3)) is None
+
+
+def test_video_storyboard_match_accepts_strong_reencoded_frame_support() -> None:
+    query = [
+        {"hash": "0000000000000000", "color": "11" * 24, "informative": True}
+        for _ in range(7)
+    ]
+    frame_distances = [1, 2, 3, 4, 12, 14, 16]
+    catalog = [
+        {
+            "hash": f"{(1 << distance) - 1:016x}",
+            "color": "11" * 24,
+            "informative": True,
+        }
+        for distance in frame_distances
+    ]
+
+    assert tasks._video_storyboard_distance(json.dumps(query), json.dumps(catalog)) == (
+        4,
+        2,
+    )
+
+
+@pytest.mark.parametrize(
+    "frame_distances",
+    [
+        [10, 12, 7, 4, 6, 6, 6],
+        [10, 12, 6, 5, 5, 7, 7],
+        [8, 5, 5, 5, 6, 4, 6],
+        [4, 3, 6, 4, 6, 4, 10],
+        [9, 6, 6, 9, 13, 13, 18],
+    ],
+)
+def test_video_storyboard_match_rejects_observed_false_positive_scores(
+    frame_distances: list[int],
+) -> None:
+    query = [
+        {"hash": "0000000000000000", "color": "11" * 24, "informative": True}
+        for _ in frame_distances
+    ]
+    catalog = [
+        {
+            "hash": f"{(1 << distance) - 1:016x}",
+            "color": "11" * 24,
+            "informative": True,
+        }
+        for distance in frame_distances
+    ]
+
+    assert tasks._video_storyboard_distance(json.dumps(query), json.dumps(catalog)) is None
 
 
 def test_video_storyboard_match_ignores_black_frame_support(

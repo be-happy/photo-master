@@ -25,7 +25,7 @@ This document tracks completed and planned work. Checked items are complete. See
   - Prefer preserving entries when availability is ambiguous, even if a genuinely empty external root may retain stale records until a later verified scan.
   - Cover unavailable, partially accessible, and recovered external roots, including the empty bind-path case, with tests.
 - [x] Match re-encoded duplicate videos using storyboard fingerprints:
-  - During Library video processing and Inbox video analysis, compute and persist compact visual fingerprints for seven generated analysis frames, reusing the three visible storyboard previews.
+  - During Library video processing and Inbox video analysis, compute and persist compact visual fingerprints for seven generated analysis frames, reusing the three visible storyboard previews. Possible matches require at least four informative corresponding frame pairs and an average perceptual-hash distance no greater than 4.
   - Compare videos only with other videos, using corresponding normalized sample positions and conservative aggregate thresholds to rank candidates. Reuse persisted Library fingerprints; do not read Library originals during Inbox matching.
   - Existing Library videos require explicit reprocessing from their originals to populate storyboard fingerprints; never backfill Library fingerprints from previews during an Inbox match.
   - On retry, derive missing fingerprints for older Inbox video records from their managed Inbox storyboard frames; never read Library originals during matching. Later fingerprint-format changes reanalyze stale data from the accessible Inbox original.
@@ -34,6 +34,7 @@ This document tracks completed and planned work. Checked items are complete. See
   - Test identical and re-encoded copies, weak/partial frame support, missing storyboard frames, Library availability, candidate limits, and read-only source preservation. Keep frame fingerprints compact and log fingerprint-scan, scoring, candidate-loading, and total match times.
   - Validation: all 185 backend tests and 15 web tests pass; the API, matching-worker, video-worker, and production web images build. The target pair is verified in the running Inbox as a possible match with frame distance 0.
   - Evidence motivating this item: `ROOT/i00088.mov` and `/photos/2008/2008.08.23 - Denis birthday/P8230278.MOV` have matching metadata, and all three generated storyboard JPEGs were byte-identical, but the Inbox item remained unmatched because video visual fingerprints were not computed. After adding video matching, old records still lacked both fingerprints; reprocessing the Library video and deriving the Inbox fingerprint on retry now yields a possible match with frame distance 0 for manual review.
+  - False-positive follow-up: the four `Niagara Falls & Buffalo, August 20, 2019` Inbox clips had suggestions with weak aggregate distances (4–6). Tighten support and average-distance thresholds; add regression tests from their observed per-frame distances to ensure those unrelated candidates are rejected without changing still-photo matching.
 
 ## Near term
 

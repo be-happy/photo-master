@@ -180,7 +180,8 @@ _MAX_VISUAL_CANDIDATES_TO_VERIFY = 20
 _VISUAL_MATCH_PROGRESS_INTERVAL = 1000
 _MAX_VIDEO_FRAME_HASH_DISTANCE = 8
 _MIN_VIDEO_FRAME_COLOR_SIMILARITY = 0.7
-_MIN_VIDEO_FRAME_SUPPORT = 2
+_MIN_VIDEO_FRAME_SUPPORT = 4
+_MAX_AVERAGE_VIDEO_FRAME_HASH_DISTANCE = 4
 _MIN_VIDEO_DURATION_RATIO = 0.25
 _MAX_VIDEO_MATCH_RESULTS = 5
 
@@ -1567,7 +1568,7 @@ def _video_storyboard_distance(
     if len(distances) < _MIN_VIDEO_FRAME_SUPPORT:
         return None
     average_distance = sum(distances) / len(distances)
-    if average_distance > 6:
+    if average_distance > _MAX_AVERAGE_VIDEO_FRAME_HASH_DISTANCE:
         return None
     return len(distances), round(average_distance)
 
