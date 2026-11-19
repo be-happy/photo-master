@@ -1050,6 +1050,8 @@ function App() {
     WorkerQueueInventory["queues"][number]["queue"] | null
   >(null);
   const [report, setReport] = useState<LibraryReport | null>(null);
+  const [libraryFilterOptions, setLibraryFilterOptions] = useState<LibraryReport | null>(null);
+  const [libraryFilterOptionsLoading, setLibraryFilterOptionsLoading] = useState(false);
   const [sourceInventory, setSourceInventory] = useState<LibrarySourceInventory | null>(null);
   const [sourceFolder, setSourceFolder] = useState("");
   const [sourceStatusFilters, setSourceStatusFilters] =
@@ -1340,25 +1342,6 @@ function App() {
   }, [activeView, previewIssueOffset]);
 
   useEffect(() => {
-    if (activeView !== "library" || !showAllLibraryFilters || report) return;
-    let cancelled = false;
-    api<LibraryReport>("/reports/library")
-      .then((result) => {
-        if (!cancelled) setReport(result);
-      })
-      .catch((error: unknown) => {
-        if (!cancelled) {
-          setNotice(
-            error instanceof Error ? error.message : "Could not load additional Library filters.",
-          );
-        }
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [activeView, showAllLibraryFilters, report]);
-
-  useEffect(() => {
     if (activeView !== "source") return;
     let cancelled = false;
     const controller = new AbortController();
@@ -1501,6 +1484,26 @@ function App() {
     }
   }
 
+  async function activateLibraryFilters() {
+    setShowAllLibraryFilters(true);
+    if (libraryFilterOptions || libraryFilterOptionsLoading) return;
+    if (report) {
+      setLibraryFilterOptions(report);
+      return;
+    }
+
+    setLibraryFilterOptionsLoading(true);
+    try {
+      setLibraryFilterOptions(await api<LibraryReport>("/reports/library"));
+    } catch (error) {
+      setNotice(
+        error instanceof Error ? error.message : "Could not load additional Library filters.",
+      );
+    } finally {
+      setLibraryFilterOptionsLoading(false);
+    }
+  }
+
   async function search(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     await loadLibraryFilters({
@@ -1567,7 +1570,7 @@ function App() {
     setFileType(filters.fileType);
     setGps(filters.gps);
     setIncludeMissing(filters.includeMissing);
-    setShowAllLibraryFilters(true);
+    void activateLibraryFilters();
     setActiveView("library");
     void loadLibraryFilters(filters);
   }
@@ -4104,9 +4107,19 @@ function App() {
                 type="button"
                 aria-expanded={showAllLibraryFilters}
                 aria-controls="library-extra-filters"
-                onClick={() => setShowAllLibraryFilters((visible) => !visible)}
+                onClick={() => {
+                  if (showAllLibraryFilters) {
+                    setShowAllLibraryFilters(false);
+                  } else {
+                    void activateLibraryFilters();
+                  }
+                }}
               >
-                {showAllLibraryFilters ? "Hide filters" : "Show all filters"}
+                {showAllLibraryFilters
+                  ? "Hide filters"
+                  : libraryFilterOptionsLoading
+                    ? "Loading filters…"
+                    : "Show all filters"}
               </button>
             </div>
 
@@ -4115,6 +4128,11 @@ function App() {
               id="library-extra-filters"
               hidden={!showAllLibraryFilters}
             >
+                {libraryFilterOptionsLoading && (
+                  <p className="library-filter-loading" role="status">
+                    Loading available filter values…
+                  </p>
+                )}
                 <label className="field-label" htmlFor="camera">Camera</label>
                 <input
                   id="camera"
@@ -4127,7 +4145,7 @@ function App() {
                   placeholder="Camera make or model"
                 />
 
-                {report && (
+                {libraryFilterOptions && (
                   <label className="field-label" htmlFor="camera-bucket">
                     Exact report camera
                     <select
@@ -4140,14 +4158,14 @@ function App() {
                       }}
                     >
                       <option value="">Any camera bucket</option>
-                      {report.by_camera.map((bucket) => (
+                      {libraryFilterOptions.by_camera.map((bucket) => (
                         <option value={bucket.name} key={bucket.name}>{bucket.name}</option>
                       ))}
                     </select>
                   </label>
                 )}
 
-                {report && (
+                {libraryFilterOptions && (
                   <>
                     <label className="field-label" htmlFor="root-folder">
                       Top-level folder
@@ -4158,7 +4176,7 @@ function App() {
                         onChange={(event) => setRootFolder(event.target.value)}
                       >
                         <option value="">All folders</option>
-                        {report.by_root_folder.map((bucket) => (
+                        {libraryFilterOptions.by_root_folder.map((bucket) => (
                           <option value={bucket.name} key={bucket.name}>{bucket.name}</option>
                         ))}
                       </select>
@@ -4172,7 +4190,7 @@ function App() {
                         onChange={(event) => setFileType(event.target.value)}
                       >
                         <option value="">All file types</option>
-                        {report.by_file_type.map((bucket) => (
+                        {libraryFilterOptions.by_file_type.map((bucket) => (
                           <option value={bucket.name} key={bucket.name}>{bucket.name}</option>
                         ))}
                       </select>
