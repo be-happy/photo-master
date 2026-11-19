@@ -2449,6 +2449,12 @@ function App() {
   const sourceStatusFiltersActive = sourceFolderMetricDefinitions.some(
     ({ key }) => sourceStatusFilters[key] !== "all",
   );
+  const sourceCountsRefreshing = Boolean(
+    sourceInventory &&
+    !sourceInventory.scan_active &&
+    !sourceInventory.refresh_error &&
+    (sourceInventory.refresh_pending || sourceInventory.counts_stale),
+  );
 
   return (
     <main className={`shell ${activeView === "source" ? "source-shell" : ""}`}>
@@ -3262,15 +3268,6 @@ function App() {
                           selected folder, page, or filters may not be reflected yet.
                         </p>
                       )}
-                      {sourceInventory.counts_stale && !sourceInventory.scan_active && (
-                        <p className="source-refresh-status" role="status">
-                          {sourceInventory.refresh_error
-                            ? `${sourceFolder ? `~ marks previous counts for ${sourceFolder.split("/")[0]}` : "~ marks previous whole-Library counts"}; refresh failed. Use Calculate counts to retry.`
-                            : sourceFolder
-                              ? `~ marks previous counts for ${sourceFolder.split("/")[0]}; refreshing automatically.`
-                              : "~ marks previous whole-Library counts; refreshing automatically."}
-                        </p>
-                      )}
                       {sourceInventory.refresh_error && (
                         <p className="source-refresh-error" role="alert">
                           {sourceInventory.refresh_error}
@@ -3281,23 +3278,23 @@ function App() {
                 </div>
                 {sourceFolder && (
                   <button
-                    className={`button quiet source-icon-action ${sourceInventory?.refresh_pending ? "is-calculating" : ""}`}
+                    className={`button quiet source-icon-action ${sourceCountsRefreshing ? "is-calculating" : ""}`}
                     type="button"
-                    aria-label={sourceInventory?.refresh_pending
+                    aria-label={sourceCountsRefreshing
                       ? "Calculating counts"
                       : `Calculate counts for ${sourceFolder}`}
-                    title={sourceInventory?.refresh_pending
+                    title={sourceCountsRefreshing
                       ? "Calculating counts"
                       : "Calculate folder counts"}
-                    aria-busy={sourceInventory?.refresh_pending ?? false}
+                    aria-busy={sourceCountsRefreshing}
                     disabled={
                       sourceLoading ||
-                      sourceInventory?.refresh_pending ||
+                      sourceCountsRefreshing ||
                       sourceInventory?.scan_active
                     }
                     onClick={() => void recalculateSourceCounts(sourceFolder)}
                   >
-                    {sourceInventory?.refresh_pending ? (
+                    {sourceCountsRefreshing ? (
                       <svg viewBox="0 0 24 24" aria-hidden="true">
                         <circle cx="12" cy="12" r="8.5" />
                       </svg>
@@ -3309,19 +3306,19 @@ function App() {
                   </button>
                 )}
                 <button
-                  className={`button quiet source-icon-action ${sourceInventory?.refresh_pending ? "is-calculating" : ""}`}
+                  className={`button quiet source-icon-action ${sourceCountsRefreshing ? "is-calculating" : ""}`}
                   type="button"
-                  aria-label={sourceInventory?.refresh_pending ? "Calculating counts" : "Calculate all counts"}
-                  title={sourceInventory?.refresh_pending ? "Calculating counts" : "Calculate all counts"}
-                  aria-busy={sourceInventory?.refresh_pending ?? false}
+                  aria-label={sourceCountsRefreshing ? "Calculating counts" : "Calculate all counts"}
+                  title={sourceCountsRefreshing ? "Calculating counts" : "Calculate all counts"}
+                  aria-busy={sourceCountsRefreshing}
                   disabled={
                     !sourceInventory ||
-                    sourceInventory.refresh_pending ||
+                    sourceCountsRefreshing ||
                     sourceInventory.scan_active
                   }
                   onClick={() => void recalculateSourceCounts()}
                 >
-                  {sourceInventory?.refresh_pending ? (
+                  {sourceCountsRefreshing ? (
                     <svg viewBox="0 0 24 24" aria-hidden="true">
                       <circle cx="12" cy="12" r="8.5" />
                     </svg>
