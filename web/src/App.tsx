@@ -3598,16 +3598,6 @@ function App() {
                                   ? "Loading…"
                                   : "Preview"}
                               </button>
-                              <button
-                                className="button quiet"
-                                type="button"
-                                disabled={busy || sourceLoading || file.availability !== "available"}
-                                onClick={() => {
-                                  if (file.photo_id) void rescanSourcePhoto(file.photo_id);
-                                }}
-                              >
-                                Reprocess file
-                              </button>
                             </div>
                           )}
                         </div>
@@ -4678,7 +4668,7 @@ function App() {
             <div className="lightbox-info">
               <h2>{selectedPhoto.file_name}</h2>
               <p>{selectedPhoto.file_path}</p>
-              {!selectedPhotoFromSource && photoRemovalConfirmationId === selectedPhoto.id ? (
+              {photoRemovalConfirmationId === selectedPhoto.id ? (
                 <div className="photo-removal-confirmation">
                   <p>
                     Remove this catalog entry and its managed previews? The original
@@ -4706,7 +4696,7 @@ function App() {
                     </button>
                   </div>
                 </div>
-              ) : !selectedPhotoFromSource ? (
+              ) : (
                 <button
                   className="button quiet preview-remove"
                   type="button"
@@ -4715,7 +4705,7 @@ function App() {
                 >
                   Remove from Library
                 </button>
-              ) : null}
+              )}
               {photoRemovalError && (
                 <p className="job-error-detail" role="alert">
                   {photoRemovalError}
