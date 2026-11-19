@@ -1758,6 +1758,14 @@ function App() {
     }
   }
 
+  function requestPhotoRemoval(photo: Photo) {
+    if (skipPhotoRemovalConfirmation) {
+      void removePhotoFromLibrary(photo);
+    } else {
+      setPhotoRemovalConfirmationId(photo.id);
+    }
+  }
+
   async function recoverScan(scanId = scans[0]?.id) {
     const scan = scans.find((item) => item.id === scanId);
     if (!scan) return;
@@ -2316,6 +2324,41 @@ function App() {
     window.addEventListener("keydown", handleTrashShortcut);
     return () => window.removeEventListener("keydown", handleTrashShortcut);
   }, [selectedInboxItem, busy, skipTrashConfirmation]);
+
+  useEffect(() => {
+    function handlePhotoRemovalShortcut(event: KeyboardEvent) {
+      const photo = selectedPhoto;
+      const target = event.target;
+      const editingText =
+        target instanceof HTMLElement &&
+        target.matches("input, textarea, select, [contenteditable='true']");
+      if (
+        !(event.ctrlKey || event.metaKey) ||
+        event.altKey ||
+        event.shiftKey ||
+        event.key.toLowerCase() !== "x" ||
+        editingText ||
+        !photo
+      ) {
+        return;
+      }
+      event.preventDefault();
+      if (busy || event.repeat) return;
+      if (photoRemovalConfirmationId === photo.id) {
+        void removePhotoFromLibrary(photo);
+      } else {
+        requestPhotoRemoval(photo);
+      }
+    }
+
+    window.addEventListener("keydown", handlePhotoRemovalShortcut);
+    return () => window.removeEventListener("keydown", handlePhotoRemovalShortcut);
+  }, [
+    selectedPhoto,
+    photoRemovalConfirmationId,
+    skipPhotoRemovalConfirmation,
+    busy,
+  ]);
 
   async function toggleWorkers() {
     setBusy(true);
@@ -4742,13 +4785,7 @@ function App() {
                   className="button quiet preview-remove"
                   type="button"
                   disabled={busy || removingPhotoId === selectedPhoto.id}
-                  onClick={() => {
-                    if (skipPhotoRemovalConfirmation) {
-                      void removePhotoFromLibrary(selectedPhoto);
-                    } else {
-                      setPhotoRemovalConfirmationId(selectedPhoto.id);
-                    }
-                  }}
+                  onClick={() => requestPhotoRemoval(selectedPhoto)}
                 >
                   Remove from Library
                 </button>
