@@ -1102,6 +1102,7 @@ function App() {
   const [retryingPreviewIssues, setRetryingPreviewIssues] = useState(false);
   const [recoveringPhotoJobs, setRecoveringPhotoJobs] = useState(false);
   const [skipTrashConfirmation, setSkipTrashConfirmation] = useState(false);
+  const [skipPhotoRemovalConfirmation, setSkipPhotoRemovalConfirmation] = useState(false);
   const [exclusionPatterns, setExclusionPatterns] = useState<string[]>([]);
   const [exclusionDraft, setExclusionDraft] = useState("");
   const [exclusionsOpen, setExclusionsOpen] = useState(false);
@@ -1288,6 +1289,16 @@ function App() {
       );
     } catch {
       setNotice("Could not read the saved Trash confirmation preference.");
+    }
+  }, []);
+
+  useEffect(() => {
+    try {
+      setSkipPhotoRemovalConfirmation(
+        window.localStorage.getItem("photo-master.skip-photo-removal-confirmation") === "true",
+      );
+    } catch {
+      setNotice("Could not read the saved photo-removal confirmation preference.");
     }
   }, []);
 
@@ -2263,6 +2274,19 @@ function App() {
       setNotice("");
     } catch {
       setNotice("Could not save the Trash confirmation preference in this browser.");
+    }
+  }
+
+  function updateSkipPhotoRemovalConfirmation(enabled: boolean) {
+    try {
+      window.localStorage.setItem(
+        "photo-master.skip-photo-removal-confirmation",
+        String(enabled),
+      );
+      setSkipPhotoRemovalConfirmation(enabled);
+      setNotice("");
+    } catch {
+      setNotice("Could not save the photo-removal confirmation preference in this browser.");
     }
   }
 
@@ -4668,6 +4692,17 @@ function App() {
             <div className="lightbox-info">
               <h2>{selectedPhoto.file_name}</h2>
               <p>{selectedPhoto.file_path}</p>
+              <label className="photo-removal-confirmation-option">
+                <input
+                  type="checkbox"
+                  checked={skipPhotoRemovalConfirmation}
+                  disabled={busy || removingPhotoId === selectedPhoto.id}
+                  onChange={(event) =>
+                    updateSkipPhotoRemovalConfirmation(event.target.checked)
+                  }
+                />
+                <span>Skip removal confirmation (remember in this browser)</span>
+              </label>
               {photoRemovalConfirmationId === selectedPhoto.id ? (
                 <div className="photo-removal-confirmation">
                   <p>
@@ -4701,7 +4736,13 @@ function App() {
                   className="button quiet preview-remove"
                   type="button"
                   disabled={busy || removingPhotoId === selectedPhoto.id}
-                  onClick={() => setPhotoRemovalConfirmationId(selectedPhoto.id)}
+                  onClick={() => {
+                    if (skipPhotoRemovalConfirmation) {
+                      void removePhotoFromLibrary(selectedPhoto);
+                    } else {
+                      setPhotoRemovalConfirmationId(selectedPhoto.id);
+                    }
+                  }}
                 >
                   Remove from Library
                 </button>
