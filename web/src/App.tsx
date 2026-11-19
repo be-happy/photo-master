@@ -1071,6 +1071,9 @@ function App() {
   const [unsupportedLoading, setUnsupportedLoading] = useState(false);
   const [library, setLibrary] = useState<LibraryState | null>(null);
   const [selectedPhoto, setSelectedPhoto] = useState<Photo | null>(null);
+  const [selectedPhotoFromSource, setSelectedPhotoFromSource] = useState(false);
+  const [selectedPhotoPreviewAvailable, setSelectedPhotoPreviewAvailable] = useState(true);
+  const [sourcePreviewLoadingPhotoId, setSourcePreviewLoadingPhotoId] = useState<string | null>(null);
   const [previewVersion, setPreviewVersion] = useState(0);
   const [reprocessingPhotoId, setReprocessingPhotoId] = useState<string | null>(null);
   const [removingPhotoId, setRemovingPhotoId] = useState<string | null>(null);
@@ -1648,6 +1651,7 @@ function App() {
       setReprocessingPhotoId(null);
       return;
     }
+
     setBusy(false);
 
     if (!onComplete) {
@@ -1686,6 +1690,32 @@ function App() {
     } finally {
       setReprocessingPhotoId(null);
     }
+  }
+
+  async function openSourcePhotoPreview(file: LibrarySourceFile) {
+    if (file.kind !== "photo" || !file.photo_id) return;
+    setSourcePreviewLoadingPhotoId(file.photo_id);
+    setNotice("");
+    try {
+      const photo = await api<Photo>(`/photos/${file.photo_id}`);
+      setSelectedPhoto(photo);
+      setSelectedPhotoFromSource(true);
+      setSelectedPhotoPreviewAvailable(file.preview_available);
+      setPreviewVersion(0);
+      setPhotoRemovalConfirmationId(null);
+      setPhotoRemovalError(null);
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "Could not load this photo preview.");
+    } finally {
+      setSourcePreviewLoadingPhotoId(null);
+    }
+  }
+
+  function closePhotoPreview() {
+    setSelectedPhoto(null);
+    setSelectedPhotoFromSource(false);
+    setPhotoRemovalConfirmationId(null);
+    setPhotoRemovalError(null);
   }
 
   async function removePhotoFromLibrary(photo: Photo) {
@@ -3557,16 +3587,28 @@ function App() {
                             <code title={file.relative_path}>{file.relative_path}</code>
                           </div>
                           {file.kind === "photo" && file.photo_id && (
-                            <button
-                              className="button quiet"
-                              type="button"
-                              disabled={busy || sourceLoading || file.availability !== "available"}
-                              onClick={() => {
-                                if (file.photo_id) void rescanSourcePhoto(file.photo_id);
-                              }}
-                            >
-                              Reprocess file
-                            </button>
+                            <div className="source-file-actions">
+                              <button
+                                className="button quiet"
+                                type="button"
+                                disabled={busy || sourceLoading || sourcePreviewLoadingPhotoId !== null}
+                                onClick={() => void openSourcePhotoPreview(file)}
+                              >
+                                {sourcePreviewLoadingPhotoId === file.photo_id
+                                  ? "Loading…"
+                                  : "Preview"}
+                              </button>
+                              <button
+                                className="button quiet"
+                                type="button"
+                                disabled={busy || sourceLoading || file.availability !== "available"}
+                                onClick={() => {
+                                  if (file.photo_id) void rescanSourcePhoto(file.photo_id);
+                                }}
+                              >
+                                Reprocess file
+                              </button>
+                            </div>
                           )}
                         </div>
                         <div className="source-file-facts">
@@ -4261,6 +4303,8 @@ function App() {
                       setPreviewVersion(0);
                       setPhotoRemovalConfirmationId(null);
                       setPhotoRemovalError(null);
+                      setSelectedPhotoFromSource(false);
+                      setSelectedPhotoPreviewAvailable(true);
                       setSelectedPhoto(photo);
                     }}
                     aria-label={`Preview ${photo.file_name}`}
@@ -4605,7 +4649,7 @@ function App() {
         </section>
       )}
       {selectedPhoto && (
-        <div className="lightbox" role="presentation" onClick={() => setSelectedPhoto(null)}>
+        <div className="lightbox" role="presentation" onClick={closePhotoPreview}>
           <section
             className="lightbox-content"
             role="dialog"
@@ -4616,19 +4660,25 @@ function App() {
             <button
               className="lightbox-close"
               type="button"
-              onClick={() => setSelectedPhoto(null)}
+              onClick={closePhotoPreview}
               aria-label="Close preview"
             >
               ×
             </button>
-            <img
-              src={`/api/photos/${selectedPhoto.id}/thumbnail?v=${previewVersion}`}
-              alt={selectedPhoto.file_name}
-            />
+            {!selectedPhotoFromSource || selectedPhotoPreviewAvailable ? (
+              <img
+                src={`/api/photos/${selectedPhoto.id}/thumbnail?v=${previewVersion}`}
+                alt={selectedPhoto.file_name}
+              />
+            ) : (
+              <div className="lightbox-preview-unavailable">
+                No cached preview is available for this photo.
+              </div>
+            )}
             <div className="lightbox-info">
               <h2>{selectedPhoto.file_name}</h2>
               <p>{selectedPhoto.file_path}</p>
-              {photoRemovalConfirmationId === selectedPhoto.id ? (
+              {!selectedPhotoFromSource && photoRemovalConfirmationId === selectedPhoto.id ? (
                 <div className="photo-removal-confirmation">
                   <p>
                     Remove this catalog entry and its managed previews? The original
@@ -4656,7 +4706,7 @@ function App() {
                     </button>
                   </div>
                 </div>
-              ) : (
+              ) : !selectedPhotoFromSource ? (
                 <button
                   className="button quiet preview-remove"
                   type="button"
@@ -4665,7 +4715,7 @@ function App() {
                 >
                   Remove from Library
                 </button>
-              )}
+              ) : null}
               {photoRemovalError && (
                 <p className="job-error-detail" role="alert">
                   {photoRemovalError}
@@ -4715,7 +4765,10 @@ function App() {
                   onClick={() => void rescanSourcePhoto(
                     selectedPhoto.id,
                     setNotice,
-                    () => setPreviewVersion(Date.now()),
+                    () => {
+                      setPreviewVersion(Date.now());
+                      setSelectedPhotoPreviewAvailable(true);
+                    },
                   )}
                 >
                   {reprocessingPhotoId === selectedPhoto.id ? "Reprocessing…" : "Reprocess photo"}
