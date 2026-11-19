@@ -3306,29 +3306,6 @@ function App() {
                   </button>
                 )}
                 <button
-                  className={`button quiet source-icon-action ${sourceCountsRefreshing ? "is-calculating" : ""}`}
-                  type="button"
-                  aria-label={sourceCountsRefreshing ? "Calculating counts" : "Calculate all counts"}
-                  title={sourceCountsRefreshing ? "Calculating counts" : "Calculate all counts"}
-                  aria-busy={sourceCountsRefreshing}
-                  disabled={
-                    !sourceInventory ||
-                    sourceCountsRefreshing ||
-                    sourceInventory.scan_active
-                  }
-                  onClick={() => void recalculateSourceCounts()}
-                >
-                  {sourceCountsRefreshing ? (
-                    <svg viewBox="0 0 24 24" aria-hidden="true">
-                      <circle cx="12" cy="12" r="8.5" />
-                    </svg>
-                  ) : (
-                    <svg viewBox="0 0 24 24" aria-hidden="true">
-                      <path d="M4 19.5h16M7 16v-5m5 5V5m5 11v-8" />
-                    </svg>
-                  )}
-                </button>
-                <button
                   className="button quiet source-icon-action"
                   type="button"
                   aria-label={`Scan ${sourceFolder || "Library root"} folder`}
