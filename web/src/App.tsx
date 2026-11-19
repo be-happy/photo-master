@@ -1340,6 +1340,25 @@ function App() {
   }, [activeView, previewIssueOffset]);
 
   useEffect(() => {
+    if (activeView !== "library" || !showAllLibraryFilters || report) return;
+    let cancelled = false;
+    api<LibraryReport>("/reports/library")
+      .then((result) => {
+        if (!cancelled) setReport(result);
+      })
+      .catch((error: unknown) => {
+        if (!cancelled) {
+          setNotice(
+            error instanceof Error ? error.message : "Could not load additional Library filters.",
+          );
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeView, showAllLibraryFilters, report]);
+
+  useEffect(() => {
     if (activeView !== "source") return;
     let cancelled = false;
     const controller = new AbortController();
@@ -1548,6 +1567,7 @@ function App() {
     setFileType(filters.fileType);
     setGps(filters.gps);
     setIncludeMissing(filters.includeMissing);
+    setShowAllLibraryFilters(true);
     setActiveView("library");
     void loadLibraryFilters(filters);
   }
