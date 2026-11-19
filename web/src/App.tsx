@@ -3262,12 +3262,6 @@ function App() {
                           selected folder, page, or filters may not be reflected yet.
                         </p>
                       )}
-                      {sourceInventory.refresh_pending && (
-                        <p className="source-refresh-status" role="status">
-                          Calculating counts. The saved values remain visible until calculation
-                          finishes.
-                        </p>
-                      )}
                       {sourceInventory.counts_stale && !sourceInventory.scan_active && (
                         <p className="source-refresh-status" role="status">
                           {sourceInventory.refresh_error
@@ -3287,10 +3281,15 @@ function App() {
                 </div>
                 {sourceFolder && (
                   <button
-                    className="button quiet source-icon-action"
+                    className={`button quiet source-icon-action ${sourceInventory?.refresh_pending ? "is-calculating" : ""}`}
                     type="button"
-                    aria-label={`Calculate counts for ${sourceFolder}`}
-                    title="Calculate folder counts"
+                    aria-label={sourceInventory?.refresh_pending
+                      ? "Calculating counts"
+                      : `Calculate counts for ${sourceFolder}`}
+                    title={sourceInventory?.refresh_pending
+                      ? "Calculating counts"
+                      : "Calculate folder counts"}
+                    aria-busy={sourceInventory?.refresh_pending ?? false}
                     disabled={
                       sourceLoading ||
                       sourceInventory?.refresh_pending ||
@@ -3298,16 +3297,23 @@ function App() {
                     }
                     onClick={() => void recalculateSourceCounts(sourceFolder)}
                   >
-                    <svg viewBox="0 0 24 24" aria-hidden="true">
-                      <path d="M4 19.5h16M7 16v-5m5 5V5m5 11v-8" />
-                    </svg>
+                    {sourceInventory?.refresh_pending ? (
+                      <svg viewBox="0 0 24 24" aria-hidden="true">
+                        <circle cx="12" cy="12" r="8.5" />
+                      </svg>
+                    ) : (
+                      <svg viewBox="0 0 24 24" aria-hidden="true">
+                        <path d="M4 19.5h16M7 16v-5m5 5V5m5 11v-8" />
+                      </svg>
+                    )}
                   </button>
                 )}
                 <button
-                  className="button quiet source-icon-action"
+                  className={`button quiet source-icon-action ${sourceInventory?.refresh_pending ? "is-calculating" : ""}`}
                   type="button"
-                  aria-label="Calculate all counts"
-                  title="Calculate all counts"
+                  aria-label={sourceInventory?.refresh_pending ? "Calculating counts" : "Calculate all counts"}
+                  title={sourceInventory?.refresh_pending ? "Calculating counts" : "Calculate all counts"}
+                  aria-busy={sourceInventory?.refresh_pending ?? false}
                   disabled={
                     !sourceInventory ||
                     sourceInventory.refresh_pending ||
@@ -3315,9 +3321,15 @@ function App() {
                   }
                   onClick={() => void recalculateSourceCounts()}
                 >
-                  <svg viewBox="0 0 24 24" aria-hidden="true">
-                    <path d="M4 19.5h16M7 16v-5m5 5V5m5 11v-8" />
-                  </svg>
+                  {sourceInventory?.refresh_pending ? (
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                      <circle cx="12" cy="12" r="8.5" />
+                    </svg>
+                  ) : (
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                      <path d="M4 19.5h16M7 16v-5m5 5V5m5 11v-8" />
+                    </svg>
+                  )}
                 </button>
                 <button
                   className="button quiet source-icon-action"

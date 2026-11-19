@@ -466,6 +466,9 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
 .source-folder-row.new { border-color: #49533a; }
 .source-icon-action { display: inline-grid; flex: 0 0 auto; place-items: center; width: 30px; height: 30px; padding: 0; color: #b6c98a; }
 .source-icon-action svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.source-icon-action.is-calculating svg { animation: source-count-spin 1s linear infinite; }
+.source-icon-action.is-calculating svg circle { stroke-dasharray: 38 16; }
+@keyframes source-count-spin { to { transform: rotate(360deg); } }
 .source-current-folder > .source-icon-action { width: 36px; height: 36px; }
 .source-current-folder > .source-icon-action svg { width: 18px; height: 18px; }
 .source-folder-counts { display: flex; align-items: center; justify-content: center; width: 100%; color: var(--muted); font-size: 10px; font-variant-numeric: tabular-nums; white-space: nowrap; }
