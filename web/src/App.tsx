@@ -1084,6 +1084,7 @@ function App() {
   const [retryingInboxItemIds, setRetryingInboxItemIds] = useState<Set<string>>(() => new Set());
   const [inboxRetryErrors, setInboxRetryErrors] = useState<Record<string, string>>({});
   const [query, setQuery] = useState("");
+  const [showAllLibraryFilters, setShowAllLibraryFilters] = useState(false);
   const [camera, setCamera] = useState("");
   const [cameraBucket, setCameraBucket] = useState("");
   const [dateFrom, setDateFrom] = useState("");
@@ -4064,166 +4065,185 @@ function App() {
           )}
         </section>
       ) : activeView === "library" ? (
-      <section className="workspace">
+      <section className="workspace library-workspace">
         <aside className="sidebar">
           <form onSubmit={search}>
-            <label className="field-label" htmlFor="search">Search library</label>
-            <div className="search-input">
-              <span aria-hidden="true">⌕</span>
-              <input
-                id="search"
-                value={query}
-                onChange={(event) => setQuery(event.target.value)}
-                placeholder="Name, camera, lens…"
-              />
+            <div className="library-search-row">
+              <div className="search-input">
+                <span aria-hidden="true">⌕</span>
+                <input
+                  id="search"
+                  aria-label="Search library"
+                  value={query}
+                  onChange={(event) => setQuery(event.target.value)}
+                  placeholder="Name, camera, lens…"
+                />
+              </div>
+              <button
+                className="button quiet library-filter-toggle"
+                type="button"
+                aria-expanded={showAllLibraryFilters}
+                aria-controls="library-extra-filters"
+                onClick={() => setShowAllLibraryFilters((visible) => !visible)}
+              >
+                {showAllLibraryFilters ? "Hide filters" : "Show all filters"}
+              </button>
             </div>
 
-            <label className="field-label" htmlFor="camera">Camera</label>
-            <input
-              id="camera"
-              className="text-input"
-              value={camera}
-              onChange={(event) => {
-                setCamera(event.target.value);
-                setCameraBucket("");
-              }}
-              placeholder="Camera make or model"
-            />
-
-            {report && (
-              <label className="field-label" htmlFor="camera-bucket">
-                Exact report camera
-                <select
-                  id="camera-bucket"
+            <div
+              className="library-extra-filters"
+              id="library-extra-filters"
+              hidden={!showAllLibraryFilters}
+            >
+                <label className="field-label" htmlFor="camera">Camera</label>
+                <input
+                  id="camera"
                   className="text-input"
-                  value={cameraBucket}
+                  value={camera}
                   onChange={(event) => {
-                    setCameraBucket(event.target.value);
-                    if (event.target.value) setCamera("");
+                    setCamera(event.target.value);
+                    setCameraBucket("");
                   }}
-                >
-                  <option value="">Any camera bucket</option>
-                  {report.by_camera.map((bucket) => (
-                    <option value={bucket.name} key={bucket.name}>{bucket.name}</option>
-                  ))}
-                </select>
-              </label>
-            )}
+                  placeholder="Camera make or model"
+                />
 
-            {report && (
-              <>
-                <label className="field-label" htmlFor="root-folder">
-                  Top-level folder
-                  <select
-                    id="root-folder"
-                    className="text-input"
-                    value={rootFolder}
-                    onChange={(event) => setRootFolder(event.target.value)}
-                  >
-                    <option value="">All folders</option>
-                    {report.by_root_folder.map((bucket) => (
-                      <option value={bucket.name} key={bucket.name}>{bucket.name}</option>
-                    ))}
-                  </select>
-                </label>
-                <label className="field-label" htmlFor="file-type">
-                  File type
-                  <select
-                    id="file-type"
-                    className="text-input"
-                    value={fileType}
-                    onChange={(event) => setFileType(event.target.value)}
-                  >
-                    <option value="">All file types</option>
-                    {report.by_file_type.map((bucket) => (
-                      <option value={bucket.name} key={bucket.name}>{bucket.name}</option>
-                    ))}
-                  </select>
-                </label>
-                <label className="field-label" htmlFor="gps-filter">
-                  GPS location
-                  <select
-                    id="gps-filter"
-                    className="text-input"
-                    value={gps}
+                {report && (
+                  <label className="field-label" htmlFor="camera-bucket">
+                    Exact report camera
+                    <select
+                      id="camera-bucket"
+                      className="text-input"
+                      value={cameraBucket}
+                      onChange={(event) => {
+                        setCameraBucket(event.target.value);
+                        if (event.target.value) setCamera("");
+                      }}
+                    >
+                      <option value="">Any camera bucket</option>
+                      {report.by_camera.map((bucket) => (
+                        <option value={bucket.name} key={bucket.name}>{bucket.name}</option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+
+                {report && (
+                  <>
+                    <label className="field-label" htmlFor="root-folder">
+                      Top-level folder
+                      <select
+                        id="root-folder"
+                        className="text-input"
+                        value={rootFolder}
+                        onChange={(event) => setRootFolder(event.target.value)}
+                      >
+                        <option value="">All folders</option>
+                        {report.by_root_folder.map((bucket) => (
+                          <option value={bucket.name} key={bucket.name}>{bucket.name}</option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="field-label" htmlFor="file-type">
+                      File type
+                      <select
+                        id="file-type"
+                        className="text-input"
+                        value={fileType}
+                        onChange={(event) => setFileType(event.target.value)}
+                      >
+                        <option value="">All file types</option>
+                        {report.by_file_type.map((bucket) => (
+                          <option value={bucket.name} key={bucket.name}>{bucket.name}</option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="field-label" htmlFor="gps-filter">
+                      GPS location
+                      <select
+                        id="gps-filter"
+                        className="text-input"
+                        value={gps}
+                        onChange={(event) => {
+                          const value = event.target.value;
+                          if (value === "" || value === "present" || value === "missing") {
+                            setGps(value);
+                          }
+                        }}
+                      >
+                        <option value="">Any GPS status</option>
+                        <option value="present">GPS present</option>
+                        <option value="missing">GPS missing</option>
+                      </select>
+                    </label>
+                  </>
+                )}
+
+                <div className="date-row">
+                  <div>
+                    <label className="field-label" htmlFor="date-from">From</label>
+                    <input
+                      id="date-from"
+                      className="text-input"
+                      type="date"
+                      value={dateFrom}
+                      onChange={(event) => {
+                        setDateFrom(event.target.value);
+                        setCaptureDateUnknown(false);
+                      }}
+                    />
+                  </div>
+                  <div>
+                    <label className="field-label" htmlFor="date-to">To</label>
+                    <input
+                      id="date-to"
+                      className="text-input"
+                      type="date"
+                      value={dateTo}
+                      onChange={(event) => {
+                        setDateTo(event.target.value);
+                        setCaptureDateUnknown(false);
+                      }}
+                    />
+                  </div>
+                </div>
+
+                <label className="check-row">
+                  <input
+                    type="checkbox"
+                    checked={captureDateUnknown}
                     onChange={(event) => {
-                      const value = event.target.value;
-                      if (value === "" || value === "present" || value === "missing") {
-                        setGps(value);
+                      setCaptureDateUnknown(event.target.checked);
+                      if (event.target.checked) {
+                        setDateFrom("");
+                        setDateTo("");
                       }
                     }}
-                  >
-                    <option value="">Any GPS status</option>
-                    <option value="present">GPS present</option>
-                    <option value="missing">GPS missing</option>
-                  </select>
+                  />
+                  <span>Capture date unknown</span>
                 </label>
-              </>
-            )}
 
-            <div className="date-row">
-              <div>
-                <label className="field-label" htmlFor="date-from">From</label>
-                <input
-                  id="date-from"
-                  className="text-input"
-                  type="date"
-                  value={dateFrom}
-                  onChange={(event) => {
-                    setDateFrom(event.target.value);
-                    setCaptureDateUnknown(false);
-                  }}
-                />
-              </div>
-              <div>
-                <label className="field-label" htmlFor="date-to">To</label>
-                <input
-                  id="date-to"
-                  className="text-input"
-                  type="date"
-                  value={dateTo}
-                  onChange={(event) => {
-                    setDateTo(event.target.value);
-                    setCaptureDateUnknown(false);
-                  }}
-                />
-              </div>
+                <label className="check-row">
+                  <input
+                    type="checkbox"
+                    checked={includeMissing}
+                    onChange={(event) => setIncludeMissing(event.target.checked)}
+                  />
+                  <span>Include unavailable originals</span>
+                </label>
             </div>
-
-            <label className="check-row">
-              <input
-                type="checkbox"
-                checked={captureDateUnknown}
-                onChange={(event) => {
-                  setCaptureDateUnknown(event.target.checked);
-                  if (event.target.checked) {
-                    setDateFrom("");
-                    setDateTo("");
-                  }
-                }}
-              />
-              <span>Capture date unknown</span>
-            </label>
-
-            <label className="check-row">
-              <input
-                type="checkbox"
-                checked={includeMissing}
-                onChange={(event) => setIncludeMissing(event.target.checked)}
-              />
-              <span>Include unavailable originals</span>
-            </label>
-            <button className="button filter-button" type="submit" disabled={busy}>
-              Apply filters
-            </button>
-            <button
-              className="button quiet filter-button"
-              type="button"
-              onClick={clearLibraryFilters}
-              disabled={busy}
-            >
-              Clear filters
-            </button>
+            <div className="library-filter-actions">
+              <button className="button filter-button" type="submit" disabled={busy}>
+                Apply filters
+              </button>
+              <button
+                className="button quiet filter-button"
+                type="button"
+                onClick={clearLibraryFilters}
+                disabled={busy}
+              >
+                Clear filters
+              </button>
+            </div>
           </form>
 
           <div className="queue-card">
@@ -4241,16 +4261,6 @@ function App() {
         </aside>
 
         <section className="catalog">
-          <div className="catalog-header">
-            <div>
-              <h2>Library</h2>
-              <p>
-                Showing {photos.length} randomly selected {photos.length === 1 ? "photo" : "photos"}.
-                Previews stay available when an original is offline.
-              </p>
-            </div>
-          </div>
-
           {scans[0]?.recovery_available ? (
             <div className="scan-warning" role="status">
               <p>
