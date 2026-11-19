@@ -1008,7 +1008,7 @@ function YearMonthReportTable({
 function App() {
   const [photos, setPhotos] = useState<Photo[]>([]);
   const photosLoaded = useRef(false);
-  const lastPhotoQuery = useRef("include_missing=false");
+  const lastPhotoQuery = useRef("include_missing=false&limit=16&random_sample=true");
   const lastInboxScanId = useRef<string | null>(null);
   const [inbox, setInbox] = useState<InboxState>({ scan: null, items: [] });
   const [inboxFilterStatus, setInboxFilterStatus] = useState<InboxFilterStatus | null>(null);
@@ -1453,6 +1453,8 @@ function App() {
   async function loadLibraryFilters(filters: LibraryFilters) {
     const params = new URLSearchParams({
       include_missing: String(filters.includeMissing),
+      limit: "16",
+      random_sample: "true",
     });
     if (filters.query) params.set("q", filters.query);
     if (filters.cameraBucket) {
@@ -1573,21 +1575,6 @@ function App() {
     setGps(filters.gps);
     setIncludeMissing(filters.includeMissing);
     void loadLibraryFilters(filters);
-  }
-
-  async function startScan() {
-    setBusy(true);
-    try {
-      const scan = await api<Scan>("/scans", { method: "POST" });
-      libraryScansAwaitingCountRefresh.current.add(scan.id);
-      await refresh(false);
-      setNotice(scan.message ?? "");
-    } catch (error) {
-      await refresh(false);
-      setNotice(error instanceof Error ? error.message : "Could not start a scan.");
-    } finally {
-      setBusy(false);
-    }
   }
 
   async function startFolderScan(folder = sourceFolder) {
@@ -2648,73 +2635,59 @@ function App() {
         </div>
       </header>
 
-      <section className="intro">
+      {activeView !== "library" && <section className="intro">
         <div>
           <p className="eyebrow">
-            {activeView === "library"
-              ? "YOUR PERSONAL PHOTO LIBRARY"
-              : activeView === "inbox"
-                ? "INCOMING PHOTO REVIEW"
-                : activeView === "trash"
-                  ? "REVIEWED INBOX FILES"
-                  : activeView === "source"
-                    ? "LIBRARY SOURCE"
+            {activeView === "inbox"
+              ? "INCOMING PHOTO REVIEW"
+              : activeView === "trash"
+                ? "REVIEWED INBOX FILES"
+                : activeView === "source"
+                  ? "LIBRARY SOURCE"
                   : activeView === "activity"
-                  ? "PROCESSING ACTIVITY"
-                  : activeView === "preview-issues"
-                    ? "PREVIEW STATUS"
-                  : "LIBRARY INSIGHTS"}
+                    ? "PROCESSING ACTIVITY"
+                    : activeView === "preview-issues"
+                      ? "PREVIEW STATUS"
+                      : "LIBRARY INSIGHTS"}
           </p>
           <h1>
-            {activeView === "library"
-              ? "Every photo, in view."
-              : activeView === "inbox"
-                ? "Review before sorting."
-                : activeView === "trash"
-                  ? "Files you set aside."
-                  : activeView === "source"
-                    ? "Inspect what’s on disk."
+            {activeView === "inbox"
+              ? "Review before sorting."
+              : activeView === "trash"
+                ? "Files you set aside."
+                : activeView === "source"
+                  ? "Inspect what’s on disk."
                   : activeView === "activity"
-                  ? "See what’s happening."
-                  : activeView === "preview-issues"
-                    ? "Fix missing previews."
-                  : "Understand your collection."}
+                    ? "See what’s happening."
+                    : activeView === "preview-issues"
+                      ? "Fix missing previews."
+                      : "Understand your collection."}
           </h1>
           <p className="subtitle">
-            {activeView === "library"
-              ? "Browse previews and find the moment you remember."
-              : activeView === "inbox"
-                ? "Compare incoming files with originals before deciding what to do."
-                : activeView === "trash"
-                    ? "Restore an Inbox file to its original path."
-                  : activeView === "source"
-                    ? "Browse the configured source and inspect saved catalog details."
-                : activeView === "activity"
-                  ? "Worker health, queue state, and recent scan and processing activity."
-                  : activeView === "preview-issues"
-                    ? "Review failed or incomplete previews and retry eligible originals."
-                  : "Explore catalog size and metadata at a glance."}
+            {activeView === "inbox"
+              ? "Compare incoming files with originals before deciding what to do."
+              : activeView === "trash"
+                  ? "Restore an Inbox file to its original path."
+                : activeView === "source"
+                  ? "Browse the configured source and inspect saved catalog details."
+              : activeView === "activity"
+                ? "Worker health, queue state, and recent scan and processing activity."
+                : activeView === "preview-issues"
+                  ? "Review failed or incomplete previews and retry eligible originals."
+                : "Explore catalog size and metadata at a glance."}
           </p>
         </div>
-        {(activeView === "library" || activeView === "inbox" || activeView === "trash") && (
+        {(activeView === "inbox" || activeView === "trash") && (
           <div className="library-stat">
             <strong>
-              {activeView === "library"
-                ? photos.length
-                : activeView === "inbox"
-                  ? inbox.scan?.total_items ?? 0
-                  : trashTotal}
+              {activeView === "inbox" ? inbox.scan?.total_items ?? 0 : trashTotal}
             </strong>
             <span>
-              {activeView === "library"
-                ? "photos shown"
-                : activeView === "inbox"
-                  ? "inbox files"
-                  : "files in trash"}
+              {activeView === "inbox" ? "inbox files" : "files in trash"}
             </span>
           </div>
         )}
-      </section>
+      </section>}
 
       {exclusionsOpen && (
         <section className="exclusions-panel" aria-label="Shared scan exclusions">
@@ -4271,38 +4244,10 @@ function App() {
           <div className="catalog-header">
             <div>
               <h2>Library</h2>
-              <p>Previews stay available when an original is offline.</p>
-            </div>
-            <div className="catalog-header-actions">
-              <div className="scan-state">
-                <span>
-                  {scans[0]
-                    ? `Scan ${scans[0].status.replaceAll("_", " ")} · ${scans[0].items_finished}/${scans[0].items_total} file items · ${scans[0].jobs_finished}/${scans[0].jobs_total} photo jobs`
-                    : "No scans yet"}
-                </span>
-                {scans[0]?.task_state === "queued" && <span>Scan task queued; waiting for a worker.</span>}
-                {scans[0]?.task_state === "active" && (
-                  <>
-                    <span>{scans[0].active_stage ?? "Library scan active"}</span>
-                    {scans[0].library_files_discovered !== null && (
-                      <span>
-                        {scans[0].library_files_discovered.toLocaleString()} photos discovered ·{" "}
-                        {(scans[0].items_total ?? 0).toLocaleString()} file items queued ·{" "}
-                        {(scans[0].library_jobs_queued ?? 0).toLocaleString()} photo jobs queued
-                      </span>
-                    )}
-                    {scans[0].current_path && <span title={scans[0].current_path}>{scans[0].current_path}</span>}
-                  </>
-                )}
-                {(scans[0]?.task_state === "not_reported" ||
-                  scans[0]?.task_state === "stale_queue") && (
-                  <span>No queued or active worker task is reporting this scan.</span>
-                )}
-                <span>{library ? `Source ${library.status.replaceAll("_", " ")}` : "Checking source…"}</span>
-              </div>
-              <button className="button primary" onClick={startScan} disabled={busy}>
-                <span aria-hidden="true">＋</span> Scan library
-              </button>
+              <p>
+                Showing {photos.length} randomly selected {photos.length === 1 ? "photo" : "photos"}.
+                Previews stay available when an original is offline.
+              </p>
             </div>
           </div>
 
@@ -4335,11 +4280,12 @@ function App() {
           {photos.length === 0 ? (
             <div className="empty-state">
               <div className="empty-icon" aria-hidden="true">▧</div>
-              <h3>Your catalog is ready for its first scan</h3>
-              <p>Mount a photo folder, then scan to build your searchable collection.</p>
-              <button className="button primary" onClick={startScan} disabled={busy}>
-                Scan library
-              </button>
+              <h3>{photosLoaded.current ? "No photos to show" : "Loading your Library"}</h3>
+              <p>
+                {photosLoaded.current
+                  ? "Adjust your filters, or open the Source tab to scan the configured Library folder."
+                  : "Loading a random sample from your catalog."}
+              </p>
             </div>
           ) : (
             <div className="photo-grid">

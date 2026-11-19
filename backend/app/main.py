@@ -4502,6 +4502,7 @@ def search_photos(
     file_type: str | None = None,
     gps: Literal["present", "missing"] | None = None,
     include_missing: bool = False,
+    random_sample: bool = False,
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
 ) -> list[PhotoResult]:
@@ -4572,7 +4573,10 @@ def search_photos(
         statement = statement.where(
             or_(Photo.latitude.is_(None), Photo.longitude.is_(None))
         )
-    statement = statement.order_by(Photo.captured_at.desc().nullslast(), Photo.file_name)
+    if random_sample:
+        statement = statement.order_by(func.random())
+    else:
+        statement = statement.order_by(Photo.captured_at.desc().nullslast(), Photo.file_name)
     with SessionLocal() as db:
         if file_type is not None:
             photos = [

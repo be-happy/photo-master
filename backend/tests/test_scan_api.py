@@ -2356,6 +2356,33 @@ def test_photo_search_filters_match_library_report_buckets(
     }
 
 
+def test_photo_search_random_sample_respects_requested_limit(test_client, tmp_path) -> None:
+    client, test_session = test_client
+    photo_root = tmp_path / "photos"
+    photo_root.mkdir()
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        db.add(source)
+        db.flush()
+        db.add_all(
+            [
+                Photo(
+                    source_id=source.id,
+                    file_path=str(photo_root / f"photo-{index}.jpg"),
+                    file_name=f"photo-{index}.jpg",
+                )
+                for index in range(20)
+            ]
+        )
+        db.commit()
+
+    response = client.get("/api/photos?random_sample=true&limit=16")
+    assert response.status_code == 200
+    photos = response.json()
+    assert len(photos) == 16
+    assert len({photo["id"] for photo in photos}) == 16
+
+
 def test_worker_activity_includes_worker_heartbeat_and_recent_errors(test_client, monkeypatch) -> None:
     client, test_session = test_client
     inbox_processing_item_id = uuid4()
