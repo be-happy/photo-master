@@ -36,6 +36,7 @@ Original files remain in their existing folders. The catalog and generated previ
 - On the Source tab, the selected-folder information, saved count summary, folder actions, and shared status filters are grouped in one overview above the folder and file grids. Folder cards and file cards use the same responsive column sizing.
 - Track source and photo availability separately:
   - An inaccessible folder is marked offline; its photos are not marked missing just because the source cannot be reached.
+  - Keep saved photo details and nested catalog folders browsable while a folder is inaccessible; filesystem discovery requires access to the original folder.
   - A photo is marked missing only after a successful scan of an accessible source confirms the file is absent.
   - If a complete scan finds no supported photos where catalog entries exist, treat the source as unavailable and leave catalog entries unchanged.
   - Keep metadata and cached previews for missing photos; restore availability when the original returns.

@@ -1833,24 +1833,51 @@ def test_library_scan_retry_restores_queue_marker_when_waiting_for_older_scan(
     assert fake_redis.values[marker][1] == 24 * 60 * 60
 
 
-def test_unavailable_library_folder_collapses_to_top_level_counts(
+def test_unavailable_library_folder_shows_saved_folders_and_file_details(
     exclusion_app, monkeypatch
 ) -> None:
     client, test_session, photo_root = exclusion_app
+    direct_photo_path = photo_root / "album" / "saved.jpg"
+    direct_photo_path.parent.mkdir(parents=True)
+    Image.new("RGB", (36, 28), "#778899").save(direct_photo_path)
     nested_photo_path = photo_root / "album" / "nested" / "photo.jpg"
     nested_photo_path.parent.mkdir(parents=True)
     Image.new("RGB", (20, 24), "#889977").save(nested_photo_path)
+    unsupported_path = photo_root / "album" / "saved.mov"
+    unsupported_path.write_bytes(b"saved unsupported file")
     with test_session() as db:
         source = Source(root_path=str(photo_root), status="online")
         db.add(source)
         db.flush()
-        photo = Photo(
+        direct_photo = Photo(
+            source_id=source.id,
+            file_path=str(direct_photo_path),
+            file_name=direct_photo_path.name,
+            file_size=direct_photo_path.stat().st_size,
+            availability="missing",
+            processing_status="complete",
+            camera_make="Example",
+            camera_model="Saved Camera",
+            width=36,
+            height=28,
+        )
+        nested_photo = Photo(
             source_id=source.id,
             file_path=str(nested_photo_path),
             file_name=nested_photo_path.name,
             processing_status="failed",
         )
-        db.add(photo)
+        db.add_all([direct_photo, nested_photo])
+        db.add(
+            UnsupportedFile(
+                location="library",
+                relative_path="album/saved.mov",
+                extension=".mov",
+                file_size=unsupported_path.stat().st_size,
+                modified_ns=unsupported_path.stat().st_mtime_ns,
+                last_seen_scan_id=uuid4(),
+            )
+        )
         db.commit()
 
     is_accessible = main._library_folder_is_accessible
@@ -1875,20 +1902,35 @@ def test_unavailable_library_folder_collapses_to_top_level_counts(
             "counts_known": True,
             "counts_stale": False,
             "counts": {
-                "cataloged_photos": 1,
+                "cataloged_photos": 2,
                 "processing_incomplete": 1,
-                "preview_unavailable": 1,
-                "exact_fingerprint_missing": 1,
-                "visual_fingerprint_missing": 1,
+                "preview_unavailable": 2,
+                "exact_fingerprint_missing": 2,
+                "visual_fingerprint_missing": 2,
             },
         }
     ]
     unavailable_result = client.get("/api/library/source?folder=album").json()
     assert "album" in checked_folders
     assert unavailable_result["folder_available"] is False
-    assert unavailable_result["folders"] == []
-    assert unavailable_result["files"] == []
-    assert unavailable_result["counts"] == root_result["folders"][0]["counts"]
+    assert [folder["relative_path"] for folder in unavailable_result["folders"]] == [
+        "album/nested"
+    ]
+    assert {
+        file["relative_path"] for file in unavailable_result["files"]
+    } == {"album/saved.jpg", "album/saved.mov"}
+    saved_photo = next(
+        file
+        for file in unavailable_result["files"]
+        if file["relative_path"] == "album/saved.jpg"
+    )
+    assert saved_photo["kind"] == "photo"
+    assert saved_photo["availability"] == "missing"
+    assert saved_photo["camera_make"] == "Example"
+    assert saved_photo["camera_model"] == "Saved Camera"
+    assert saved_photo["width"] == 36
+    assert saved_photo["height"] == 28
+    assert unavailable_result["counts"]["cataloged_photos"] == 2
 
 
 def test_folder_scan_only_reconciles_entries_inside_scanned_folder(

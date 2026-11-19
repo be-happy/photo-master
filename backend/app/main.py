@@ -1422,8 +1422,7 @@ def library_source_inventory(
     folders = {
         folder_path: name
         for folder_path, name in summary["folders"].items()
-        if folder_available
-        and folder_path.startswith(folder_prefix)
+        if folder_path.startswith(folder_prefix)
         and "/" not in folder_path[len(folder_prefix) :]
     }
     folder_counts: dict[str, dict[str, int]] = summary["folder_counts"]
@@ -1531,6 +1530,41 @@ def library_source_inventory(
         except OSError:
             pass
 
+    if not folder_available and source_id is not None:
+        with SessionLocal() as db:
+            photo_relative_path = func.substr(
+                Photo.file_path, len(root.as_posix()) + 2
+            )
+            photo_remainder = func.substr(
+                Photo.file_path, len(file_path_prefix) + 1
+            )
+            saved_photo_paths = db.scalars(
+                select(photo_relative_path).where(
+                    Photo.source_id == source_id,
+                    func.substr(Photo.file_path, 1, len(file_path_prefix))
+                    == file_path_prefix,
+                    photo_remainder.like("%/%"),
+                )
+            ).all()
+            unsupported_remainder = func.substr(
+                UnsupportedFile.relative_path, len(folder_prefix) + 1
+            )
+            saved_unsupported_paths = db.scalars(
+                select(UnsupportedFile.relative_path).where(
+                    UnsupportedFile.location == "library",
+                    func.substr(
+                        UnsupportedFile.relative_path, 1, len(folder_prefix)
+                    )
+                    == folder_prefix,
+                    unsupported_remainder.like("%/%"),
+                )
+            ).all()
+        for saved_path in (*saved_photo_paths, *saved_unsupported_paths):
+            remainder = saved_path[len(folder_prefix) :]
+            child_name = remainder.split("/", 1)[0]
+            if child_name:
+                folders.setdefault(f"{folder_prefix}{child_name}", child_name)
+
     files: list[LibrarySourceFile] = []
     total = 0
     photo_filters_by_metric = {
@@ -1542,7 +1576,7 @@ def library_source_inventory(
     photo_filters_active = any(
         value != "all" for value in photo_filters_by_metric.values()
     )
-    if folder_available:
+    if folder_available or source_id is not None:
         photo_relative_path = func.substr(
             Photo.file_path, len(root.as_posix()) + 2
         )

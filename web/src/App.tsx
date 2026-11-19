@@ -3131,7 +3131,7 @@ function App() {
                   <p>
                     {sourceInventory?.folder_available
                       ? `${sourceInventory.total.toLocaleString()} files in this folder`
-                      : "Folder unavailable; showing saved catalog counts"}
+                      : "Folder unavailable; showing saved catalog details"}
                   </p>
                   {sourceInventory && (
                     <>
@@ -3479,13 +3479,14 @@ function App() {
               <>
                 {!sourceInventory.folder_available && sourceFolder && (
                   <p className="source-unavailable-note">
-                    Restore access to this folder to browse its nested folders and file details.
+                    Original folder unavailable. Showing saved catalog details; restore access
+                    to discover current files.
                   </p>
                 )}
                 {!sourceInventory.folder_available && !sourceFolder && (
                   <p className="source-unavailable-note">
-                    The Library root is unavailable. Known top-level folders are shown with
-                    their saved catalog counts.
+                    The Library root is unavailable. Known folders and files are shown from
+                    saved catalog data.
                   </p>
                 )}
                 {sourceInventory.files.some((file) => file.kind === "new") && (
@@ -3494,13 +3495,15 @@ function App() {
                     Scan this folder to add supported photos and inventory unsupported files.
                   </p>
                 )}
-                {sourceInventory.folder_available && sourceInventory.files.length === 0 ? (
+                {sourceInventory.files.length === 0 ? (
                   <p className="muted-panel source-empty">
-                    {sourceStatusFiltersActive
-                      ? "No catalog photos match the selected filters."
-                      : "No files found in this folder. Scan this folder to discover current files and update its inventory."}
+                    {sourceInventory.folder_available
+                      ? sourceStatusFiltersActive
+                        ? "No catalog photos match the selected filters."
+                        : "No files found in this folder. Scan this folder to discover current files and update its inventory."
+                      : "No saved catalog file details are available for this folder."}
                   </p>
-                ) : sourceInventory.folder_available && (
+                ) : (
                   <div className="source-file-list">
                     {sourceInventory.files.map((file) => (
                       <article className="source-file-card" key={`${file.kind}:${file.relative_path}`}>
