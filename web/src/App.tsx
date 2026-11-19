@@ -3561,6 +3561,26 @@ function App() {
                   <div className="source-file-list">
                     {sourceInventory.files.map((file) => (
                       <article className="source-file-card" key={`${file.kind}:${file.relative_path}`}>
+                        {file.kind === "photo" && file.photo_id && (
+                          <button
+                            className="button quiet source-icon-action source-preview-action"
+                            type="button"
+                            aria-label={`Preview ${file.file_name}`}
+                            title={
+                              sourcePreviewLoadingPhotoId === file.photo_id
+                                ? "Loading preview"
+                                : "Preview photo"
+                            }
+                            aria-busy={sourcePreviewLoadingPhotoId === file.photo_id}
+                            disabled={busy || sourceLoading || sourcePreviewLoadingPhotoId !== null}
+                            onClick={() => void openSourcePhotoPreview(file)}
+                          >
+                            <svg viewBox="0 0 24 24" aria-hidden="true">
+                              <path d="M2.5 12s3.4-6 9.5-6 9.5 6 9.5 6-3.4 6-9.5 6-9.5-6-9.5-6Z" />
+                              <circle cx="12" cy="12" r="2.5" />
+                            </svg>
+                          </button>
+                        )}
                         <div className="source-file-heading">
                           <div>
                             <div className="source-file-title-row">
@@ -3610,20 +3630,6 @@ function App() {
                             </div>
                             <code title={file.relative_path}>{file.relative_path}</code>
                           </div>
-                          {file.kind === "photo" && file.photo_id && (
-                            <div className="source-file-actions">
-                              <button
-                                className="button quiet"
-                                type="button"
-                                disabled={busy || sourceLoading || sourcePreviewLoadingPhotoId !== null}
-                                onClick={() => void openSourcePhotoPreview(file)}
-                              >
-                                {sourcePreviewLoadingPhotoId === file.photo_id
-                                  ? "Loading…"
-                                  : "Preview"}
-                              </button>
-                            </div>
-                          )}
                         </div>
                         <div className="source-file-facts">
                           <span>{formatBytes(file.file_size)}</span>
