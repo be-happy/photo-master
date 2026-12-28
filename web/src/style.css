@@ -109,6 +109,8 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
 .sync-panel h4 { margin: 0 0 8px; font: 600 11px Manrope, sans-serif; }
 .sync-panel p { margin: 0 0 9px; color: var(--muted); font-size: 10px; line-height: 1.6; }
 .sync-form { align-self: start; }
+.sync-token-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; margin: -3px 0 8px; }
+.sync-token-tools > span { color: var(--muted); font-size: 9px; }
 .sync-actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 9px; }
 .sync-actions > span { color: var(--muted); font-size: 9px; line-height: 1.5; }
 .sync-error { grid-column: 1 / -1; color: #f0a39b !important; }

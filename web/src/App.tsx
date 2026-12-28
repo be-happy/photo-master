@@ -25,6 +25,7 @@ import {
   type AppNotification,
   type NotificationKind,
 } from "./notifications";
+import { generateSyncToken } from "./syncToken";
 
 type Photo = {
   id: string;
@@ -1039,7 +1040,7 @@ function App() {
   const [trashOffset, setTrashOffset] = useState(0);
   const [trashTotal, setTrashTotal] = useState(0);
   const [activeView, setActiveView] = useState<
-    "library" | "source" | "inbox" | "trash" | "activity" | "report" | "preview-issues"
+    "library" | "source" | "inbox" | "trash" | "activity" | "report" | "preview-issues" | "sync"
   >("library");
   const [scans, setScans] = useState<Scan[]>([]);
   const [inboxScans, setInboxScans] = useState<InboxScan[]>([]);
@@ -1134,9 +1135,9 @@ function App() {
   const [exclusionsOpen, setExclusionsOpen] = useState(false);
   const [savingExclusions, setSavingExclusions] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
-  const [syncOpen, setSyncOpen] = useState(false);
   const [syncRemoteUrl, setSyncRemoteUrl] = useState("");
   const [syncToken, setSyncToken] = useState("");
+  const [syncTokenCopied, setSyncTokenCopied] = useState(false);
   const [syncPreview, setSyncPreview] = useState<CatalogSyncPreview | null>(null);
   const [syncResolutions, setSyncResolutions] = useState<
     Record<string, "local" | "remote">
@@ -1145,9 +1146,8 @@ function App() {
   const [syncError, setSyncError] = useState<string | null>(null);
   const unreadNotifications = unreadNotificationCount(notifications);
   const moreNavigationActive =
-    ["activity", "report", "preview-issues"].includes(activeView) ||
-    exclusionsOpen ||
-    syncOpen;
+    ["activity", "report", "preview-issues", "sync"].includes(activeView) ||
+    exclusionsOpen;
   useEffect(() => {
     if (!moreMenuOpen) return;
     const closeOnOutsideClick = (event: PointerEvent) => {
@@ -1523,6 +1523,33 @@ function App() {
       setSyncError(error instanceof Error ? error.message : "Could not preview catalog sync.");
     } finally {
       setSyncBusy(false);
+    }
+  }
+
+  function generateNewSyncToken() {
+    try {
+      setSyncToken(generateSyncToken());
+      setSyncTokenCopied(false);
+      setSyncError(null);
+    } catch (error) {
+      setSyncError(
+        error instanceof Error ? error.message : "Could not generate a secure sync token.",
+      );
+    }
+  }
+
+  async function copySyncToken() {
+    try {
+      await navigator.clipboard.writeText(syncToken);
+      setSyncTokenCopied(true);
+      setSyncError(null);
+    } catch (error) {
+      setSyncTokenCopied(false);
+      setSyncError(
+        error instanceof Error
+          ? `Could not copy the sync token: ${error.message}`
+          : "Could not copy the sync token.",
+      );
     }
   }
 
@@ -2590,7 +2617,6 @@ function App() {
               onClick={() => {
                 setActiveView("library");
                 setExclusionsOpen(false);
-                setSyncOpen(false);
               }}
             >
               Library
@@ -2602,7 +2628,6 @@ function App() {
                 setSourceOffset(0);
                 setActiveView("source");
                 setExclusionsOpen(false);
-                setSyncOpen(false);
               }}
             >
               Source
@@ -2612,7 +2637,6 @@ function App() {
               onClick={() => {
                 setActiveView("inbox");
                 setExclusionsOpen(false);
-                setSyncOpen(false);
               }}
             >
               Inbox
@@ -2625,7 +2649,6 @@ function App() {
               onClick={() => {
                 setActiveView("trash");
                 setExclusionsOpen(false);
-                setSyncOpen(false);
                 void refresh(false, true);
               }}
             >
@@ -2660,7 +2683,6 @@ function App() {
                     onClick={() => {
                       setActiveView("activity");
                       setExclusionsOpen(false);
-                      setSyncOpen(false);
                       setMoreMenuOpen(false);
                     }}
                   >
@@ -2672,7 +2694,6 @@ function App() {
                     onClick={() => {
                       setActiveView("report");
                       setExclusionsOpen(false);
-                      setSyncOpen(false);
                       setMoreMenuOpen(false);
                     }}
                   >
@@ -2684,7 +2705,6 @@ function App() {
                     onClick={() => {
                       setActiveView("preview-issues");
                       setExclusionsOpen(false);
-                      setSyncOpen(false);
                       setMoreMenuOpen(false);
                     }}
                   >
@@ -2698,7 +2718,7 @@ function App() {
                     type="button"
                     onClick={() => {
                       if (!exclusionsOpen) setExclusionDraft(exclusionPatterns.join("\n"));
-                      setSyncOpen(false);
+                      if (activeView === "sync") setActiveView("library");
                       setExclusionsOpen(!exclusionsOpen);
                       setMoreMenuOpen(false);
                     }}
@@ -2709,11 +2729,11 @@ function App() {
                     ) : null}
                   </button>
                   <button
-                    className={`button quiet more-menu-item ${syncOpen ? "active" : ""}`}
+                    className={`button quiet more-menu-item ${activeView === "sync" ? "active" : ""}`}
                     type="button"
                     onClick={() => {
+                      setActiveView("sync");
                       setExclusionsOpen(false);
-                      setSyncOpen(!syncOpen);
                       setMoreMenuOpen(false);
                     }}
                   >
@@ -2850,7 +2870,9 @@ function App() {
                     ? "PROCESSING ACTIVITY"
                     : activeView === "preview-issues"
                       ? "PREVIEW STATUS"
-                      : "LIBRARY INSIGHTS"}
+                      : activeView === "sync"
+                        ? "LIBRARY SYNC"
+                        : "LIBRARY INSIGHTS"}
           </p>
           <h1>
             {activeView === "inbox"
@@ -2863,7 +2885,9 @@ function App() {
                     ? "See what’s happening."
                     : activeView === "preview-issues"
                       ? "Fix missing previews."
-                      : "Understand your collection."}
+                      : activeView === "sync"
+                        ? "Sync your catalogs."
+                        : "Understand your collection."}
           </h1>
           <p className="subtitle">
             {activeView === "inbox"
@@ -2876,7 +2900,9 @@ function App() {
                 ? "Worker health, queue state, and recent scan and processing activity."
                 : activeView === "preview-issues"
                   ? "Review failed or incomplete previews and retry eligible originals."
-                : "Explore catalog size and metadata at a glance."}
+                  : activeView === "sync"
+                    ? "Review changes between installations before applying a manual sync."
+                    : "Explore catalog size and metadata at a glance."}
           </p>
         </div>
         {(activeView === "inbox" || activeView === "trash") && (
@@ -2926,7 +2952,7 @@ function App() {
         </section>
       )}
 
-      {syncOpen && (
+      {activeView === "sync" && (
         <section className="sync-panel" aria-label="Synchronize Library catalogs">
           <div className="sync-description">
             <h2>Synchronize Library catalogs</h2>
@@ -2939,6 +2965,12 @@ function App() {
             <p>
               Sync never copies originals. New catalog entries need a successful local
               Library scan before their original availability is verified.
+            </p>
+            <p>
+              Generate a token here, copy it into both installations’ <code>.env</code>
+              files as <code>SYNC_TOKEN</code>, and restart both API containers. The app
+              does not change server configuration; it sends the token only when you
+              preview a sync.
             </p>
           </div>
           <form className="sync-form" onSubmit={previewCatalogSync}>
@@ -2957,13 +2989,34 @@ function App() {
             <label className="field-label" htmlFor="sync-shared-token">
               Shared sync token
             </label>
+            <div className="sync-token-tools">
+              <button
+                className="button quiet"
+                type="button"
+                onClick={generateNewSyncToken}
+              >
+                Generate token
+              </button>
+              <button
+                className="button quiet"
+                type="button"
+                disabled={!syncToken}
+                onClick={() => void copySyncToken()}
+              >
+                Copy token
+              </button>
+              {syncTokenCopied && <span role="status">Copied to clipboard.</span>}
+            </div>
             <input
               id="sync-shared-token"
               className="text-input"
               type="password"
               autoComplete="new-password"
               value={syncToken}
-              onChange={(event) => setSyncToken(event.target.value)}
+              onChange={(event) => {
+                setSyncToken(event.target.value);
+                setSyncTokenCopied(false);
+              }}
               required
             />
             <div className="sync-actions">
@@ -3053,7 +3106,7 @@ function App() {
         </section>
       )}
 
-      {activeView === "activity" ? (
+      {activeView === "sync" ? null : activeView === "activity" ? (
         <section className="catalog-page activity-page">
           <div className="catalog-header">
             <div>
