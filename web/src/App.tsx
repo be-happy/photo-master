@@ -28,6 +28,8 @@ import {
 import { generateSyncToken } from "./syncToken";
 import { readSyncPeerOrigin, writeSyncPeerOrigin } from "./syncPreferences";
 
+const SYNC_BATCH_COOLDOWN_MS = 250;
+
 type Photo = {
   id: string;
   file_name: string;
@@ -1593,7 +1595,9 @@ function App() {
       setSyncConflictCursors([0]);
       setSyncResolutions({});
       while (["seeding", "discovering", "conflicts"].includes(preview.state)) {
-        await new Promise((resolve) => window.setTimeout(resolve, 0));
+        await new Promise((resolve) =>
+          window.setTimeout(resolve, SYNC_BATCH_COOLDOWN_MS),
+        );
         preview = await api<CatalogSyncPreview>(
           `/sync/${preview.id}/preview-step`,
           {
@@ -1683,7 +1687,9 @@ function App() {
               }
             : current,
         );
-        await new Promise((resolve) => window.setTimeout(resolve, 0));
+        await new Promise((resolve) =>
+          window.setTimeout(resolve, SYNC_BATCH_COOLDOWN_MS),
+        );
         result = await api<CatalogSyncApplyProgress>(
           `/sync/${syncPreview.id}/apply`,
           {
