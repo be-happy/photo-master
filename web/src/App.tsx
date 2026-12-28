@@ -1121,6 +1121,7 @@ function App() {
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const notificationsOpenRef = useRef(false);
+  const moreMenuRef = useRef<HTMLDivElement>(null);
   const notifiedScanErrors = useRef(new Set<string>());
   notificationsOpenRef.current = notificationsOpen;
   const [busy, setBusy] = useState(false);
@@ -1132,6 +1133,7 @@ function App() {
   const [exclusionDraft, setExclusionDraft] = useState("");
   const [exclusionsOpen, setExclusionsOpen] = useState(false);
   const [savingExclusions, setSavingExclusions] = useState(false);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [syncOpen, setSyncOpen] = useState(false);
   const [syncRemoteUrl, setSyncRemoteUrl] = useState("");
   const [syncToken, setSyncToken] = useState("");
@@ -1142,6 +1144,27 @@ function App() {
   const [syncBusy, setSyncBusy] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
   const unreadNotifications = unreadNotificationCount(notifications);
+  const moreNavigationActive =
+    ["activity", "report", "preview-issues"].includes(activeView) ||
+    exclusionsOpen ||
+    syncOpen;
+  useEffect(() => {
+    if (!moreMenuOpen) return;
+    const closeOnOutsideClick = (event: PointerEvent) => {
+      if (event.target instanceof Node && !moreMenuRef.current?.contains(event.target)) {
+        setMoreMenuOpen(false);
+      }
+    };
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setMoreMenuOpen(false);
+    };
+    document.addEventListener("pointerdown", closeOnOutsideClick);
+    document.addEventListener("keydown", closeOnEscape);
+    return () => {
+      document.removeEventListener("pointerdown", closeOnOutsideClick);
+      document.removeEventListener("keydown", closeOnEscape);
+    };
+  }, [moreMenuOpen]);
   const notify = useCallback((
     message: string,
     kind: NotificationKind = notificationKindForMessage(message),
@@ -2564,7 +2587,11 @@ function App() {
           <nav className="page-navigation" aria-label="Main navigation">
             <button
               className={`button quiet view-tab ${activeView === "library" ? "active" : ""}`}
-              onClick={() => setActiveView("library")}
+              onClick={() => {
+                setActiveView("library");
+                setExclusionsOpen(false);
+                setSyncOpen(false);
+              }}
             >
               Library
             </button>
@@ -2574,13 +2601,19 @@ function App() {
                 setSourceFolder("");
                 setSourceOffset(0);
                 setActiveView("source");
+                setExclusionsOpen(false);
+                setSyncOpen(false);
               }}
             >
               Source
             </button>
             <button
               className={`button quiet view-tab ${activeView === "inbox" ? "active" : ""}`}
-              onClick={() => setActiveView("inbox")}
+              onClick={() => {
+                setActiveView("inbox");
+                setExclusionsOpen(false);
+                setSyncOpen(false);
+              }}
             >
               Inbox
               {inbox.scan?.total_items ? (
@@ -2591,55 +2624,102 @@ function App() {
               className={`button quiet view-tab ${activeView === "trash" ? "active" : ""}`}
               onClick={() => {
                 setActiveView("trash");
+                setExclusionsOpen(false);
+                setSyncOpen(false);
                 void refresh(false, true);
               }}
             >
               Trash
               {trashTotal ? <span className="nav-count">{trashTotal}</span> : null}
             </button>
-            <button
-              className={`button quiet view-tab ${activeView === "activity" ? "active" : ""}`}
-              onClick={() => setActiveView("activity")}
-            >
-              Activity
-            </button>
-            <button
-              className={`button quiet view-tab ${activeView === "report" ? "active" : ""}`}
-              onClick={() => setActiveView("report")}
-            >
-              Report
-            </button>
-            <button
-              className={`button quiet view-tab ${activeView === "preview-issues" ? "active" : ""}`}
-              onClick={() => setActiveView("preview-issues")}
-            >
-              Preview issues
-              {previewIssues?.total ? (
-                <span className="nav-count">{previewIssues.total}</span>
-              ) : null}
-            </button>
-            <button
-              className={`button quiet view-tab ${exclusionsOpen ? "active" : ""}`}
-              onClick={() => {
-                if (!exclusionsOpen) setExclusionDraft(exclusionPatterns.join("\n"));
-                setSyncOpen(false);
-                setExclusionsOpen(!exclusionsOpen);
-              }}
-            >
-              Exclusions
-              {exclusionPatterns.length ? (
-                <span className="nav-count">{exclusionPatterns.length}</span>
-              ) : null}
-            </button>
-            <button
-              className={`button quiet view-tab ${syncOpen ? "active" : ""}`}
-              onClick={() => {
-                setExclusionsOpen(false);
-                setSyncOpen(!syncOpen);
-              }}
-            >
-              Sync
-            </button>
+            <div className="more-navigation" ref={moreMenuRef}>
+              <button
+                className={`button quiet view-tab more-menu-toggle ${moreNavigationActive ? "active" : ""}`}
+                type="button"
+                aria-haspopup="true"
+                aria-expanded={moreMenuOpen}
+                aria-controls={moreMenuOpen ? "more-navigation-menu" : undefined}
+                onClick={() => setMoreMenuOpen((open) => !open)}
+              >
+                More
+                <svg viewBox="0 0 16 16" aria-hidden="true">
+                  <path d="m4 6 4 4 4-4" />
+                </svg>
+              </button>
+              {moreMenuOpen && (
+                <div
+                  className="more-menu-popover"
+                  id="more-navigation-menu"
+                  aria-label="More navigation"
+                >
+                  <button
+                    className={`button quiet more-menu-item ${activeView === "activity" ? "active" : ""}`}
+                    type="button"
+                    onClick={() => {
+                      setActiveView("activity");
+                      setExclusionsOpen(false);
+                      setSyncOpen(false);
+                      setMoreMenuOpen(false);
+                    }}
+                  >
+                    Activity
+                  </button>
+                  <button
+                    className={`button quiet more-menu-item ${activeView === "report" ? "active" : ""}`}
+                    type="button"
+                    onClick={() => {
+                      setActiveView("report");
+                      setExclusionsOpen(false);
+                      setSyncOpen(false);
+                      setMoreMenuOpen(false);
+                    }}
+                  >
+                    Report
+                  </button>
+                  <button
+                    className={`button quiet more-menu-item ${activeView === "preview-issues" ? "active" : ""}`}
+                    type="button"
+                    onClick={() => {
+                      setActiveView("preview-issues");
+                      setExclusionsOpen(false);
+                      setSyncOpen(false);
+                      setMoreMenuOpen(false);
+                    }}
+                  >
+                    Preview issues
+                    {previewIssues?.total ? (
+                      <span className="nav-count">{previewIssues.total}</span>
+                    ) : null}
+                  </button>
+                  <button
+                    className={`button quiet more-menu-item ${exclusionsOpen ? "active" : ""}`}
+                    type="button"
+                    onClick={() => {
+                      if (!exclusionsOpen) setExclusionDraft(exclusionPatterns.join("\n"));
+                      setSyncOpen(false);
+                      setExclusionsOpen(!exclusionsOpen);
+                      setMoreMenuOpen(false);
+                    }}
+                  >
+                    Exclusions
+                    {exclusionPatterns.length ? (
+                      <span className="nav-count">{exclusionPatterns.length}</span>
+                    ) : null}
+                  </button>
+                  <button
+                    className={`button quiet more-menu-item ${syncOpen ? "active" : ""}`}
+                    type="button"
+                    onClick={() => {
+                      setExclusionsOpen(false);
+                      setSyncOpen(!syncOpen);
+                      setMoreMenuOpen(false);
+                    }}
+                  >
+                    Sync
+                  </button>
+                </div>
+              )}
+            </div>
           </nav>
           <button
             className={`button worker-toggle ${workers.paused ? "paused" : ""}`}
