@@ -1172,7 +1172,7 @@ function App() {
   const [syncError, setSyncError] = useState<string | null>(null);
   const unreadNotifications = unreadNotificationCount(notifications);
   const moreNavigationActive =
-    ["activity", "report", "preview-issues", "sync"].includes(activeView) ||
+    ["trash", "report", "preview-issues", "sync"].includes(activeView) ||
     exclusionsOpen;
   useEffect(() => {
     if (!moreMenuOpen) return;
@@ -2838,15 +2838,14 @@ function App() {
               ) : null}
             </button>
             <button
-              className={`button quiet view-tab ${activeView === "trash" ? "active" : ""}`}
+              className={`button quiet view-tab ${activeView === "activity" ? "active" : ""}`}
               onClick={() => {
-                setActiveView("trash");
+                setActiveView("activity");
                 setExclusionsOpen(false);
-                void refresh(false, true);
+                setMoreMenuOpen(false);
               }}
             >
-              Trash
-              {trashTotal ? <span className="nav-count">{trashTotal}</span> : null}
+              Activity
             </button>
             <div className="more-navigation" ref={moreMenuRef}>
               <button
@@ -2871,15 +2870,17 @@ function App() {
                   aria-label="More navigation"
                 >
                   <button
-                    className={`button quiet more-menu-item ${activeView === "activity" ? "active" : ""}`}
+                    className={`button quiet more-menu-item ${activeView === "trash" ? "active" : ""}`}
                     type="button"
                     onClick={() => {
-                      setActiveView("activity");
+                      setActiveView("trash");
                       setExclusionsOpen(false);
                       setMoreMenuOpen(false);
+                      void refresh(false, true);
                     }}
                   >
-                    Activity
+                    Trash
+                    {trashTotal ? <span className="nav-count">{trashTotal}</span> : null}
                   </button>
                   <button
                     className={`button quiet more-menu-item ${activeView === "report" ? "active" : ""}`}
