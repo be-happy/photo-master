@@ -42,7 +42,7 @@ button:disabled { cursor: wait; opacity: .6; }
 .brand { color: #f0f0eb; text-decoration: none; display: flex; align-items: center; gap: 11px; font-weight: 700; letter-spacing: -.03em; }
 .brand-mark { display: grid; place-items: center; width: 29px; height: 29px; border-radius: 9px; background: var(--accent); color: #1a2011; font: 800 16px Manrope, sans-serif; }
 .topbar-controls { display: grid; grid-template-columns: minmax(0, 1fr) 190px 42px; align-items: center; gap: 10px; min-width: 0; }
-.page-navigation { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 6px; min-width: 0; }
+.page-navigation { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)) 40px; gap: 6px; min-width: 0; }
 .status-dot { width: 7px; height: 7px; background: var(--accent); border-radius: 50%; box-shadow: 0 0 12px #c6e27866; }
 .paused .status-dot { background: #e2bd77; box-shadow: none; }
 .button { border: 1px solid #42443d; border-radius: 8px; padding: 10px 14px; color: #eaece3; background: #252622; font-size: 12px; font-weight: 600; transition: .15s ease; }
@@ -52,6 +52,7 @@ button:disabled { cursor: wait; opacity: .6; }
 .button.quiet { background: transparent; }
 .view-tab { display: flex; align-items: center; justify-content: center; gap: 4px; width: 100%; min-width: 0; padding: 10px 7px; overflow: hidden; white-space: nowrap; }
 .more-navigation { position: relative; min-width: 0; }
+.more-menu-toggle { width: 40px; height: 40px; padding: 0; }
 .more-menu-toggle svg { width: 18px; height: 18px; flex: 0 0 auto; fill: currentColor; stroke: none; }
 .more-menu-popover { position: absolute; z-index: 40; top: calc(100% + 8px); right: 0; display: grid; gap: 4px; width: 220px; max-width: calc(100vw - 24px); padding: 6px; border: 1px solid #42443d; border-radius: 8px; background: #20211e; box-shadow: 0 12px 30px #0008; }
 .more-menu-item { display: flex; align-items: center; justify-content: space-between; width: 100%; min-width: 0; padding: 9px 10px; text-align: left; }
@@ -201,7 +202,8 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
   .topbar { height: auto; min-height: 80px; grid-template-columns: minmax(0, 1fr) 190px 42px; gap: 12px; padding: 12px 0; }
   .topbar-controls { display: contents; }
   .page-navigation { grid-column: 1 / -1; grid-row: 2; display: flex; gap: 4px; overflow: visible; }
-  .view-tab, .more-navigation { flex: 1 1 0; }
+  .page-navigation > .view-tab { flex: 1 1 0; }
+  .page-navigation > .more-navigation { flex: 0 0 40px; }
   .worker-toggle { grid-column: 2; grid-row: 1; }
   .notification-center { grid-column: 3; grid-row: 1; }
 }
