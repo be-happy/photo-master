@@ -52,7 +52,7 @@ button:disabled { cursor: wait; opacity: .6; }
 .button.quiet { background: transparent; }
 .view-tab { display: flex; align-items: center; justify-content: center; gap: 4px; width: 100%; min-width: 0; padding: 10px 7px; overflow: hidden; white-space: nowrap; }
 .more-navigation { position: relative; min-width: 0; }
-.more-menu-toggle svg { width: 13px; height: 13px; flex: 0 0 auto; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.6; }
+.more-menu-toggle svg { width: 18px; height: 18px; flex: 0 0 auto; fill: currentColor; stroke: none; }
 .more-menu-popover { position: absolute; z-index: 40; top: calc(100% + 8px); right: 0; display: grid; gap: 4px; width: 220px; max-width: calc(100vw - 24px); padding: 6px; border: 1px solid #42443d; border-radius: 8px; background: #20211e; box-shadow: 0 12px 30px #0008; }
 .more-menu-item { display: flex; align-items: center; justify-content: space-between; width: 100%; min-width: 0; padding: 9px 10px; text-align: left; }
 .more-menu-item.active { border-color: #71814c; color: var(--accent); background: #292d21; }
@@ -238,7 +238,6 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
   .topbar { grid-template-columns: minmax(0, 1fr) 142px; }
   .page-navigation { grid-column: 1 / -1; padding-right: 48px; }
   .view-tab { padding-right: 4px; padding-left: 4px; }
-  .more-menu-toggle svg { display: none; }
   .notification-center { grid-column: 2; grid-row: 2; justify-self: end; }
   .notification-toggle { width: 38px; height: 38px; }
   .worker-toggle { width: 142px; gap: 4px; padding: 8px 6px; font-size: 9px; }

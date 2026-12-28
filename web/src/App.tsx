@@ -2636,14 +2636,16 @@ function App() {
               <button
                 className={`button quiet view-tab more-menu-toggle ${moreNavigationActive ? "active" : ""}`}
                 type="button"
+                aria-label="More navigation"
                 aria-haspopup="true"
                 aria-expanded={moreMenuOpen}
                 aria-controls={moreMenuOpen ? "more-navigation-menu" : undefined}
                 onClick={() => setMoreMenuOpen((open) => !open)}
               >
-                More
-                <svg viewBox="0 0 16 16" aria-hidden="true">
-                  <path d="m4 6 4 4 4-4" />
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <circle cx="12" cy="5" r="1.7" />
+                  <circle cx="12" cy="12" r="1.7" />
+                  <circle cx="12" cy="19" r="1.7" />
                 </svg>
               </button>
               {moreMenuOpen && (
