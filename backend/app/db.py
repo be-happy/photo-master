@@ -41,7 +41,11 @@ def init_db() -> None:
     ensure_video_metadata_columns(engine)
     ensure_inbox_location_metadata_columns(engine)
     ensure_video_storyboard_fingerprint_columns(engine)
+    ensure_sync_verification_column(engine)
     ensure_visual_bucket_index(engine)
+    from app.synchronization import install_sync_tracking
+
+    install_sync_tracking()
 
 
 def visual_bucket_index_is_current(session: Session) -> bool:
@@ -377,3 +381,15 @@ def ensure_video_storyboard_fingerprint_columns(bind: Engine) -> None:
                         "ADD COLUMN storyboard_fingerprints TEXT"
                     )
                 )
+
+
+def ensure_sync_verification_column(bind: Engine) -> None:
+    columns = {column["name"] for column in inspect(bind).get_columns("photos")}
+    if "sync_verification_pending" not in columns:
+        with bind.begin() as connection:
+            connection.execute(
+                text(
+                    "ALTER TABLE photos ADD COLUMN "
+                    "sync_verification_pending BOOLEAN NOT NULL DEFAULT FALSE"
+                )
+            )

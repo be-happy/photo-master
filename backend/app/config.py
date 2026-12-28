@@ -14,6 +14,7 @@ class Settings(BaseSettings):
     inbox_root: Path = Path("./data/inbox")
     trash_root: Path = Path("./data/trash")
     preview_root: Path = Path("./data/cache/previews")
+    sync_token: str = ""
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 

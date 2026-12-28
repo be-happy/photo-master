@@ -40,6 +40,7 @@ services:
       INBOX_ROOT: /inbox
       TRASH_ROOT: /trash
       PREVIEW_ROOT: /app-data/previews
+      SYNC_TOKEN: ${SYNC_TOKEN:-}
     volumes:
       - ${PHOTO_LIBRARY_PATH:-./data/photos}:/photos:ro
       - ${PHOTO_INBOX_PATH:-./data/inbox}:/inbox
@@ -54,7 +55,7 @@ services:
         target: ${PHOTO_LIBRARY_SYMLINK_ROOT_2:-/photo-master-unconfigured-symlink-root-2}
         read_only: true
     ports:
-      - "127.0.0.1:8000:8000"
+      - "${API_HOST_BIND:-127.0.0.1}:8000:8000"
     depends_on:
       db:
         condition: service_healthy

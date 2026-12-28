@@ -17,6 +17,7 @@ class PhotoResult(BaseModel):
     video_codec: str | None = None
     video_frame_count: int = 0
     availability: str
+    sync_verification_pending: bool = False
     processing_status: str
     processing_error: str | None
     captured_at: datetime | None
@@ -32,6 +33,44 @@ class PhotoResult(BaseModel):
 class PhotoRemovalResult(BaseModel):
     photo_id: UUID
     message: str
+
+
+class SyncPreviewRequest(BaseModel):
+    remote_url: str = Field(min_length=8, max_length=2048)
+
+
+class SyncConflict(BaseModel):
+    entity_key: str
+    relative_path: str
+    entity_type: str
+    local_sha256: str | None = None
+    remote_sha256: str | None = None
+
+
+class SyncPreviewResult(BaseModel):
+    id: UUID
+    remote_node_id: UUID
+    incoming_changes: int
+    outgoing_changes: int
+    incoming_photos: int
+    incoming_fingerprints: int
+    incoming_unsupported_files: int
+    incoming_deletions: int
+    conflicts: list[SyncConflict]
+
+
+class SyncApplyRequest(BaseModel):
+    resolutions: dict[str, Literal["local", "remote"]] = Field(default_factory=dict)
+
+
+class SyncChangeBatch(BaseModel):
+    sender_node_id: UUID
+    through_sequence: int = Field(ge=0)
+    changes: list[dict[str, object]] = Field(max_length=1000)
+
+
+class SyncPreviewArchiveRequest(BaseModel):
+    photo_ids: list[UUID] = Field(max_length=100)
 
 
 class ScanResult(BaseModel):
@@ -212,6 +251,7 @@ class LibrarySourceFile(BaseModel):
     extension: str | None
     photo_id: UUID | None = None
     availability: str | None = None
+    sync_verification_pending: bool = False
     processing_status: str | None = None
     processing_error: str | None = None
     captured_at: datetime | None = None

@@ -26,6 +26,7 @@ from app.models import (
     ScanPhotoContribution,
     ScanSourceCount,
     Source,
+    SyncChange,
 )
 from app.previews import library_preview_path, storyboard_preview_path
 
@@ -920,6 +921,19 @@ def test_remove_photo_from_library_cleans_catalog_but_preserves_original(
         )
         assert scan_item is not None
         assert scan_item.status == "complete"
+        sync_changes = db.scalars(
+            select(SyncChange)
+            .where(
+                SyncChange.entity_key.in_(
+                    {"photo:photo.jpg", "fingerprint:photo.jpg"}
+                )
+            )
+            .order_by(SyncChange.sequence)
+        ).all()
+        assert [(change.entity_key, change.deleted) for change in sync_changes[-2:]] == [
+            ("fingerprint:photo.jpg", True),
+            ("photo:photo.jpg", True),
+        ]
 
 
 def test_remove_missing_video_clears_storyboards(test_client, monkeypatch, tmp_path) -> None:

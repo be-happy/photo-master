@@ -2,6 +2,7 @@ from collections import defaultdict
 from contextlib import asynccontextmanager
 from datetime import date, datetime, time, timedelta, timezone
 import errno
+import hmac
 from heapq import merge as merge_sorted
 from itertools import chain
 import json
@@ -12,10 +13,11 @@ import shutil
 import stat
 import tempfile
 from typing import Literal
+from urllib.parse import urlencode
 from uuid import UUID, uuid4
 
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Query
-from fastapi.responses import FileResponse
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi.responses import FileResponse, Response
 from redis import Redis
 from sqlalchemy import and_, case, delete, func, literal, not_, or_, select, union_all, update
 
@@ -41,6 +43,12 @@ from app.models import (
     ScanPhotoContribution,
     ScanSourceCount,
     Source,
+    SyncChange,
+    SyncEntityState,
+    SyncNode,
+    SyncPeerState,
+    SyncSession,
+    SyncSessionChange,
     UnsupportedFile,
     utc_now,
 )
@@ -92,6 +100,12 @@ from app.schemas import (
     RecentInboxTask,
     ReportBucket,
     ScanResult,
+    SyncApplyRequest,
+    SyncChangeBatch,
+    SyncConflict,
+    SyncPreviewArchiveRequest,
+    SyncPreviewRequest,
+    SyncPreviewResult,
     TrashInventory,
     TrashItemResult,
     UnsupportedFileInventory,
@@ -131,6 +145,28 @@ from app.tasks import (
     migrate_legacy_matching_tasks,
     remove_legacy_matching_queue_binding,
     worker_queues_for_hostname,
+)
+from app.synchronization import (
+    append_imported_change,
+    append_resolved_change,
+    apply_preview_archive,
+    apply_domain_change,
+    build_preview_archive,
+    change_from_dict,
+    change_to_dict,
+    compare_versions,
+    content_digest,
+    current_change,
+    fetch_remote_changes,
+    latest_changes,
+    merge_version_vectors,
+    node_identity,
+    read_change_page,
+    record_fingerprint_tombstone,
+    remote_request,
+    remote_request_bytes,
+    seed_catalog,
+    validate_remote_url,
 )
 from app.processing import VIDEO_EXTENSIONS
 
@@ -887,6 +923,573 @@ def _move_inbox_item_file(
 @app.get("/api/health")
 def health() -> dict[str, str]:
     return {"status": "ok"}
+
+
+def _require_sync_token(authorization: str | None = Header(default=None)) -> str:
+    if not settings.sync_token:
+        raise HTTPException(
+            status_code=503,
+            detail="Catalog sync is disabled; configure SYNC_TOKEN on both peers.",
+        )
+    scheme, _, supplied = (authorization or "").partition(" ")
+    if scheme.lower() != "bearer" or not hmac.compare_digest(
+        supplied, settings.sync_token
+    ):
+        raise HTTPException(status_code=401, detail="Invalid sync credentials")
+    return supplied
+
+
+def _local_changes_after(
+    db, after: int, through: int, batch_size: int = 1000
+) -> list[dict]:
+    changes: list[dict] = []
+    cursor = after
+    while cursor < through:
+        page = read_change_page(db, cursor, batch_size)
+        if not page:
+            break
+        page = [change for change in page if change["sequence"] <= through]
+        if not page:
+            break
+        changes.extend(page)
+        cursor = max(change["sequence"] for change in page)
+    return latest_changes(changes)
+
+
+def _preview_mappings(changes: list[dict]) -> list[dict[str, str]]:
+    entries = []
+    for change in changes:
+        if change["entity_type"] != "photo" or change["deleted"]:
+            continue
+        payload = change["payload"]
+        photo_id = payload.get("photo_id")
+        relative_path = payload.get("relative_path")
+        if photo_id and relative_path:
+            entries.append(
+                {"photo_id": str(photo_id), "relative_path": str(relative_path)}
+            )
+    return entries
+
+
+def _transfer_incoming_previews(
+    remote_url: str,
+    token: str,
+    entries: list[dict[str, str]],
+) -> None:
+    for start in range(0, len(entries), 25):
+        batch = entries[start : start + 25]
+        mapping = {
+            entry["photo_id"]: entry["relative_path"]
+            for entry in batch
+        }
+        archive = remote_request_bytes(
+            remote_url,
+            token,
+            "/api/sync/previews/export",
+            body=json.dumps(
+                {"photo_ids": list(mapping)}, separators=(",", ":")
+            ).encode(),
+            content_type="application/json",
+        )
+        if len(archive) > 50 * 1024 * 1024:
+            raise RuntimeError("Peer preview archive exceeded the transfer limit")
+        with SessionLocal() as db:
+            apply_preview_archive(db, archive, mapping)
+            db.commit()
+
+
+def _send_outgoing_previews(
+    remote_url: str,
+    token: str,
+    changes: list[dict],
+) -> None:
+    entries = _preview_mappings(changes)
+    for start in range(0, len(entries), 25):
+        batch = entries[start : start + 25]
+        mapping = {
+            entry["photo_id"]: entry["relative_path"]
+            for entry in batch
+        }
+        with SessionLocal() as db:
+            archive = build_preview_archive(
+                db, [UUID(photo_id) for photo_id in mapping]
+            )
+        query = urlencode(
+            {"mapping": json.dumps(mapping, separators=(",", ":"))}
+        )
+        remote_request_bytes(
+            remote_url,
+            token,
+            f"/api/sync/previews/import?{query}",
+            body=archive,
+            content_type="application/zip",
+        )
+
+
+def _sync_conflict(
+    entity_key: str, local: dict | None, remote: dict
+) -> SyncConflict | None:
+    if local is None:
+        return None
+    relation = compare_versions(local["version"], remote["version"])
+    if relation not in {"concurrent", "equal"} or content_digest(local) == content_digest(
+        remote
+    ):
+        return None
+    relative_path = entity_key.split(":", 1)[1]
+    return SyncConflict(
+        entity_key=entity_key,
+        relative_path=relative_path,
+        entity_type=remote["entity_type"],
+        local_sha256=(local.get("payload") or {}).get("sha256"),
+        remote_sha256=(remote.get("payload") or {}).get("sha256"),
+    )
+
+
+def _remote_sync_identity(base_url: str, token: str, local_node_id: UUID) -> dict:
+    result = remote_request(
+        base_url,
+        token,
+        f"/api/sync/identity?requester_node_id={local_node_id}",
+        timeout=600,
+    )
+    try:
+        UUID(result["node_id"])
+        int(result["sequence"])
+        int(result["received_sequence"])
+    except (KeyError, TypeError, ValueError) as error:
+        raise RuntimeError("Peer returned an invalid sync identity") from error
+    return result
+
+
+@app.get("/api/sync/identity")
+def sync_identity(
+    requester_node_id: UUID | None = Query(default=None),
+    _token: str = Depends(_require_sync_token),
+) -> dict:
+    with SessionLocal() as db:
+        seed_catalog(db)
+        local_node_id, sequence = node_identity(db)
+        peer = (
+            db.get(SyncPeerState, requester_node_id)
+            if requester_node_id is not None
+            else None
+        )
+        db.commit()
+        return {
+            "node_id": str(local_node_id),
+            "sequence": sequence,
+            "received_sequence": peer.received_sequence if peer else 0,
+        }
+
+
+@app.get("/api/sync/changes")
+def sync_changes(
+    after: int = Query(default=0, ge=0),
+    limit: int = Query(default=1000, ge=1, le=1000),
+    _token: str = Depends(_require_sync_token),
+) -> dict:
+    with SessionLocal() as db:
+        local_node_id, sequence = node_identity(db)
+        changes = read_change_page(db, after, limit)
+        db.commit()
+        return {
+            "node_id": str(local_node_id),
+            "sequence": sequence,
+            "changes": changes,
+        }
+
+
+@app.post("/api/sync/receive")
+def receive_sync_changes(
+    request: SyncChangeBatch,
+    _token: str = Depends(_require_sync_token),
+) -> dict:
+    with SessionLocal() as db:
+        local_node_id, _ = node_identity(db)
+        if request.sender_node_id == local_node_id:
+            raise HTTPException(status_code=409, detail="Cannot sync an installation to itself")
+        changes = [change_from_dict(dict(change)) for change in request.changes]
+        if any(change["sequence"] > request.through_sequence for change in changes):
+            raise HTTPException(status_code=422, detail="Sync batch exceeds its declared cursor")
+        db.info["catalog_sync_importing"] = True
+        try:
+            for change in changes:
+                local = current_change(db, change["entity_key"])
+                relation = compare_versions(
+                    local["version"] if local else {},
+                    change["version"],
+                )
+                if relation == "equal":
+                    if local is not None and content_digest(local) != content_digest(change):
+                        raise HTTPException(
+                            status_code=409,
+                            detail=f"Conflicting catalog change: {change['entity_key']}",
+                        )
+                    continue
+                if relation == "local":
+                    continue
+                if relation == "concurrent":
+                    if local is None or content_digest(local) != content_digest(change):
+                        raise HTTPException(
+                            status_code=409,
+                            detail=f"Conflicting catalog change: {change['entity_key']}",
+                        )
+                    selected = local
+                    apply_version = merge_version_vectors(
+                        local["version"], change["version"]
+                    )
+                    append_resolved_change(
+                        db, selected, local, {**change, "version": apply_version}
+                    )
+                    continue
+                apply_domain_change(db, change)
+                append_imported_change(db, change)
+            db.flush()
+            peer = db.get(SyncPeerState, request.sender_node_id)
+            if peer is None:
+                peer = SyncPeerState(
+                    node_id=request.sender_node_id,
+                    received_sequence=request.through_sequence,
+                    sent_sequence=0,
+                )
+                db.add(peer)
+            else:
+                peer.received_sequence = max(
+                    peer.received_sequence, request.through_sequence
+                )
+            db.commit()
+        finally:
+            db.info.pop("catalog_sync_importing", None)
+        _, local_sequence = node_identity(db)
+        db.commit()
+        return {
+            "received_sequence": peer.received_sequence,
+            "node_sequence": local_sequence,
+        }
+
+
+@app.post("/api/sync/previews/export")
+def export_sync_previews(
+    request: SyncPreviewArchiveRequest,
+    _token: str = Depends(_require_sync_token),
+) -> Response:
+    if len(set(request.photo_ids)) != len(request.photo_ids):
+        raise HTTPException(status_code=422, detail="Duplicate preview photo IDs")
+    try:
+        with SessionLocal() as db:
+            archive = build_preview_archive(db, request.photo_ids)
+        return Response(
+            content=archive,
+            media_type="application/zip",
+            headers={"Cache-Control": "no-store"},
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@app.post("/api/sync/previews/import")
+async def import_sync_previews(
+    request: Request,
+    mapping: str = Query(..., max_length=20_000),
+    _token: str = Depends(_require_sync_token),
+) -> dict:
+    try:
+        mapping_value = json.loads(mapping)
+        if not isinstance(mapping_value, dict) or len(mapping_value) > 100:
+            raise ValueError("Invalid preview mapping")
+        archive = await request.body()
+        if len(archive) > 50 * 1024 * 1024:
+            raise ValueError("Preview archive exceeds the 50 MiB transfer limit")
+        with SessionLocal() as db:
+            imported = apply_preview_archive(db, archive, mapping_value)
+            db.commit()
+        return {"imported_previews": imported}
+    except (ValueError, json.JSONDecodeError) as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@app.post("/api/sync/preview", response_model=SyncPreviewResult)
+def preview_catalog_sync(
+    request: SyncPreviewRequest,
+    token: str = Depends(_require_sync_token),
+) -> SyncPreviewResult:
+    try:
+        remote_url = validate_remote_url(request.remote_url)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    with SessionLocal() as db:
+        seed_catalog(db)
+        local_node_id, local_sequence = node_identity(db)
+        db.commit()
+        try:
+            remote_identity = _remote_sync_identity(
+                remote_url, token, local_node_id
+            )
+            remote_node_id = UUID(remote_identity["node_id"])
+            if remote_node_id == local_node_id:
+                raise HTTPException(
+                    status_code=409, detail="This installation cannot sync to itself"
+                )
+            peer = db.get(SyncPeerState, remote_node_id)
+            received_remote_sequence = peer.received_sequence if peer else 0
+            remote_sequence = int(remote_identity["sequence"])
+            remote_received_local_sequence = int(
+                remote_identity["received_sequence"]
+            )
+            incoming = fetch_remote_changes(
+                remote_url,
+                token,
+                after=received_remote_sequence,
+                through=remote_sequence,
+            )
+            outgoing = _local_changes_after(
+                db,
+                remote_received_local_sequence,
+                local_sequence,
+            )
+        except HTTPException:
+            raise
+        except Exception as error:
+            raise HTTPException(
+                status_code=502, detail=f"Could not preview peer sync: {error}"
+            ) from error
+
+        conflicts = [
+            conflict
+            for change in incoming
+            if (
+                conflict := _sync_conflict(
+                    change["entity_key"],
+                    current_change(db, change["entity_key"]),
+                    change,
+                )
+            )
+            is not None
+        ]
+        session_id = uuid4()
+        incoming_counts = {
+            entity_type: sum(
+                change["entity_type"] == entity_type and not change["deleted"]
+                for change in incoming
+            )
+            for entity_type in ("photo", "fingerprint", "unsupported")
+        }
+        summary = {
+            "incoming_changes": len(incoming),
+            "outgoing_changes": len(outgoing),
+            "incoming_photos": incoming_counts["photo"],
+            "incoming_fingerprints": incoming_counts["fingerprint"],
+            "incoming_unsupported_files": incoming_counts["unsupported"],
+            "incoming_deletions": sum(change["deleted"] for change in incoming),
+            "conflicts": [conflict.model_dump(mode="json") for conflict in conflicts],
+        }
+        db.add(
+            SyncSession(
+                id=session_id,
+                peer_node_id=remote_node_id,
+                remote_url=remote_url,
+                local_sequence=local_sequence,
+                remote_sequence=remote_sequence,
+                remote_received_local_sequence=remote_received_local_sequence,
+                state="preview",
+                summary=json.dumps(summary, separators=(",", ":")),
+            )
+        )
+        db.add_all(
+            SyncSessionChange(
+                session_id=session_id,
+                direction="incoming",
+                payload=json.dumps(change, separators=(",", ":")),
+            )
+            for change in incoming
+        )
+        db.commit()
+        return SyncPreviewResult(
+            id=session_id,
+            remote_node_id=remote_node_id,
+            **summary,
+        )
+
+
+@app.post("/api/sync/{session_id}/apply")
+def apply_catalog_sync(
+    session_id: UUID,
+    request: SyncApplyRequest,
+    token: str = Depends(_require_sync_token),
+) -> dict:
+    with SessionLocal() as db:
+        sync_session = db.get(SyncSession, session_id)
+        if sync_session is None:
+            raise HTTPException(status_code=404, detail="Sync preview not found")
+        if sync_session.state == "complete":
+            return {"status": "complete", "message": "Sync was already applied."}
+        try:
+            local_node_id, local_sequence = node_identity(db)
+            if sync_session.state == "preview":
+                if local_sequence != sync_session.local_sequence:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="The local catalog changed after preview; preview sync again.",
+                    )
+                remote_identity = _remote_sync_identity(
+                    sync_session.remote_url, token, local_node_id
+                )
+                if (
+                    UUID(remote_identity["node_id"]) != sync_session.peer_node_id
+                    or int(remote_identity["sequence"]) != sync_session.remote_sequence
+                    or int(remote_identity["received_sequence"])
+                    != sync_session.remote_received_local_sequence
+                ):
+                    raise HTTPException(
+                        status_code=409,
+                        detail="The peer changed after preview; preview sync again.",
+                    )
+                incoming_rows = db.scalars(
+                    select(SyncSessionChange).where(
+                        SyncSessionChange.session_id == session_id,
+                        SyncSessionChange.direction == "incoming",
+                    )
+                ).all()
+                incoming = [json.loads(row.payload) for row in incoming_rows]
+                conflicts = {
+                    item.entity_key
+                    for item in (
+                        SyncConflict.model_validate(value)
+                        for value in json.loads(sync_session.summary)["conflicts"]
+                    )
+                }
+                if conflicts - request.resolutions.keys():
+                    raise HTTPException(
+                        status_code=422,
+                        detail="Choose a local or peer version for every sync conflict.",
+                    )
+                db.info["catalog_sync_importing"] = True
+                try:
+                    for row, change in zip(incoming_rows, incoming):
+                        local = current_change(db, change["entity_key"])
+                        relation = compare_versions(
+                            local["version"] if local else {},
+                            change["version"],
+                        )
+                        has_conflict = _sync_conflict(
+                            change["entity_key"], local, change
+                        ) is not None
+                        if has_conflict:
+                            choice = request.resolutions.get(change["entity_key"])
+                            if choice is None:
+                                continue
+                            selected = (
+                                change
+                                if choice == "remote"
+                                else local
+                            )
+                            if selected is None:
+                                raise HTTPException(
+                                    status_code=409,
+                                    detail=f"Local conflict state disappeared: {change['entity_key']}",
+                                )
+                            if choice == "remote":
+                                apply_domain_change(db, change)
+                                row.direction = "assets"
+                            elif (
+                                change["entity_type"] == "photo"
+                                and content_digest(local) == content_digest(change)
+                            ):
+                                row.direction = "assets"
+                            append_resolved_change(
+                                db,
+                                selected,
+                                local,
+                                change,
+                            )
+                        elif relation == "remote":
+                            apply_domain_change(db, change)
+                            append_imported_change(db, change)
+                            if change["entity_type"] == "photo" and not change["deleted"]:
+                                row.direction = "assets"
+                        elif relation == "concurrent" and local is not None:
+                            selected = local
+                            append_resolved_change(db, selected, local, change)
+                    sync_session.state = "local_applied"
+                    node_identity(db)
+                    sync_session.outgoing_through_sequence = db.get(
+                        SyncNode, 1
+                    ).sequence
+                    db.commit()
+                finally:
+                    db.info.pop("catalog_sync_importing", None)
+            asset_entries = [
+                json.loads(row.payload)
+                for row in db.scalars(
+                    select(SyncSessionChange).where(
+                        SyncSessionChange.session_id == session_id,
+                        SyncSessionChange.direction == "assets",
+                    )
+                ).all()
+            ]
+            _transfer_incoming_previews(
+                sync_session.remote_url,
+                token,
+                _preview_mappings(asset_entries),
+            )
+            peer = db.get(SyncPeerState, sync_session.peer_node_id)
+            if peer is None:
+                peer = SyncPeerState(
+                    node_id=sync_session.peer_node_id,
+                    received_sequence=0,
+                    sent_sequence=sync_session.remote_received_local_sequence,
+                )
+                db.add(peer)
+                db.commit()
+            current_identity = _remote_sync_identity(
+                sync_session.remote_url, token, local_node_id
+            )
+            peer.sent_sequence = max(
+                peer.sent_sequence, int(current_identity["received_sequence"])
+            )
+            local_changes = _local_changes_after(
+                db,
+                peer.sent_sequence,
+                sync_session.outgoing_through_sequence or sync_session.local_sequence,
+            )
+            for start in range(0, len(local_changes), 100):
+                batch = local_changes[start : start + 100]
+                result = remote_request(
+                    sync_session.remote_url,
+                    token,
+                    "/api/sync/receive",
+                    method="POST",
+                    body={
+                        "sender_node_id": str(local_node_id),
+                        "through_sequence": max(item["sequence"] for item in batch),
+                        "changes": batch,
+                    },
+                )
+                _send_outgoing_previews(
+                    sync_session.remote_url,
+                    token,
+                    batch,
+                )
+                peer.sent_sequence = max(
+                    peer.sent_sequence, int(result["received_sequence"])
+                )
+                db.commit()
+            peer.received_sequence = max(
+                peer.received_sequence, sync_session.remote_sequence
+            )
+            sync_session.state = "complete"
+            db.commit()
+            return {
+                "status": "complete",
+                "message": "Catalog sync completed.",
+            }
+        except HTTPException:
+            raise
+        except Exception as error:
+            raise HTTPException(
+                status_code=502, detail=f"Catalog sync did not finish: {error}"
+            ) from error
 
 
 @app.get("/api/settings/exclusions", response_model=ExclusionPatternSettings)
@@ -1873,6 +2476,7 @@ def library_source_inventory(
                         extension=Path(relative_path).suffix.lower() or None,
                         photo_id=photo.id,
                         availability=photo.availability,
+                        sync_verification_pending=photo.sync_verification_pending,
                         processing_status=photo.processing_status,
                         processing_error=photo.processing_error,
                         captured_at=photo.captured_at,
@@ -4739,6 +5343,9 @@ def remove_photo_from_library(photo_id: UUID) -> PhotoRemovalResult:
                 PhotoVisualRegionBucket.photo_id == photo.id
             )
         )
+        fingerprint = db.get(PhotoFingerprint, photo.id)
+        if fingerprint is not None:
+            record_fingerprint_tombstone(db, fingerprint)
         db.execute(
             delete(PhotoFingerprint).where(PhotoFingerprint.photo_id == photo.id)
         )
@@ -4809,6 +5416,7 @@ def rescan_photo(photo_id: UUID) -> ScanResult:
         job = PhotoJob(scan_id=scan.id, photo_id=photo.id, status="queued")
         db.add(job)
         photo.availability = "available"
+        photo.sync_verification_pending = False
         photo.processing_status = "queued"
         photo.processing_error = None
         db.add(

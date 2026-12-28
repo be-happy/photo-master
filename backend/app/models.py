@@ -60,6 +60,76 @@ class AppSetting(Base):
     value: Mapped[str] = mapped_column(Text, default="")
 
 
+class SyncNode(Base):
+    __tablename__ = "sync_nodes"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    node_id: Mapped[UUID] = mapped_column(Uuid, unique=True, default=uuid4)
+    sequence: Mapped[int] = mapped_column(BigInteger, default=0)
+
+
+class SyncChange(Base):
+    __tablename__ = "sync_changes"
+    __table_args__ = (
+        UniqueConstraint("origin_node_id", "origin_sequence"),
+        Index("ix_sync_changes_sequence", "sequence"),
+    )
+
+    sequence: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    origin_node_id: Mapped[UUID] = mapped_column(Uuid)
+    origin_sequence: Mapped[int] = mapped_column(BigInteger)
+    entity_key: Mapped[str] = mapped_column(String(8192), index=True)
+    entity_type: Mapped[str] = mapped_column(String(32))
+    payload: Mapped[str | None] = mapped_column(Text)
+    version: Mapped[str] = mapped_column(Text)
+    deleted: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class SyncEntityState(Base):
+    __tablename__ = "sync_entity_states"
+
+    entity_key: Mapped[str] = mapped_column(String(8192), primary_key=True)
+    entity_type: Mapped[str] = mapped_column(String(32))
+    payload: Mapped[str | None] = mapped_column(Text)
+    version: Mapped[str] = mapped_column(Text)
+    deleted: Mapped[bool] = mapped_column(Boolean, default=False)
+    last_sequence: Mapped[int] = mapped_column(BigInteger)
+
+
+class SyncPeerState(Base):
+    __tablename__ = "sync_peer_states"
+
+    node_id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    received_sequence: Mapped[int] = mapped_column(BigInteger, default=0)
+    sent_sequence: Mapped[int] = mapped_column(BigInteger, default=0)
+
+
+class SyncSession(Base):
+    __tablename__ = "sync_sessions"
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
+    peer_node_id: Mapped[UUID] = mapped_column(Uuid, index=True)
+    remote_url: Mapped[str] = mapped_column(String(2048))
+    local_sequence: Mapped[int] = mapped_column(BigInteger)
+    remote_sequence: Mapped[int] = mapped_column(BigInteger)
+    remote_received_local_sequence: Mapped[int] = mapped_column(BigInteger, default=0)
+    outgoing_through_sequence: Mapped[int | None] = mapped_column(BigInteger)
+    state: Mapped[str] = mapped_column(String(20), default="preview")
+    summary: Mapped[str] = mapped_column(Text, default="{}")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class SyncSessionChange(Base):
+    __tablename__ = "sync_session_changes"
+    __table_args__ = (Index("ix_sync_session_changes_session", "session_id"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    session_id: Mapped[UUID] = mapped_column(ForeignKey("sync_sessions.id", ondelete="CASCADE"))
+    direction: Mapped[str] = mapped_column(String(12), default="incoming")
+    payload: Mapped[str] = mapped_column(Text)
+
+
 class ScanExclusion(Base):
     __tablename__ = "scan_exclusions"
     __table_args__ = (UniqueConstraint("scan_type", "scan_id"),)
@@ -81,6 +151,7 @@ class Photo(Base):
     file_size: Mapped[int] = mapped_column(BigInteger, default=0)
     modified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     availability: Mapped[str] = mapped_column(String(20), default="available", index=True)
+    sync_verification_pending: Mapped[bool] = mapped_column(Boolean, default=False)
     processing_status: Mapped[str] = mapped_column(String(20), default="queued")
     processing_error: Mapped[str | None] = mapped_column(Text)
     thumbnail_path: Mapped[str | None] = mapped_column(String(4096))

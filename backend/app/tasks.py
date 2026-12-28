@@ -79,6 +79,7 @@ from app.source_inventory_cache import (
     get_source_inventory_summary,
     mark_source_inventory_stale,
 )
+from app.synchronization import install_sync_tracking, record_unsupported_tombstone
 from app.processing import (
     VIDEO_EXTENSIONS,
     SUPPORTED_EXTENSIONS,
@@ -170,6 +171,7 @@ celery_app.conf.update(
 control_redis = Redis.from_url(settings.control_redis_url, decode_responses=True)
 broker_redis = Redis.from_url(settings.redis_url, decode_responses=True)
 logger = logging.getLogger(__name__)
+install_sync_tracking()
 _worker_heartbeat_threads: dict[str, threading.Event] = {}
 _local_traversal_lock = threading.Lock()
 _traversal_lock_connections: dict[str, Connection | None] = {}
@@ -2027,6 +2029,9 @@ def _reconcile_unsupported_files(
     ]
     if not stale_ids:
         return
+    for record in records.values():
+        if record.id in stale_ids:
+            record_unsupported_tombstone(db, record)
     db.execute(
         delete(UnsupportedFile).where(
             UnsupportedFile.location == location,
@@ -2523,7 +2528,7 @@ def _finalize_library_scan(scan_id: UUID) -> None:
             db.execute(
                 update(Photo)
                 .where(Photo.id.in_(stale_photos))
-                .values(availability="missing")
+                .values(availability="missing", sync_verification_pending=False)
             )
         records = _unsupported_file_records(db, "library")
         _reconcile_unsupported_files(
@@ -3129,6 +3134,7 @@ def process_library_item(self, item_id: str, scan_id: str) -> None:
                 photo.modified_at = modified_at
                 photo.is_video = is_video
                 photo.availability = "available"
+                photo.sync_verification_pending = False
                 photo.last_seen_scan_id = scan_id
                 if changed:
                     photo.processing_error = None
@@ -3931,6 +3937,7 @@ def process_photo(self, job_id: str) -> None:
         photo.video_frame_count = metadata["video_frame_count"] if is_video else 0
         photo.modified_at = datetime.fromtimestamp(final_stat.st_mtime, timezone.utc)
         photo.availability = "available"
+        photo.sync_verification_pending = False
         fingerprint = db.get(PhotoFingerprint, photo_id)
         if fingerprint is None:
             fingerprint = PhotoFingerprint(

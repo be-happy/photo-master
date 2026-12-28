@@ -12,6 +12,7 @@ from app.db import (
     ensure_scan_pipeline_columns,
     ensure_scan_scope_column,
     ensure_scan_warning_column,
+    ensure_sync_verification_column,
     ensure_visual_fingerprint_columns,
 )
 from app.models import (
@@ -54,9 +55,11 @@ def test_startup_columns_are_added_to_existing_tables() -> None:
     ensure_scan_warning_column(engine)
     ensure_scan_pipeline_columns(engine)
     ensure_scan_scope_column(engine)
+    ensure_sync_verification_column(engine)
 
     photo_columns = {column["name"] for column in inspect(engine).get_columns("photos")}
     assert "processing_error" in photo_columns
+    assert "sync_verification_pending" in photo_columns
     scan_columns = {column["name"] for column in inspect(engine).get_columns("scans")}
     assert "warning" in scan_columns
     assert {

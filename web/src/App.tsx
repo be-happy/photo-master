@@ -36,6 +36,7 @@ type Photo = {
   video_codec: string | null;
   video_frame_count: number;
   availability: "available" | "missing";
+  sync_verification_pending: boolean;
   processing_status: string;
   processing_error: string | null;
   captured_at: string | null;
@@ -211,6 +212,7 @@ type LibrarySourceFile = {
   video_frame_count: number;
   photo_id: string | null;
   availability: string | null;
+  sync_verification_pending: boolean;
   processing_status: string | null;
   processing_error: string | null;
   captured_at: string | null;
@@ -590,6 +592,26 @@ type InboxExactTrashResult = {
 
 type ExclusionSettings = {
   patterns: string[];
+};
+
+type CatalogSyncConflict = {
+  entity_key: string;
+  relative_path: string;
+  entity_type: string;
+  local_sha256: string | null;
+  remote_sha256: string | null;
+};
+
+type CatalogSyncPreview = {
+  id: string;
+  remote_node_id: string;
+  incoming_changes: number;
+  outgoing_changes: number;
+  incoming_photos: number;
+  incoming_fingerprints: number;
+  incoming_unsupported_files: number;
+  incoming_deletions: number;
+  conflicts: CatalogSyncConflict[];
 };
 
 async function api<T>(path: string, options?: RequestInit): Promise<T> {
@@ -1110,6 +1132,15 @@ function App() {
   const [exclusionDraft, setExclusionDraft] = useState("");
   const [exclusionsOpen, setExclusionsOpen] = useState(false);
   const [savingExclusions, setSavingExclusions] = useState(false);
+  const [syncOpen, setSyncOpen] = useState(false);
+  const [syncRemoteUrl, setSyncRemoteUrl] = useState("");
+  const [syncToken, setSyncToken] = useState("");
+  const [syncPreview, setSyncPreview] = useState<CatalogSyncPreview | null>(null);
+  const [syncResolutions, setSyncResolutions] = useState<
+    Record<string, "local" | "remote">
+  >({});
+  const [syncBusy, setSyncBusy] = useState(false);
+  const [syncError, setSyncError] = useState<string | null>(null);
   const unreadNotifications = unreadNotificationCount(notifications);
   const notify = useCallback((
     message: string,
@@ -1450,6 +1481,61 @@ function App() {
       setNotice(error instanceof Error ? error.message : "Could not save scan exclusions.");
     } finally {
       setSavingExclusions(false);
+    }
+  }
+
+  async function previewCatalogSync(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setSyncBusy(true);
+    setSyncError(null);
+    try {
+      const preview = await api<CatalogSyncPreview>("/sync/preview", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${syncToken}` },
+        body: JSON.stringify({ remote_url: syncRemoteUrl }),
+      });
+      setSyncPreview(preview);
+      setSyncResolutions({});
+    } catch (error) {
+      setSyncError(error instanceof Error ? error.message : "Could not preview catalog sync.");
+    } finally {
+      setSyncBusy(false);
+    }
+  }
+
+  async function applyCatalogSync() {
+    if (!syncPreview) return;
+    const unresolved = syncPreview.conflicts.some(
+      (conflict) => !syncResolutions[conflict.entity_key],
+    );
+    if (unresolved) return;
+    if (
+      !window.confirm(
+        `Apply ${syncPreview.incoming_changes.toLocaleString()} incoming and ${syncPreview.outgoing_changes.toLocaleString()} outgoing Library changes?`,
+      )
+    ) {
+      return;
+    }
+    setSyncBusy(true);
+    setSyncError(null);
+    try {
+      const result = await api<{ message: string }>(
+        `/sync/${syncPreview.id}/apply`,
+        {
+          method: "POST",
+          headers: { Authorization: `Bearer ${syncToken}` },
+          body: JSON.stringify({ resolutions: syncResolutions }),
+        },
+      );
+      setSyncPreview(null);
+      setSyncResolutions({});
+      notify(result.message);
+      setSourceReload((current) => current + 1);
+      await refresh(true);
+    } catch (error) {
+      setSyncError(error instanceof Error ? error.message : "Catalog sync failed.");
+    } finally {
+      setSyncBusy(false);
     }
   }
 
@@ -2536,6 +2622,7 @@ function App() {
               className={`button quiet view-tab ${exclusionsOpen ? "active" : ""}`}
               onClick={() => {
                 if (!exclusionsOpen) setExclusionDraft(exclusionPatterns.join("\n"));
+                setSyncOpen(false);
                 setExclusionsOpen(!exclusionsOpen);
               }}
             >
@@ -2543,6 +2630,15 @@ function App() {
               {exclusionPatterns.length ? (
                 <span className="nav-count">{exclusionPatterns.length}</span>
               ) : null}
+            </button>
+            <button
+              className={`button quiet view-tab ${syncOpen ? "active" : ""}`}
+              onClick={() => {
+                setExclusionsOpen(false);
+                setSyncOpen(!syncOpen);
+              }}
+            >
+              Sync
             </button>
           </nav>
           <button
@@ -2745,6 +2841,133 @@ function App() {
               </button>
             </div>
           </form>
+        </section>
+      )}
+
+      {syncOpen && (
+        <section className="sync-panel" aria-label="Synchronize Library catalogs">
+          <div className="sync-description">
+            <h2>Synchronize Library catalogs</h2>
+            <p>
+              Connect to the other installation over HTTPS or a trusted VPN. Enter the
+              same sync token configured in both installations. Sync previews, metadata,
+              fingerprints, unsupported-file inventory, and catalog removals; Inbox,
+              Trash, scans, and worker queues stay local.
+            </p>
+            <p>
+              Sync never copies originals. New catalog entries need a successful local
+              Library scan before their original availability is verified.
+            </p>
+          </div>
+          <form className="sync-form" onSubmit={previewCatalogSync}>
+            <label className="field-label" htmlFor="sync-peer-url">
+              Peer API origin
+            </label>
+            <input
+              id="sync-peer-url"
+              className="text-input"
+              type="url"
+              value={syncRemoteUrl}
+              onChange={(event) => setSyncRemoteUrl(event.target.value)}
+              placeholder="https://photos.example.net"
+              required
+            />
+            <label className="field-label" htmlFor="sync-shared-token">
+              Shared sync token
+            </label>
+            <input
+              id="sync-shared-token"
+              className="text-input"
+              type="password"
+              autoComplete="new-password"
+              value={syncToken}
+              onChange={(event) => setSyncToken(event.target.value)}
+              required
+            />
+            <div className="sync-actions">
+              <span>The token stays in this page and is not saved by the app.</span>
+              <button
+                className="button primary"
+                type="submit"
+                disabled={syncBusy || !syncToken || !syncRemoteUrl}
+              >
+                {syncBusy ? "Checking peer…" : "Preview sync"}
+              </button>
+            </div>
+            {syncError && <p className="sync-error" role="alert">{syncError}</p>}
+          </form>
+          {syncPreview && (
+            <div className="sync-preview">
+              <h3>Review changes before applying</h3>
+              <p>
+                {syncPreview.incoming_changes.toLocaleString()} changes from the peer;
+                {" "}{syncPreview.outgoing_changes.toLocaleString()} changes to send.
+                {" "}{syncPreview.incoming_photos.toLocaleString()} photo records,
+                {" "}{syncPreview.incoming_fingerprints.toLocaleString()} fingerprints,
+                {" "}{syncPreview.incoming_unsupported_files.toLocaleString()} unsupported
+                files, and {syncPreview.incoming_deletions.toLocaleString()} removals are
+                included.
+              </p>
+              {syncPreview.conflicts.length > 0 ? (
+                <div className="sync-conflicts">
+                  <h4>Conflicts need your choice</h4>
+                  {syncPreview.conflicts.map((conflict) => (
+                    <fieldset className="sync-conflict" key={conflict.entity_key}>
+                      <legend>{conflict.relative_path} ({conflict.entity_type})</legend>
+                      <label>
+                        <input
+                          type="radio"
+                          name={`sync-${conflict.entity_key}`}
+                          checked={syncResolutions[conflict.entity_key] === "local"}
+                          onChange={() =>
+                            setSyncResolutions((current) => ({
+                              ...current,
+                              [conflict.entity_key]: "local",
+                            }))
+                          }
+                        />
+                        Keep this installation
+                        {conflict.local_sha256 ? ` (${conflict.local_sha256.slice(0, 12)})` : ""}
+                      </label>
+                      <label>
+                        <input
+                          type="radio"
+                          name={`sync-${conflict.entity_key}`}
+                          checked={syncResolutions[conflict.entity_key] === "remote"}
+                          onChange={() =>
+                            setSyncResolutions((current) => ({
+                              ...current,
+                              [conflict.entity_key]: "remote",
+                            }))
+                          }
+                        />
+                        Use peer version
+                        {conflict.remote_sha256 ? ` (${conflict.remote_sha256.slice(0, 12)})` : ""}
+                      </label>
+                    </fieldset>
+                  ))}
+                </div>
+              ) : (
+                <p>No conflicting edits were found.</p>
+              )}
+              <div className="sync-actions">
+                <span>Applying sync is a separate, confirmed action.</span>
+                <button
+                  className="button primary"
+                  type="button"
+                  disabled={
+                    syncBusy ||
+                    syncPreview.conflicts.some(
+                      (conflict) => !syncResolutions[conflict.entity_key],
+                    )
+                  }
+                  onClick={() => void applyCatalogSync()}
+                >
+                  {syncBusy ? "Applying…" : "Confirm and apply"}
+                </button>
+              </div>
+            </div>
+          )}
         </section>
       )}
 
@@ -3625,8 +3848,15 @@ function App() {
                                 >
                                   <SourceStatusIcon
                                     name="original"
-                                    label={`Original ${file.availability ?? "unknown"}`}
-                                    active={file.availability === "available"}
+                                    label={
+                                      file.sync_verification_pending
+                                        ? "Original needs a local scan to verify"
+                                        : `Original ${file.availability ?? "unknown"}`
+                                    }
+                                    active={
+                                      !file.sync_verification_pending &&
+                                      file.availability === "available"
+                                    }
                                   />
                                   <SourceStatusIcon
                                     name="processing"
@@ -4356,6 +4586,9 @@ function App() {
                     {photo.availability === "missing" && (
                       <span className="missing-badge">Original unavailable</span>
                     )}
+                    {photo.sync_verification_pending && photo.availability !== "missing" && (
+                      <span className="missing-badge">Verify with local scan</span>
+                    )}
                     {photo.processing_status !== "complete" && (
                       <span className="processing-badge">{photo.processing_status}</span>
                     )}
@@ -4365,7 +4598,9 @@ function App() {
                     <span>
                       {photo.captured_at
                         ? new Date(photo.captured_at).toLocaleDateString()
-                        : photo.camera_model ?? photo.availability}
+                        : photo.sync_verification_pending
+                          ? "Verify with local scan"
+                          : photo.camera_model ?? photo.availability}
                     </span>
                     {photo.is_video && (
                       <span>
@@ -4811,7 +5046,8 @@ function App() {
                     : "Location unknown"}
                 </span>
               </div>
-              {selectedPhoto.availability === "available" && (
+              {selectedPhoto.availability === "available" &&
+                !selectedPhoto.sync_verification_pending && (
                 <button
                   className="button primary preview-reprocess"
                   type="button"
@@ -4830,6 +5066,11 @@ function App() {
               )}
               {selectedPhoto.availability === "missing" && (
                 <p className="missing-detail">The original is unavailable; this cached preview remains in the catalog.</p>
+              )}
+              {selectedPhoto.sync_verification_pending && (
+                <p className="missing-detail">
+                  This record came from sync. Run a local Library scan before trusting original availability or reprocessing it.
+                </p>
               )}
             </div>
           </section>
