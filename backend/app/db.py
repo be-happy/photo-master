@@ -42,6 +42,7 @@ def init_db() -> None:
     ensure_inbox_location_metadata_columns(engine)
     ensure_video_storyboard_fingerprint_columns(engine)
     ensure_sync_verification_column(engine)
+    ensure_sync_session_change_columns(engine)
     ensure_visual_bucket_index(engine)
     from app.synchronization import install_sync_tracking
 
@@ -393,3 +394,34 @@ def ensure_sync_verification_column(bind: Engine) -> None:
                     "sync_verification_pending BOOLEAN NOT NULL DEFAULT FALSE"
                 )
             )
+
+
+def ensure_sync_session_change_columns(bind: Engine) -> None:
+    columns = {
+        column["name"] for column in inspect(bind).get_columns("sync_session_changes")
+    }
+    additions = (
+        ("entity_key", "TEXT"),
+        ("entity_key_digest", "VARCHAR(64)"),
+        ("sequence", "BIGINT NOT NULL DEFAULT 0"),
+    )
+    for column_name, column_type in additions:
+        if column_name not in columns:
+            with bind.begin() as connection:
+                connection.execute(
+                    text(
+                        f"ALTER TABLE sync_session_changes ADD COLUMN "
+                        f"{column_name} {column_type}"
+                    )
+                )
+    from app.models import SyncSessionChange
+
+    indexes = {
+        index_definition.name: index_definition
+        for index_definition in SyncSessionChange.__table__.indexes
+    }
+    for index_name in (
+        "ix_sync_session_changes_lookup",
+        "ix_sync_session_changes_sequence",
+    ):
+        indexes[index_name].create(bind, checkfirst=True)

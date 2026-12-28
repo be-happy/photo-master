@@ -1,10 +1,13 @@
 from io import BytesIO
+import json
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 from zipfile import ZIP_STORED, ZipFile
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
@@ -18,9 +21,16 @@ from app.models import (
     SyncChange,
     SyncNode,
     SyncEntityState,
+    SyncSession,
+    SyncSessionChange,
     UnsupportedFile,
 )
-from app.schemas import SyncChangeBatch
+from app.schemas import (
+    SyncApplyRequest,
+    SyncChangeBatch,
+    SyncResolution,
+    SyncResolutionBatch,
+)
 from app import main
 from app import synchronization
 
@@ -176,6 +186,497 @@ def test_seed_catalog_bootstraps_existing_records_once(
             "fingerprint",
             "unsupported",
         }
+
+
+def test_seed_catalog_batch_persists_its_cursor_and_bounds_work(
+    tmp_path: Path, monkeypatch
+) -> None:
+    session_factory = _session_factory(tmp_path, monkeypatch)
+    with session_factory() as db:
+        source = Source(root_path=str(tmp_path))
+        db.add(source)
+        db.flush()
+        db.info["catalog_sync_importing"] = True
+        db.add_all(
+            Photo(
+                source_id=source.id,
+                file_path=str(tmp_path / f"{index}.jpg"),
+                file_name=f"{index}.jpg",
+                file_size=10,
+                availability="available",
+            )
+            for index in range(3)
+        )
+        db.commit()
+        db.info.pop("catalog_sync_importing", None)
+
+        first = synchronization.seed_catalog_batch(db, batch_size=1)
+        assert first == {
+            "complete": False,
+            "phase": "photos",
+            "processed": 1,
+            "total": 3,
+        }
+        assert db.query(SyncChange).count() == 1
+
+        second = synchronization.seed_catalog_batch(db, batch_size=1)
+        third = synchronization.seed_catalog_batch(db, batch_size=1)
+        phase_change = synchronization.seed_catalog_batch(db, batch_size=1)
+        complete = synchronization.seed_catalog_batch(db, batch_size=1)
+
+        assert second["processed"] == 2
+        assert third["processed"] == 3
+        assert phase_change["phase"] == "unsupported"
+        assert complete["complete"] is True
+        assert db.query(SyncChange).count() == 3
+
+
+def test_seed_catalog_batch_caps_photo_and_fingerprint_records_at_500(
+    tmp_path: Path, monkeypatch
+) -> None:
+    session_factory = _session_factory(tmp_path, monkeypatch)
+    with session_factory() as db:
+        source = Source(root_path=str(tmp_path))
+        db.add(source)
+        db.flush()
+        photos = [
+            Photo(
+                source_id=source.id,
+                file_path=str(tmp_path / f"{index}.jpg"),
+                file_name=f"{index}.jpg",
+                file_size=10,
+                availability="available",
+            )
+            for index in range(251)
+        ]
+        db.info["catalog_sync_importing"] = True
+        db.add_all(photos)
+        db.flush()
+        db.add_all(
+            PhotoFingerprint(
+                photo_id=photo.id,
+                file_size=10,
+                modified_ns=30,
+                sha256="b" * 64,
+            )
+            for photo in photos
+        )
+        db.commit()
+        db.info.pop("catalog_sync_importing", None)
+
+        first = synchronization.seed_catalog_batch(db, batch_size=500)
+        assert first["processed"] == 250
+        assert db.query(SyncChange).count() == 500
+
+        second = synchronization.seed_catalog_batch(db, batch_size=500)
+        assert second["processed"] == 251
+        assert db.query(SyncChange).count() == 502
+
+
+def test_remote_sync_json_response_is_size_limited(monkeypatch) -> None:
+    class OversizedResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def read(self, size: int) -> bytes:
+            return b"x" * size
+
+    monkeypatch.setattr(
+        synchronization,
+        "urlopen",
+        lambda *_args, **_kwargs: OversizedResponse(),
+    )
+
+    with pytest.raises(RuntimeError, match="8 MiB limit"):
+        synchronization.remote_request(
+            "https://peer.example",
+            "shared-secret",
+            "/api/sync/changes",
+        )
+
+
+def test_preview_advances_through_bounded_change_pages(
+    tmp_path: Path, monkeypatch
+) -> None:
+    session_factory = _session_factory(tmp_path, monkeypatch)
+    remote_node_id = uuid4()
+    monkeypatch.setattr(main, "SessionLocal", session_factory)
+    monkeypatch.setattr(
+        main,
+        "_remote_sync_identity",
+        lambda *_args: {
+            "node_id": str(remote_node_id),
+            "sequence": 501,
+            "received_sequence": 0,
+        },
+    )
+    requested_limits = []
+
+    def remote_request(_url, _token, path, **_kwargs):
+        if path == "/api/sync/seed":
+            return {
+                "complete": True,
+                "phase": "complete",
+                "processed": 0,
+                "total": 0,
+            }
+        assert path.startswith("/api/sync/changes?")
+        query = parse_qs(urlsplit(path).query)
+        after = int(query["after"][0])
+        limit = int(query["limit"][0])
+        requested_limits.append(limit)
+        return {
+            "node_id": str(remote_node_id),
+            "sequence": 501,
+            "changes": [
+                {
+                    "sequence": sequence,
+                    "origin_node_id": str(remote_node_id),
+                    "origin_sequence": sequence,
+                    "entity_key": f"unsupported:folder/{sequence}.bin",
+                    "entity_type": "unsupported",
+                    "payload": None,
+                    "version": {str(remote_node_id): sequence},
+                    "deleted": True,
+                }
+                for sequence in range(after + 1, min(after + limit, 501) + 1)
+            ],
+        }
+
+    monkeypatch.setattr(main, "remote_request", remote_request)
+    monkeypatch.setattr(main, "init_db", lambda: None)
+    monkeypatch.setattr(main, "migrate_flat_previews", lambda *_args: None)
+    monkeypatch.setattr(main.settings, "sync_token", "shared-secret")
+    headers = {"Authorization": "Bearer shared-secret"}
+
+    with TestClient(main.app) as client:
+        response = client.post(
+            "/api/sync/preview",
+            headers=headers,
+            json={"remote_url": "https://peer.example"},
+        )
+        assert response.status_code == 200
+        assert len(response.content) < 2_000
+        preview = response.json()
+        assert preview["state"] == "seeding"
+        assert "conflicts" not in preview
+        premature_apply = client.post(
+            f"/api/sync/{preview['id']}/apply",
+            headers=headers,
+            json={"confirmed": True},
+        )
+        assert premature_apply.status_code == 409
+
+        for _ in range(12):
+            if preview["state"] == "ready":
+                break
+            response = client.post(
+                f"/api/sync/{preview['id']}/preview-step",
+                headers=headers,
+            )
+            assert response.status_code == 200
+            assert len(response.content) < 2_000
+            preview = response.json()
+
+        assert preview["state"] == "ready"
+        assert preview["incoming_changes"] == 501
+        assert preview["conflicts_count"] == 0
+        conflict_page = client.get(
+            f"/api/sync/{preview['id']}/conflicts",
+            headers=headers,
+        )
+        assert conflict_page.status_code == 200
+        assert conflict_page.json() == {
+            "conflicts": [],
+            "next_cursor": None,
+            "total": 0,
+            "resolved_count": 0,
+        }
+
+    assert requested_limits == [500, 500]
+    with session_factory() as db:
+        assert (
+            db.query(SyncSessionChange)
+            .filter(SyncSessionChange.direction == "incoming")
+            .count()
+            == 501
+        )
+
+
+def test_preview_rejects_malformed_peer_change_pages(
+    tmp_path: Path, monkeypatch
+) -> None:
+    session_factory = _session_factory(tmp_path, monkeypatch)
+    remote_node_id = uuid4()
+    monkeypatch.setattr(main, "SessionLocal", session_factory)
+    monkeypatch.setattr(
+        main,
+        "_remote_sync_identity",
+        lambda *_args: {
+            "node_id": str(remote_node_id),
+            "sequence": 1,
+            "received_sequence": 0,
+        },
+    )
+
+    def remote_request(_url, _token, path, **_kwargs):
+        if path == "/api/sync/seed":
+            return {"complete": True, "phase": "complete", "processed": 0, "total": 0}
+        return {
+            "node_id": str(remote_node_id),
+            "sequence": 1,
+            "changes": [{"sequence": "invalid"}],
+        }
+
+    monkeypatch.setattr(main, "remote_request", remote_request)
+    monkeypatch.setattr(main, "init_db", lambda: None)
+    monkeypatch.setattr(main, "migrate_flat_previews", lambda *_args: None)
+    monkeypatch.setattr(main.settings, "sync_token", "shared-secret")
+    headers = {"Authorization": "Bearer shared-secret"}
+
+    with TestClient(main.app) as client:
+        response = client.post(
+            "/api/sync/preview",
+            headers=headers,
+            json={"remote_url": "https://peer.example"},
+        )
+        assert response.status_code == 200
+        session_id = response.json()["id"]
+        for _ in range(5):
+            response = client.post(
+                f"/api/sync/{session_id}/preview-step",
+                headers=headers,
+            )
+            assert response.status_code == 200
+            if response.json()["state"] == "discovering":
+                break
+        assert response.json()["state"] == "discovering"
+        response = client.post(
+            f"/api/sync/{session_id}/preview-step",
+            headers=headers,
+        )
+
+    assert response.status_code == 502
+    assert response.json()["detail"] == (
+        "Peer returned invalid sync changes: Sync change is missing required fields"
+    )
+
+
+def test_conflict_review_is_paged_and_choices_are_persisted(
+    monkeypatch,
+) -> None:
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine)
+    session_factory = sessionmaker(bind=engine, expire_on_commit=False)
+    monkeypatch.setattr(main, "SessionLocal", session_factory)
+    session_id = uuid4()
+    peer_id = uuid4()
+    with session_factory() as db:
+        db.add(
+            SyncSession(
+                id=session_id,
+                peer_node_id=peer_id,
+                remote_url="https://peer.example",
+                local_sequence=1,
+                remote_sequence=1,
+                remote_received_local_sequence=0,
+                state="ready",
+                summary=json.dumps(
+                    {
+                        "counts": {"conflicts_count": 51},
+                        "progress": {"incoming_start": 0},
+                    }
+                ),
+            )
+        )
+        db.add_all(
+            SyncSessionChange(
+                session_id=session_id,
+                direction="conflict",
+                entity_key=f"photo:folder/{index}.jpg",
+                entity_key_digest=main.entity_key_digest(
+                    f"photo:folder/{index}.jpg"
+                ),
+                sequence=index,
+                payload=json.dumps(
+                    {
+                        "entity_key": f"photo:folder/{index}.jpg",
+                        "relative_path": f"folder/{index}.jpg",
+                        "entity_type": "photo",
+                        "local_sha256": None,
+                        "remote_sha256": None,
+                    }
+                ),
+            )
+            for index in range(51)
+        )
+        db.commit()
+
+    first_page = main.sync_conflict_page(
+        session_id, after=0, limit=50, _token="shared-secret"
+    )
+    assert len(first_page.conflicts) == 50
+    assert first_page.total == 51
+    assert first_page.next_cursor is not None
+    second_page = main.sync_conflict_page(
+        session_id,
+        after=first_page.next_cursor,
+        limit=50,
+        _token="shared-secret",
+    )
+    assert len(second_page.conflicts) == 1
+    assert second_page.next_cursor is None
+
+    saved = main.save_sync_resolutions(
+        session_id,
+        SyncResolutionBatch(
+            resolutions=[
+                SyncResolution(
+                    entity_key=first_page.conflicts[0].entity_key,
+                    resolution="local",
+                ),
+                SyncResolution(
+                    entity_key=first_page.conflicts[1].entity_key,
+                    resolution="remote",
+                ),
+            ]
+        ),
+        _token="shared-secret",
+    )
+    assert saved == {"resolved_count": 2, "conflicts_count": 51}
+    refreshed_page = main.sync_conflict_page(
+        session_id, after=0, limit=50, _token="shared-secret"
+    )
+    assert [item.resolution for item in refreshed_page.conflicts[:2]] == [
+        "local",
+        "remote",
+    ]
+    engine.dispose()
+
+
+def test_sync_apply_resumes_in_bounded_batches(
+    monkeypatch,
+) -> None:
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine)
+    session_factory = sessionmaker(bind=engine, expire_on_commit=False)
+    monkeypatch.setattr(main, "SessionLocal", session_factory)
+    remote_node_id = uuid4()
+    monkeypatch.setattr(
+        main,
+        "_remote_sync_identity",
+        lambda *_args: {
+            "node_id": str(remote_node_id),
+            "sequence": 26,
+            "received_sequence": 0,
+        },
+    )
+    receive_batch_sizes = []
+
+    def remote_request(_url, _token, path, **kwargs):
+        assert path == "/api/sync/receive"
+        body = kwargs["body"]
+        receive_batch_sizes.append(len(body["changes"]))
+        return {"received_sequence": body["through_sequence"]}
+
+    monkeypatch.setattr(main, "remote_request", remote_request)
+    session_id = uuid4()
+    with session_factory() as db:
+        db.add(
+            SyncSession(
+                id=session_id,
+                peer_node_id=remote_node_id,
+                remote_url="https://peer.example",
+                local_sequence=0,
+                remote_sequence=26,
+                remote_received_local_sequence=0,
+                state="ready",
+                summary=json.dumps(
+                    {
+                        "counts": {
+                            "incoming_changes": 26,
+                            "outgoing_changes": 0,
+                            "incoming_photos": 0,
+                            "incoming_fingerprints": 0,
+                            "incoming_unsupported_files": 0,
+                            "incoming_deletions": 26,
+                            "conflicts_count": 0,
+                        },
+                        "progress": {
+                            "incoming_start": 0,
+                            "incoming_apply_cursor": 0,
+                            "assets_apply_cursor": 0,
+                            "outgoing_apply_cursor": 0,
+                        },
+                    }
+                ),
+            )
+        )
+        db.add_all(
+            SyncSessionChange(
+                session_id=session_id,
+                direction="incoming",
+                entity_key=f"unsupported:removed/{index}.bin",
+                entity_key_digest=main.entity_key_digest(
+                    f"unsupported:removed/{index}.bin"
+                ),
+                sequence=index,
+                payload=json.dumps(
+                    {
+                        "sequence": index,
+                        "origin_node_id": str(remote_node_id),
+                        "origin_sequence": index,
+                        "entity_key": f"unsupported:removed/{index}.bin",
+                        "entity_type": "unsupported",
+                        "payload": None,
+                        "version": {str(remote_node_id): index},
+                        "deleted": True,
+                    }
+                ),
+            )
+            for index in range(1, 27)
+        )
+        db.commit()
+
+    with pytest.raises(HTTPException) as error:
+        main.apply_catalog_sync(
+            session_id,
+            SyncApplyRequest(confirmed=False),
+            token="shared-secret",
+        )
+    assert error.value.status_code == 422
+
+    result = main.apply_catalog_sync(
+        session_id,
+        SyncApplyRequest(confirmed=True),
+        token="shared-secret",
+    )
+    assert result["status"] == "applying_incoming"
+    for _ in range(8):
+        if result["status"] == "complete":
+            break
+        result = main.apply_catalog_sync(
+            session_id,
+            SyncApplyRequest(confirmed=True),
+            token="shared-secret",
+        )
+
+    assert result["status"] == "complete"
+    assert receive_batch_sizes == [25, 1]
+    with session_factory() as db:
+        assert db.query(SyncChange).count() == 26
+    engine.dispose()
 
 
 def test_sync_identity_requires_the_shared_token(monkeypatch) -> None:

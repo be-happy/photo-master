@@ -39,6 +39,8 @@ from app.previews import library_preview_path, storyboard_preview_path
 
 _SEED_SETTING = "catalog_sync_seeded_v1"
 _SYNC_TYPES = (Photo, PhotoFingerprint, UnsupportedFile)
+SYNC_JSON_REQUEST_LIMIT = 8 * 1024 * 1024
+SYNC_JSON_RESPONSE_LIMIT = 8 * 1024 * 1024
 
 
 class SyncPathError(ValueError):
@@ -47,6 +49,10 @@ class SyncPathError(ValueError):
 
 def _json(value: Any) -> str:
     return json.dumps(value, separators=(",", ":"), sort_keys=True)
+
+
+def entity_key_digest(entity_key: str) -> str:
+    return hashlib.sha256(entity_key.encode("utf-8")).hexdigest()
 
 
 def _parse_json(value: str) -> Any:
@@ -145,7 +151,7 @@ def _fingerprint_key_and_payload(
         photo = db.scalar(select(Photo).where(Photo.id == fingerprint.photo_id))
     if photo is None:
         raise ValueError(f"Fingerprint {fingerprint.photo_id} has no catalog photo")
-    photo_key, photo_payload = _photo_key_and_payload(db, photo)
+    _, photo_payload = _photo_key_and_payload(db, photo)
     return (
         f"fingerprint:{photo_payload['relative_path']}",
         {
@@ -432,65 +438,111 @@ def _seed_entities(
         )
 
 
-def seed_catalog(db: Session, batch_size: int = 500) -> None:
-    marker = db.get(AppSetting, _SEED_SETTING)
+def seed_catalog_batch(db: Session, batch_size: int = 500) -> dict[str, Any]:
+    if batch_size < 1:
+        raise ValueError("Catalog seed batch size must be positive")
+    marker = db.scalar(
+        select(AppSetting)
+        .where(AppSetting.key == _SEED_SETTING)
+        .with_for_update()
+    )
     if marker is not None and marker.value == "complete":
-        return
-    last_id: UUID | None = None
-    while True:
+        return {"complete": True, "phase": "complete", "processed": 0, "total": 0}
+    if marker is None:
+        progress = {
+            "phase": "photos",
+            "last_id": None,
+            "processed": 0,
+            "total": db.scalar(select(func.count()).select_from(Photo))
+            + db.scalar(
+                select(func.count()).select_from(UnsupportedFile).where(
+                    UnsupportedFile.location == "library"
+                )
+            ),
+        }
+        marker = AppSetting(key=_SEED_SETTING, value=_json(progress))
+        db.add(marker)
+    else:
+        try:
+            progress = json.loads(marker.value)
+        except json.JSONDecodeError as error:
+            raise RuntimeError("Catalog sync seed progress is invalid") from error
+        if not isinstance(progress, dict) or progress.get("phase") not in {
+            "photos",
+            "unsupported",
+        }:
+            raise RuntimeError("Catalog sync seed progress is invalid")
+
+    if progress["phase"] == "photos":
         statement = (
             select(Photo, Source, PhotoFingerprint)
             .join(Source, Source.id == Photo.source_id)
             .outerjoin(PhotoFingerprint, PhotoFingerprint.photo_id == Photo.id)
             .order_by(Photo.id)
-            .limit(batch_size)
+            .limit(max(1, batch_size // 2))
         )
-        if last_id is not None:
-            statement = statement.where(Photo.id > last_id)
+        if progress["last_id"] is not None:
+            statement = statement.where(Photo.id > UUID(progress["last_id"]))
         rows = db.execute(statement).all()
-        if not rows:
-            break
-        entities = []
-        for photo, _source, fingerprint in rows:
-            photo_entity = _entity_for(photo, db)
-            if photo_entity is not None:
-                entities.append(photo_entity)
-            if fingerprint is not None:
-                fingerprint_entity = _entity_for(fingerprint, db)
-                if fingerprint_entity is not None:
-                    entities.append(fingerprint_entity)
-        _seed_entities(db, entities)
-        last_id = rows[-1][0].id
-        db.commit()
-    last_id = None
-    while True:
+        if rows:
+            entities = []
+            for photo, _source, fingerprint in rows:
+                photo_entity = _entity_for(photo, db)
+                if photo_entity is not None:
+                    entities.append(photo_entity)
+                if fingerprint is not None:
+                    fingerprint_entity = _entity_for(fingerprint, db)
+                    if fingerprint_entity is not None:
+                        entities.append(fingerprint_entity)
+            _seed_entities(db, entities)
+            progress["last_id"] = str(rows[-1][0].id)
+            progress["processed"] += len(rows)
+        else:
+            progress["phase"] = "unsupported"
+            progress["last_id"] = None
+    else:
         statement = (
             select(UnsupportedFile)
             .where(UnsupportedFile.location == "library")
             .order_by(UnsupportedFile.id)
             .limit(batch_size)
         )
-        if last_id is not None:
-            statement = statement.where(UnsupportedFile.id > last_id)
+        if progress["last_id"] is not None:
+            statement = statement.where(
+                UnsupportedFile.id > UUID(progress["last_id"])
+            )
         unsupported = db.scalars(statement).all()
-        if not unsupported:
-            break
-        _seed_entities(
-            db,
-            [
-                entity
-                for item in unsupported
-                if (entity := _entity_for(item, db)) is not None
-            ],
-        )
-        last_id = unsupported[-1].id
-        db.commit()
-    marker = db.get(AppSetting, _SEED_SETTING)
-    if marker is None:
-        db.add(AppSetting(key=_SEED_SETTING, value="complete"))
-    else:
+        if unsupported:
+            _seed_entities(
+                db,
+                [
+                    entity
+                    for item in unsupported
+                    if (entity := _entity_for(item, db)) is not None
+                ],
+            )
+            progress["last_id"] = str(unsupported[-1].id)
+            progress["processed"] += len(unsupported)
+        else:
+            progress["phase"] = "complete"
+            progress["last_id"] = None
+
+    if progress["phase"] == "complete":
         marker.value = "complete"
+    else:
+        marker.value = _json(progress)
     db.commit()
+    return {
+        "complete": progress["phase"] == "complete",
+        "phase": progress["phase"],
+        "processed": progress["processed"],
+        "total": progress["total"],
+    }
+
+
+def seed_catalog(db: Session, batch_size: int = 500) -> None:
+    while not seed_catalog_batch(db, batch_size)["complete"]:
+        pass
 
 
 def change_to_dict(change: SyncChange) -> dict[str, Any]:
@@ -532,6 +584,8 @@ def remote_request(
 ) -> Any:
     safe_base_url = validate_remote_url(base_url)
     encoded = _json(body).encode() if body is not None else None
+    if encoded is not None and len(encoded) > SYNC_JSON_REQUEST_LIMIT:
+        raise RuntimeError("Sync request exceeds the 8 MiB limit")
     request = Request(
         f"{safe_base_url}{path}",
         data=encoded,
@@ -544,7 +598,10 @@ def remote_request(
     )
     try:
         with urlopen(request, timeout=timeout) as response:
-            return json.loads(response.read())
+            payload = response.read(SYNC_JSON_RESPONSE_LIMIT + 1)
+            if len(payload) > SYNC_JSON_RESPONSE_LIMIT:
+                raise RuntimeError("Peer sync response exceeds the 8 MiB limit")
+            return json.loads(payload)
     except HTTPError as error:
         details = error.read(2048).decode("utf-8", errors="replace")
         try:
@@ -693,12 +750,17 @@ def apply_preview_archive(
     return written
 
 
-def read_change_page(db: Session, after: int, limit: int) -> list[dict[str, Any]]:
+def read_change_page(
+    db: Session,
+    after: int,
+    limit: int,
+    through: int | None = None,
+) -> list[dict[str, Any]]:
+    statement = select(SyncChange).where(SyncChange.sequence > after)
+    if through is not None:
+        statement = statement.where(SyncChange.sequence <= through)
     changes = db.scalars(
-        select(SyncChange)
-        .where(SyncChange.sequence > after)
-        .order_by(SyncChange.sequence)
-        .limit(limit)
+        statement.order_by(SyncChange.sequence).limit(limit)
     ).all()
     return [change_to_dict(change) for change in changes]
 
@@ -718,7 +780,7 @@ def fetch_remote_changes(
     *,
     after: int,
     through: int,
-    batch_size: int = 1000,
+    batch_size: int = 500,
 ) -> list[dict[str, Any]]:
     changes: list[dict[str, Any]] = []
     cursor = after
@@ -775,6 +837,8 @@ def current_change(db: Session, entity_key: str) -> dict[str, Any] | None:
 
 
 def change_from_dict(value: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise ValueError("Sync change must be an object")
     required = {
         "sequence",
         "origin_node_id",
@@ -787,17 +851,37 @@ def change_from_dict(value: dict[str, Any]) -> dict[str, Any]:
     }
     if not required <= value.keys():
         raise ValueError("Sync change is missing required fields")
-    if value["entity_type"] not in {"photo", "fingerprint", "unsupported"}:
+    if not isinstance(value["entity_type"], str) or value["entity_type"] not in {
+        "photo",
+        "fingerprint",
+        "unsupported",
+    }:
         raise ValueError("Unsupported sync entity type")
     if not isinstance(value["version"], dict) or not all(
-        isinstance(key, str) and isinstance(counter, int) and counter >= 0
+        isinstance(key, str)
+        and isinstance(counter, int)
+        and not isinstance(counter, bool)
+        and counter >= 0
         for key, counter in value["version"].items()
     ):
         raise ValueError("Invalid sync version vector")
-    UUID(value["origin_node_id"])
-    if not isinstance(value["sequence"], int) or value["sequence"] < 1:
+    if not isinstance(value["origin_node_id"], str):
+        raise ValueError("Invalid origin node ID")
+    try:
+        UUID(value["origin_node_id"])
+    except (AttributeError, TypeError, ValueError) as error:
+        raise ValueError("Invalid origin node ID") from error
+    if (
+        not isinstance(value["sequence"], int)
+        or isinstance(value["sequence"], bool)
+        or value["sequence"] < 1
+    ):
         raise ValueError("Invalid sync sequence")
-    if not isinstance(value["origin_sequence"], int) or value["origin_sequence"] < 1:
+    if (
+        not isinstance(value["origin_sequence"], int)
+        or isinstance(value["origin_sequence"], bool)
+        or value["origin_sequence"] < 1
+    ):
         raise ValueError("Invalid origin sequence")
     if not isinstance(value["deleted"], bool):
         raise ValueError("Invalid tombstone flag")

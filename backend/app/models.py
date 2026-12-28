@@ -122,11 +122,28 @@ class SyncSession(Base):
 
 class SyncSessionChange(Base):
     __tablename__ = "sync_session_changes"
-    __table_args__ = (Index("ix_sync_session_changes_session", "session_id"),)
+    __table_args__ = (
+        Index("ix_sync_session_changes_session", "session_id"),
+        Index(
+            "ix_sync_session_changes_lookup",
+            "session_id",
+            "direction",
+            "entity_key_digest",
+        ),
+        Index(
+            "ix_sync_session_changes_sequence",
+            "session_id",
+            "direction",
+            "sequence",
+        ),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     session_id: Mapped[UUID] = mapped_column(ForeignKey("sync_sessions.id", ondelete="CASCADE"))
     direction: Mapped[str] = mapped_column(String(12), default="incoming")
+    entity_key: Mapped[str | None] = mapped_column(Text)
+    entity_key_digest: Mapped[str | None] = mapped_column(String(64))
+    sequence: Mapped[int] = mapped_column(BigInteger, default=0)
     payload: Mapped[str] = mapped_column(Text)
 
 

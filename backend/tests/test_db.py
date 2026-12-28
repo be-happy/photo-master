@@ -12,6 +12,7 @@ from app.db import (
     ensure_scan_pipeline_columns,
     ensure_scan_scope_column,
     ensure_scan_warning_column,
+    ensure_sync_session_change_columns,
     ensure_sync_verification_column,
     ensure_visual_fingerprint_columns,
 )
@@ -48,6 +49,13 @@ def test_startup_columns_are_added_to_existing_tables() -> None:
         connection.execute(
             text("CREATE TABLE inbox_matches (inbox_item_id VARCHAR(36), photo_id VARCHAR(36))")
         )
+        connection.execute(
+            text(
+                "CREATE TABLE sync_session_changes "
+                "(id INTEGER PRIMARY KEY, session_id VARCHAR(36), "
+                "direction VARCHAR(12), payload TEXT)"
+            )
+        )
 
     ensure_photo_processing_error_column(engine)
     ensure_visual_fingerprint_columns(engine)
@@ -56,6 +64,7 @@ def test_startup_columns_are_added_to_existing_tables() -> None:
     ensure_scan_pipeline_columns(engine)
     ensure_scan_scope_column(engine)
     ensure_sync_verification_column(engine)
+    ensure_sync_session_change_columns(engine)
 
     photo_columns = {column["name"] for column in inspect(engine).get_columns("photos")}
     assert "processing_error" in photo_columns
@@ -91,6 +100,18 @@ def test_startup_columns_are_added_to_existing_tables() -> None:
         column["name"] for column in inspect(engine).get_columns("inbox_matches")
     }
     assert "distance" in match_columns
+    sync_change_columns = {
+        column["name"]
+        for column in inspect(engine).get_columns("sync_session_changes")
+    }
+    assert {"entity_key", "entity_key_digest", "sequence"} <= sync_change_columns
+    sync_change_indexes = {
+        index["name"] for index in inspect(engine).get_indexes("sync_session_changes")
+    }
+    assert {
+        "ix_sync_session_changes_lookup",
+        "ix_sync_session_changes_sequence",
+    } <= sync_change_indexes
     action_columns = {
         column["name"] for column in inspect(engine).get_columns("inbox_file_actions")
     }

@@ -26,6 +26,7 @@ import {
   type NotificationKind,
 } from "./notifications";
 import { generateSyncToken } from "./syncToken";
+import { readSyncPeerOrigin, writeSyncPeerOrigin } from "./syncPreferences";
 
 type Photo = {
   id: string;
@@ -601,18 +602,38 @@ type CatalogSyncConflict = {
   entity_type: string;
   local_sha256: string | null;
   remote_sha256: string | null;
+  resolution: "local" | "remote" | null;
 };
 
 type CatalogSyncPreview = {
   id: string;
   remote_node_id: string;
+  state: string;
+  phase: string;
+  processed: number;
+  total: number;
   incoming_changes: number;
   outgoing_changes: number;
   incoming_photos: number;
   incoming_fingerprints: number;
   incoming_unsupported_files: number;
   incoming_deletions: number;
+  conflicts_count: number;
+};
+
+type CatalogSyncConflictPage = {
   conflicts: CatalogSyncConflict[];
+  next_cursor: number | null;
+  total: number;
+  resolved_count: number;
+};
+
+type CatalogSyncApplyProgress = {
+  status: string;
+  phase: string;
+  processed: number;
+  total: number;
+  message: string;
 };
 
 async function api<T>(path: string, options?: RequestInit): Promise<T> {
@@ -1139,6 +1160,9 @@ function App() {
   const [syncToken, setSyncToken] = useState("");
   const [syncTokenCopied, setSyncTokenCopied] = useState(false);
   const [syncPreview, setSyncPreview] = useState<CatalogSyncPreview | null>(null);
+  const [syncConflictPage, setSyncConflictPage] =
+    useState<CatalogSyncConflictPage | null>(null);
+  const [syncConflictCursors, setSyncConflictCursors] = useState<number[]>([0]);
   const [syncResolutions, setSyncResolutions] = useState<
     Record<string, "local" | "remote">
   >({});
@@ -1360,6 +1384,18 @@ function App() {
   }, []);
 
   useEffect(() => {
+    try {
+      setSyncRemoteUrl(readSyncPeerOrigin(window.localStorage));
+    } catch (error) {
+      setSyncError(
+        error instanceof Error
+          ? `Could not restore the peer API origin: ${error.message}`
+          : "Could not restore the peer API origin.",
+      );
+    }
+  }, []);
+
+  useEffect(() => {
     if (activeView !== "report" && activeView !== "preview-issues") return;
     let cancelled = false;
     async function loadReport() {
@@ -1507,20 +1543,73 @@ function App() {
     }
   }
 
+  function updateSyncPeerOrigin(value: string) {
+    setSyncRemoteUrl(value);
+    setSyncError(null);
+    try {
+      writeSyncPeerOrigin(value, window.localStorage);
+    } catch (error) {
+      setSyncError(
+        error instanceof Error
+          ? `Could not remember the peer API origin: ${error.message}`
+          : "Could not remember the peer API origin.",
+      );
+    }
+  }
+
+  async function loadSyncConflictPage(
+    sessionId: string,
+    after: number,
+    token: string,
+  ) {
+    const page = await api<CatalogSyncConflictPage>(
+      `/sync/${sessionId}/conflicts?after=${after}&limit=50`,
+      { headers: { Authorization: `Bearer ${token}` } },
+    );
+    setSyncConflictPage(page);
+    setSyncResolutions(
+      Object.fromEntries(
+        page.conflicts.flatMap((conflict) =>
+          conflict.resolution
+            ? [[conflict.entity_key, conflict.resolution] as const]
+            : [],
+        ),
+      ),
+    );
+  }
+
   async function previewCatalogSync(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setSyncBusy(true);
     setSyncError(null);
     try {
-      const preview = await api<CatalogSyncPreview>("/sync/preview", {
+      let preview = await api<CatalogSyncPreview>("/sync/preview", {
         method: "POST",
         headers: { Authorization: `Bearer ${syncToken}` },
         body: JSON.stringify({ remote_url: syncRemoteUrl }),
       });
       setSyncPreview(preview);
+      setSyncConflictPage(null);
+      setSyncConflictCursors([0]);
       setSyncResolutions({});
+      while (["seeding", "discovering", "conflicts"].includes(preview.state)) {
+        await new Promise((resolve) => window.setTimeout(resolve, 0));
+        preview = await api<CatalogSyncPreview>(
+          `/sync/${preview.id}/preview-step`,
+          {
+            method: "POST",
+            headers: { Authorization: `Bearer ${syncToken}` },
+          },
+        );
+        setSyncPreview(preview);
+      }
+      if (preview.state === "ready") {
+        await loadSyncConflictPage(preview.id, 0, syncToken);
+      }
     } catch (error) {
-      setSyncError(error instanceof Error ? error.message : "Could not preview catalog sync.");
+      setSyncError(
+        error instanceof Error ? error.message : "Could not preview catalog sync.",
+      );
     } finally {
       setSyncBusy(false);
     }
@@ -1555,13 +1644,18 @@ function App() {
 
   async function applyCatalogSync() {
     if (!syncPreview) return;
-    const unresolved = syncPreview.conflicts.some(
-      (conflict) => !syncResolutions[conflict.entity_key],
-    );
-    if (unresolved) return;
+    const alreadyApplying = syncPreview.state.startsWith("applying_");
+    if (
+      !alreadyApplying &&
+      syncConflictPage?.resolved_count !== syncPreview.conflicts_count
+    ) {
+      return;
+    }
     if (
       !window.confirm(
-        `Apply ${syncPreview.incoming_changes.toLocaleString()} incoming and ${syncPreview.outgoing_changes.toLocaleString()} outgoing Library changes?`,
+        alreadyApplying
+          ? "Resume the confirmed catalog sync?"
+          : `Apply ${syncPreview.incoming_changes.toLocaleString()} incoming and ${syncPreview.outgoing_changes.toLocaleString()} outgoing Library changes?`,
       )
     ) {
       return;
@@ -1569,21 +1663,114 @@ function App() {
     setSyncBusy(true);
     setSyncError(null);
     try {
-      const result = await api<{ message: string }>(
+      let result = await api<CatalogSyncApplyProgress>(
         `/sync/${syncPreview.id}/apply`,
         {
           method: "POST",
           headers: { Authorization: `Bearer ${syncToken}` },
-          body: JSON.stringify({ resolutions: syncResolutions }),
+          body: JSON.stringify({ confirmed: true }),
         },
       );
+      while (result.status !== "complete") {
+        setSyncPreview((current) =>
+          current
+            ? {
+                ...current,
+                state: result.status,
+                phase: result.phase,
+                processed: result.processed,
+                total: result.total,
+              }
+            : current,
+        );
+        await new Promise((resolve) => window.setTimeout(resolve, 0));
+        result = await api<CatalogSyncApplyProgress>(
+          `/sync/${syncPreview.id}/apply`,
+          {
+            method: "POST",
+            headers: { Authorization: `Bearer ${syncToken}` },
+            body: JSON.stringify({ confirmed: true }),
+          },
+        );
+      }
       setSyncPreview(null);
+      setSyncConflictPage(null);
       setSyncResolutions({});
       notify(result.message);
       setSourceReload((current) => current + 1);
       await refresh(true);
     } catch (error) {
       setSyncError(error instanceof Error ? error.message : "Catalog sync failed.");
+    } finally {
+      setSyncBusy(false);
+    }
+  }
+
+  async function saveSyncConflictChoices() {
+    if (!syncPreview || !syncConflictPage) return;
+    const resolutions = syncConflictPage.conflicts.flatMap((conflict) => {
+      const resolution = syncResolutions[conflict.entity_key];
+      return resolution ? [{ entity_key: conflict.entity_key, resolution }] : [];
+    });
+    if (resolutions.length !== syncConflictPage.conflicts.length) return;
+    setSyncBusy(true);
+    setSyncError(null);
+    try {
+      const result = await api<{ resolved_count: number; conflicts_count: number }>(
+        `/sync/${syncPreview.id}/resolutions`,
+        {
+          method: "PUT",
+          headers: { Authorization: `Bearer ${syncToken}` },
+          body: JSON.stringify({ resolutions }),
+        },
+      );
+      setSyncConflictPage((current) =>
+        current
+          ? {
+              ...current,
+              conflicts: current.conflicts.map((conflict) => ({
+                ...conflict,
+                resolution: syncResolutions[conflict.entity_key] ?? null,
+              })),
+              resolved_count: result.resolved_count,
+            }
+          : current,
+      );
+    } catch (error) {
+      setSyncError(
+        error instanceof Error ? error.message : "Could not save conflict choices.",
+      );
+    } finally {
+      setSyncBusy(false);
+    }
+  }
+
+  async function moveSyncConflictPage(direction: "previous" | "next") {
+    if (!syncPreview || !syncConflictPage) return;
+    if (
+      syncConflictPage.conflicts.some(
+        (conflict) => conflict.resolution !== syncResolutions[conflict.entity_key],
+      )
+    ) {
+      return;
+    }
+    const cursors =
+      direction === "next"
+        ? syncConflictPage.next_cursor === null
+          ? syncConflictCursors
+          : [...syncConflictCursors, syncConflictPage.next_cursor]
+        : syncConflictCursors.slice(0, -1);
+    if (cursors.length === syncConflictCursors.length) return;
+    const after = cursors[cursors.length - 1] ?? 0;
+    setSyncBusy(true);
+    setSyncError(null);
+    try {
+      await loadSyncConflictPage(syncPreview.id, after, syncToken);
+      setSyncConflictCursors(cursors);
+    } catch (error) {
+      setSyncError(
+        error instanceof Error ? error.message : "Could not load conflict page.",
+      );
     } finally {
       setSyncBusy(false);
     }
@@ -2982,7 +3169,7 @@ function App() {
               className="text-input"
               type="url"
               value={syncRemoteUrl}
-              onChange={(event) => setSyncRemoteUrl(event.target.value)}
+              onChange={(event) => updateSyncPeerOrigin(event.target.value)}
               placeholder="https://photos.example.net"
               required
             />
@@ -3020,20 +3207,34 @@ function App() {
               required
             />
             <div className="sync-actions">
-              <span>The token stays in this page and is not saved by the app.</span>
+              <span>
+                Peer origin is remembered in this browser. The token stays in page memory
+                and is not saved.
+              </span>
               <button
                 className="button primary"
                 type="submit"
                 disabled={syncBusy || !syncToken || !syncRemoteUrl}
               >
-                {syncBusy ? "Checking peer…" : "Preview sync"}
+                {syncBusy
+                  ? "Processing batches…"
+                  : syncPreview &&
+                      ["seeding", "discovering", "conflicts"].includes(syncPreview.state)
+                    ? "Resume preview"
+                    : "Preview sync"}
               </button>
             </div>
             {syncError && <p className="sync-error" role="alert">{syncError}</p>}
           </form>
           {syncPreview && (
             <div className="sync-preview">
-              <h3>Review changes before applying</h3>
+              <h3>
+                {syncPreview.state === "ready"
+                  ? "Review changes before applying"
+                  : syncPreview.state.startsWith("applying_")
+                    ? "Applying catalog sync"
+                    : "Preparing catalog sync"}
+              </h3>
               <p>
                 {syncPreview.incoming_changes.toLocaleString()} changes from the peer;
                 {" "}{syncPreview.outgoing_changes.toLocaleString()} changes to send.
@@ -3043,10 +3244,21 @@ function App() {
                 files, and {syncPreview.incoming_deletions.toLocaleString()} removals are
                 included.
               </p>
-              {syncPreview.conflicts.length > 0 ? (
+              {syncPreview.state !== "ready" && (
+                <p role="status" aria-live="polite">
+                  {syncPreview.state.startsWith("applying_")
+                    ? `Applying ${syncPreview.phase} in batches (${syncPreview.processed.toLocaleString()} of ${syncPreview.total.toLocaleString()}).`
+                    : `Preview ${syncPreview.phase} in batches (${syncPreview.processed.toLocaleString()} of ${syncPreview.total.toLocaleString()}).`}
+                  {" "}You can leave this page and resume by previewing the same peer again.
+                </p>
+              )}
+              {syncPreview.state === "ready" && syncPreview.conflicts_count > 0 ? (
                 <div className="sync-conflicts">
-                  <h4>Conflicts need your choice</h4>
-                  {syncPreview.conflicts.map((conflict) => (
+                  <h4>
+                    Conflicts need your choice ({syncConflictPage?.resolved_count ?? 0}
+                    {" "}of {syncPreview.conflicts_count.toLocaleString()} saved)
+                  </h4>
+                  {syncConflictPage?.conflicts.map((conflict) => (
                     <fieldset className="sync-conflict" key={conflict.entity_key}>
                       <legend>{conflict.relative_path} ({conflict.entity_type})</legend>
                       <label>
@@ -3081,26 +3293,99 @@ function App() {
                       </label>
                     </fieldset>
                   ))}
+                  {syncConflictPage && (
+                    <div className="sync-actions">
+                      <button
+                        className="button quiet"
+                        type="button"
+                        disabled={
+                          syncBusy ||
+                          syncConflictPage.conflicts.length === 0 ||
+                          syncConflictPage.conflicts.some(
+                            (conflict) => !syncResolutions[conflict.entity_key],
+                          ) ||
+                          syncConflictPage.conflicts.every(
+                            (conflict) =>
+                              conflict.resolution ===
+                              syncResolutions[conflict.entity_key],
+                          )
+                        }
+                        onClick={() => void saveSyncConflictChoices()}
+                      >
+                        Save choices
+                      </button>
+                      <span>
+                        Conflict page {syncConflictCursors.length} of{" "}
+                        {Math.max(
+                          1,
+                          Math.ceil(syncPreview.conflicts_count / 50),
+                        )}
+                      </span>
+                      <button
+                        className="button quiet"
+                        type="button"
+                        disabled={
+                          syncBusy ||
+                          syncConflictCursors.length <= 1 ||
+                          syncConflictPage.conflicts.some(
+                            (conflict) =>
+                              conflict.resolution !==
+                              syncResolutions[conflict.entity_key],
+                          )
+                        }
+                        onClick={() => void moveSyncConflictPage("previous")}
+                      >
+                        Previous
+                      </button>
+                      <button
+                        className="button quiet"
+                        type="button"
+                        disabled={
+                          syncBusy ||
+                          syncConflictPage.next_cursor === null ||
+                          syncConflictPage.conflicts.some(
+                            (conflict) =>
+                              conflict.resolution !==
+                              syncResolutions[conflict.entity_key],
+                          )
+                        }
+                        onClick={() => void moveSyncConflictPage("next")}
+                      >
+                        Next
+                      </button>
+                    </div>
+                  )}
                 </div>
-              ) : (
+              ) : syncPreview.state === "ready" ? (
                 <p>No conflicting edits were found.</p>
+              ) : null}
+              {(syncPreview.state === "ready" ||
+                syncPreview.state.startsWith("applying_")) && (
+                <div className="sync-actions">
+                  <span>
+                    {syncPreview.state === "ready"
+                      ? "Applying sync is a separate, confirmed action."
+                      : "The confirmed sync can be resumed in bounded batches."}
+                  </span>
+                  <button
+                    className="button primary"
+                    type="button"
+                    disabled={
+                      syncBusy ||
+                      (syncPreview.state === "ready" &&
+                        syncConflictPage?.resolved_count !==
+                          syncPreview.conflicts_count)
+                    }
+                    onClick={() => void applyCatalogSync()}
+                  >
+                    {syncBusy
+                      ? "Applying batches…"
+                      : syncPreview.state === "ready"
+                        ? "Confirm and apply"
+                        : "Confirm and resume apply"}
+                  </button>
+                </div>
               )}
-              <div className="sync-actions">
-                <span>Applying sync is a separate, confirmed action.</span>
-                <button
-                  className="button primary"
-                  type="button"
-                  disabled={
-                    syncBusy ||
-                    syncPreview.conflicts.some(
-                      (conflict) => !syncResolutions[conflict.entity_key],
-                    )
-                  }
-                  onClick={() => void applyCatalogSync()}
-                >
-                  {syncBusy ? "Applying…" : "Confirm and apply"}
-                </button>
-              </div>
             </div>
           )}
         </section>

@@ -1,8 +1,9 @@
+import json
 from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.exclusions import normalize_exclusion_patterns
 
@@ -47,26 +48,61 @@ class SyncConflict(BaseModel):
     remote_sha256: str | None = None
 
 
-class SyncPreviewResult(BaseModel):
+class SyncPreviewProgress(BaseModel):
     id: UUID
     remote_node_id: UUID
+    state: str
+    phase: str
+    processed: int
+    total: int
     incoming_changes: int
     outgoing_changes: int
     incoming_photos: int
     incoming_fingerprints: int
     incoming_unsupported_files: int
     incoming_deletions: int
-    conflicts: list[SyncConflict]
+    conflicts_count: int
+
+
+class SyncConflictEntry(SyncConflict):
+    resolution: Literal["local", "remote"] | None = None
+
+
+class SyncConflictPage(BaseModel):
+    conflicts: list[SyncConflictEntry]
+    next_cursor: int | None
+    total: int
+    resolved_count: int
+
+
+class SyncResolution(BaseModel):
+    entity_key: str = Field(max_length=8192)
+    resolution: Literal["local", "remote"]
+
+
+class SyncResolutionBatch(BaseModel):
+    resolutions: list[SyncResolution] = Field(max_length=50)
 
 
 class SyncApplyRequest(BaseModel):
-    resolutions: dict[str, Literal["local", "remote"]] = Field(default_factory=dict)
+    confirmed: bool
 
 
 class SyncChangeBatch(BaseModel):
     sender_node_id: UUID
     through_sequence: int = Field(ge=0)
-    changes: list[dict[str, object]] = Field(max_length=1000)
+    changes: list[dict[str, object]] = Field(max_length=500)
+
+    @model_validator(mode="after")
+    def limit_sync_batch_size(self) -> "SyncChangeBatch":
+        total_size = len(
+            json.dumps(self.model_dump(mode="json"), separators=(",", ":")).encode(
+                "utf-8"
+            )
+        )
+        if total_size > 8 * 1024 * 1024:
+            raise ValueError("Sync batch exceeds the 8 MiB request limit")
+        return self
 
 
 class SyncPreviewArchiveRequest(BaseModel):
