@@ -59,6 +59,24 @@ def _parse_json(value: str) -> Any:
     return json.loads(value)
 
 
+def _normalize_photo_payload(payload: dict[str, Any] | None) -> dict[str, Any] | None:
+    if payload is None:
+        return None
+    captured_at = payload.get("captured_at")
+    if not isinstance(captured_at, str):
+        return payload
+    try:
+        parsed = datetime.fromisoformat(captured_at)
+    except ValueError:
+        return payload
+    if parsed.utcoffset() is None:
+        return payload
+    # EXIF capture dates are wall-clock values; Photo.captured_at is timezone-naive.
+    normalized = dict(payload)
+    normalized["captured_at"] = parsed.replace(tzinfo=None).isoformat()
+    return normalized
+
+
 def _node(db: Session) -> SyncNode:
     node = db.get(SyncNode, 1)
     if node is None:
@@ -216,6 +234,8 @@ def record_change(
     state_known: bool = False,
 ) -> SyncChange | None:
     state = known_state if state_known else db.get(SyncEntityState, entity_key)
+    if not deleted and entity_type == "photo":
+        payload = _normalize_photo_payload(payload)
     encoded_payload = None if deleted else _json(payload or {})
     if version is None:
         if state is not None and state.payload == encoded_payload and state.deleted == deleted:
@@ -546,13 +566,16 @@ def seed_catalog(db: Session, batch_size: int = 500) -> None:
 
 
 def change_to_dict(change: SyncChange) -> dict[str, Any]:
+    payload = _parse_json(change.payload) if change.payload else None
+    if change.entity_type == "photo":
+        payload = _normalize_photo_payload(payload)
     return {
         "sequence": change.sequence,
         "origin_node_id": str(change.origin_node_id),
         "origin_sequence": change.origin_sequence,
         "entity_key": change.entity_key,
         "entity_type": change.entity_type,
-        "payload": _parse_json(change.payload) if change.payload else None,
+        "payload": payload,
         "version": _parse_json(change.version),
         "deleted": change.deleted,
     }
@@ -822,6 +845,8 @@ def fetch_remote_changes(
 def content_digest(change: dict[str, Any]) -> str:
     payload = change.get("payload")
     if payload:
+        if change["entity_type"] == "photo":
+            payload = _normalize_photo_payload(payload)
         ignored_fields = {
             "photo": {"photo_id", "modified_at"},
             "fingerprint": {"modified_ns"},

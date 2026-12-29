@@ -1202,6 +1202,58 @@ def test_identical_bootstrapped_records_do_not_show_conflicts() -> None:
     assert conflict.relative_path == "photo.jpg"
 
 
+def test_photo_capture_timezone_marker_is_normalized_for_sync(
+    tmp_path: Path, monkeypatch
+) -> None:
+    session_factory = _session_factory(tmp_path, monkeypatch)
+    local_node_id = uuid4()
+    peer_node_id = uuid4()
+    local = {
+        "entity_key": "photo:photo.jpg",
+        "entity_type": "photo",
+        "payload": {
+            "photo_id": str(uuid4()),
+            "modified_at": "2025-01-01T00:00:00",
+            "relative_path": "photo.jpg",
+            "captured_at": "2020-05-04T12:30:00+00:00",
+        },
+        "version": {str(local_node_id): 1},
+        "deleted": False,
+    }
+    remote = {
+        **local,
+        "payload": {
+            **local["payload"],
+            "photo_id": str(uuid4()),
+            "captured_at": "2020-05-04T12:30:00",
+        },
+        "version": {str(peer_node_id): 1},
+    }
+
+    assert main._sync_conflict("photo:photo.jpg", local, remote) is None
+
+    remote["payload"]["captured_at"] = "2020-05-04T12:31:00"
+    assert main._sync_conflict("photo:photo.jpg", local, remote) is not None
+
+    with session_factory() as db:
+        change = synchronization.record_change(
+            db,
+            entity_type="photo",
+            entity_key=local["entity_key"],
+            payload=local["payload"],
+            version=local["version"],
+            origin_node_id=local_node_id,
+            origin_sequence=1,
+        )
+        db.commit()
+        stored = db.get(SyncEntityState, local["entity_key"])
+        assert stored is not None
+        assert json.loads(stored.payload)["captured_at"] == "2020-05-04T12:30:00"
+        assert change is not None
+        serialized = synchronization.change_to_dict(change)
+        assert serialized["payload"]["captured_at"] == "2020-05-04T12:30:00"
+
+
 def test_identical_file_fingerprints_ignore_filesystem_timestamp_conflicts() -> None:
     local = {
         "entity_key": "fingerprint:photo.jpg",
