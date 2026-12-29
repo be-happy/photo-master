@@ -805,8 +805,16 @@ def fetch_remote_changes(
 
 def content_digest(change: dict[str, Any]) -> str:
     payload = change.get("payload")
-    if change["entity_type"] == "photo" and payload:
-        payload = {key: value for key, value in payload.items() if key != "photo_id"}
+    if payload:
+        ignored_fields = {
+            "photo": {"photo_id", "modified_at"},
+            "fingerprint": {"modified_ns"},
+        }.get(change["entity_type"], set())
+        payload = {
+            key: value
+            for key, value in payload.items()
+            if key not in ignored_fields
+        }
     return hashlib.sha256(_json(payload).encode()).hexdigest()
 
 

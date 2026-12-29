@@ -1050,6 +1050,7 @@ def _sync_conflict(
 _SYNC_PREVIEW_BATCH_SIZE = 500
 _SYNC_CONFLICT_PAGE_SIZE = 50
 _SYNC_APPLY_BATCH_SIZE = 25
+_SYNC_CONFLICT_POLICY_VERSION = 2
 _SYNC_ADVANCE_STEPS_PER_REQUEST = 5
 _SYNC_ADVANCE_TIME_BUDGET_SECONDS = 2
 _SYNC_SESSION_RETENTION = timedelta(days=30)
@@ -1495,9 +1496,27 @@ def preview_catalog_sync(
         ).all()
         local_peer = db.get(SyncPeerState, remote_node_id)
         for existing in active_sessions:
-            if existing.state.startswith("applying_") or existing.state == "seeding":
+            if existing.state.startswith("applying_"):
                 return _sync_preview_response(existing)
-            progress = _sync_session_data(existing)["progress"]
+            existing_data = _sync_session_data(existing)
+            if existing.state in {"seeding", "discovering"} and (
+                existing_data.get("conflict_policy_version")
+                != _SYNC_CONFLICT_POLICY_VERSION
+            ):
+                existing_data["conflict_policy_version"] = (
+                    _SYNC_CONFLICT_POLICY_VERSION
+                )
+                _save_sync_session_data(existing, existing_data)
+                db.commit()
+            if existing.state in {"conflicts", "ready"} and (
+                existing_data.get("conflict_policy_version")
+                != _SYNC_CONFLICT_POLICY_VERSION
+            ):
+                existing.state = "stale"
+                continue
+            if existing.state == "seeding":
+                return _sync_preview_response(existing)
+            progress = existing_data["progress"]
             if (
                 local_sequence != existing.local_sequence
                 or int(remote_identity["sequence"]) != existing.remote_sequence
@@ -1523,6 +1542,7 @@ def preview_catalog_sync(
                 "incoming_deletions": 0,
                 "conflicts_count": 0,
             },
+            "conflict_policy_version": _SYNC_CONFLICT_POLICY_VERSION,
             "progress": {
                 "local_seed": {"processed": 0, "total": 0},
                 "remote_seed": {"processed": 0, "total": 0},

@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
-from uuid import uuid4
+from uuid import UUID, uuid4
 from zipfile import ZIP_STORED, ZipFile
 
 import pytest
@@ -407,6 +407,62 @@ def test_preview_advances_through_bounded_change_pages(
             .filter(SyncSessionChange.direction == "incoming")
             .count()
             == 1501
+        )
+
+
+def test_preview_restarts_when_conflict_policy_changes(
+    tmp_path: Path, monkeypatch
+) -> None:
+    session_factory = _session_factory(tmp_path, monkeypatch)
+    remote_node_id = uuid4()
+    monkeypatch.setattr(main, "SessionLocal", session_factory)
+    monkeypatch.setattr(
+        main,
+        "_remote_sync_identity",
+        lambda *_args: {
+            "node_id": str(remote_node_id),
+            "sequence": 10,
+            "received_sequence": 0,
+        },
+    )
+    monkeypatch.setattr(main, "init_db", lambda: None)
+    monkeypatch.setattr(main, "migrate_flat_previews", lambda *_args: None)
+    monkeypatch.setattr(main.settings, "api_role", "sync")
+    monkeypatch.setattr(main.settings, "sync_token", "shared-secret")
+
+    with session_factory() as db:
+        _, local_sequence = synchronization.node_identity(db)
+        old_session = SyncSession(
+            id=uuid4(),
+            peer_node_id=remote_node_id,
+            remote_url="https://peer.example",
+            local_sequence=local_sequence,
+            remote_sequence=10,
+            remote_received_local_sequence=0,
+            state="ready",
+            summary=json.dumps({"counts": {}, "progress": {"incoming_start": 0}}),
+        )
+        db.add(old_session)
+        db.commit()
+        old_session_id = old_session.id
+
+    with TestClient(main.app) as client:
+        response = client.post(
+            "/api/sync/preview",
+            headers={"Authorization": "Bearer shared-secret"},
+            json={"remote_url": "https://peer.example"},
+        )
+
+    assert response.status_code == 200
+    preview = response.json()
+    assert preview["id"] != str(old_session_id)
+    assert preview["state"] == "seeding"
+    with session_factory() as db:
+        assert db.get(SyncSession, old_session_id).state == "stale"
+        new_session = db.get(SyncSession, UUID(preview["id"]))
+        assert (
+            json.loads(new_session.summary)["conflict_policy_version"]
+            == main._SYNC_CONFLICT_POLICY_VERSION
         )
 
 
@@ -822,13 +878,21 @@ def test_identical_bootstrapped_records_do_not_show_conflicts() -> None:
     local = {
         "entity_key": "photo:photo.jpg",
         "entity_type": "photo",
-        "payload": {"photo_id": str(uuid4()), "sha256": "a" * 64},
+        "payload": {
+            "photo_id": str(uuid4()),
+            "modified_at": "2025-01-01T00:00:00+00:00",
+            "sha256": "a" * 64,
+        },
         "version": {"local-node": 1},
         "deleted": False,
     }
     remote = {
         **local,
-        "payload": {"photo_id": str(uuid4()), "sha256": "a" * 64},
+        "payload": {
+            "photo_id": str(uuid4()),
+            "modified_at": "2025-01-02T00:00:00+00:00",
+            "sha256": "a" * 64,
+        },
         "version": {"peer-node": 1},
     }
 
@@ -839,6 +903,26 @@ def test_identical_bootstrapped_records_do_not_show_conflicts() -> None:
 
     assert conflict is not None
     assert conflict.relative_path == "photo.jpg"
+
+
+def test_identical_file_fingerprints_ignore_filesystem_timestamp_conflicts() -> None:
+    local = {
+        "entity_key": "fingerprint:photo.jpg",
+        "entity_type": "fingerprint",
+        "payload": {"sha256": "a" * 64, "modified_ns": 1},
+        "version": {"local-node": 1},
+        "deleted": False,
+    }
+    remote = {
+        **local,
+        "payload": {"sha256": "a" * 64, "modified_ns": 2},
+        "version": {"peer-node": 1},
+    }
+
+    assert main._sync_conflict("fingerprint:photo.jpg", local, remote) is None
+
+    remote["payload"]["sha256"] = "b" * 64
+    assert main._sync_conflict("fingerprint:photo.jpg", local, remote) is not None
 
 
 def test_preview_archive_imports_only_managed_jpeg_files(
