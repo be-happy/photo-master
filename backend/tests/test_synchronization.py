@@ -104,8 +104,52 @@ def test_sync_peer_configuration_validates_credentials() -> None:
                 },
             ],
         )
-    with pytest.raises(ValidationError, match="HTTPS web-gateway origin"):
+    with pytest.raises(ValidationError, match="HTTPS or HTTP to a private IP"):
         SyncPeerConfig(**{**peer, "origin": "http://peer.example"})
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        "https://peer.example",
+        "http://192.168.18.5:8080",
+        "http://10.0.0.5:8080",
+        "http://[fd12:3456::5]:8080",
+    ],
+)
+def test_sync_peer_configuration_accepts_https_or_private_ip_http(
+    origin: str,
+) -> None:
+    peer = SyncPeerConfig(
+        id="peer",
+        name="Peer",
+        origin=origin,
+        token="p" * 32,
+    )
+    assert peer.origin == origin
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        "http://peer.example:8080",
+        "http://8.8.8.8:8080",
+        "http://169.254.1.5:8080",
+        "http://[2001:4860:4860::8888]:8080",
+        "http://user:password@192.168.18.5:8080",
+        "http://192.168.18.5:8080/api",
+        "http://192.168.18.5:8080/?token=secret",
+        "http://192.168.18.5:8080/#fragment",
+    ],
+)
+def test_sync_peer_configuration_rejects_non_private_ip_http(origin: str) -> None:
+    with pytest.raises(ValidationError, match="HTTPS or HTTP to a private IP"):
+        SyncPeerConfig(
+            id="peer",
+            name="Peer",
+            origin=origin,
+            token="p" * 32,
+        )
 
 
 def test_journals_multiple_library_entities_with_unique_sequences(

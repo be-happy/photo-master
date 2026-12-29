@@ -86,6 +86,12 @@ This document tracks completed and planned work. Checked items are complete. See
   - Preserve the manual Preview → conflict review → explicit Confirm and apply flow; do not sync automatically. Show active progress and the latest completed result after reload. Keep per-peer status and errors distinct.
   - Cover peer configuration and validation, local control-token authorization, reachability and stale status, first-contact trust and identity binding, token isolation, simultaneous preview/apply attempts, lease cancellation/expiry/recovery, resumable apply, and persisted per-peer results. Update Compose and setup documentation; run focused backend/web tests and production builds.
   - Validation: synchronization backend tests and the web test suite pass; the TypeScript/Vite production build succeeds. Lease exclusivity and expiry, authenticated peer identity, trust pinning, and sender-header verification have focused regression coverage.
+- [x] Allow sync peers over HTTP on private LAN IPs:
+  - Keep HTTPS origins valid for any host, and permit HTTP only when the origin uses a literal private-network IP address; continue rejecting HTTP public IPs, hostnames, credentials, paths, queries, and fragments.
+  - Support configuring a peer such as `http://192.168.18.5:8080` without changing the existing peer trust, token, or manual sync workflow.
+  - Document that HTTP sends peer tokens and sync data unencrypted and is only suitable for a trusted network. Explain that the remote web service must listen on a LAN-reachable interface and be firewalled to trusted devices.
+  - Add focused configuration regression tests for private IPv4/IPv6 HTTP acceptance, public/hostname HTTP rejection, and continued HTTPS acceptance. Update `.env.example`/README examples and run the focused backend tests.
+  - Validation: all 38 synchronization backend tests pass, including private-IP HTTP acceptance and rejection of public-IP, hostname, credential, path, query, and fragment HTTP origins.
 - [x] Remove explicitly selected photos or videos from the Library catalog:
   - Add a per-item **Remove from Library** action in the photo/video details dialog, with a confirmation that identifies the item and states that the original file will remain untouched.
   - Remove only the selected catalog record and app-managed data, including fingerprints/index entries, cached thumbnails/storyboards, associated Inbox matches, and per-photo processing-job history. Preserve scan records and aggregate scan history; do not move originals to Trash or modify source files.

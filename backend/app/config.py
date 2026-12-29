@@ -1,3 +1,4 @@
+import ipaddress
 import re
 from functools import lru_cache
 from pathlib import Path
@@ -6,6 +7,27 @@ from urllib.parse import urlsplit, urlunsplit
 
 from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+_PRIVATE_IPV4_NETWORKS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+)
+_PRIVATE_IPV6_NETWORKS = (ipaddress.ip_network("fc00::/7"),)
+
+
+def _is_private_lan_ip(host: str | None) -> bool:
+    if not host or "%" in host:
+        return False
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    networks = (
+        _PRIVATE_IPV4_NETWORKS if address.version == 4 else _PRIVATE_IPV6_NETWORKS
+    )
+    return any(address in network for network in networks)
 
 
 class SyncPeerConfig(BaseModel):
@@ -33,8 +55,11 @@ class SyncPeerConfig(BaseModel):
     @classmethod
     def validate_origin(cls, value: str) -> str:
         parsed = urlsplit(value.strip())
+        private_http_origin = parsed.scheme == "http" and _is_private_lan_ip(
+            parsed.hostname
+        )
         if (
-            parsed.scheme != "https"
+            (parsed.scheme != "https" and not private_http_origin)
             or not parsed.netloc
             or parsed.username is not None
             or parsed.password is not None
@@ -42,7 +67,9 @@ class SyncPeerConfig(BaseModel):
             or parsed.fragment
             or parsed.path not in {"", "/"}
         ):
-            raise ValueError("Peer origin must be an HTTPS web-gateway origin")
+            raise ValueError(
+                "Peer origin must use HTTPS or HTTP to a private IP address"
+            )
         return urlunsplit((parsed.scheme, parsed.netloc, "", "", "")).rstrip("/")
 
     @field_validator("token")
