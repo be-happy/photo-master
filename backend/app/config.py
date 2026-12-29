@@ -1,5 +1,6 @@
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -15,6 +16,7 @@ class Settings(BaseSettings):
     trash_root: Path = Path("./data/trash")
     preview_root: Path = Path("./data/cache/previews")
     sync_token: str = ""
+    api_role: Literal["standard", "sync"] = "standard"
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 

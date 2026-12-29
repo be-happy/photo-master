@@ -1559,8 +1559,8 @@ function App() {
     } catch (error) {
       setSyncError(
         error instanceof Error
-          ? `Could not remember the peer API origin: ${error.message}`
-          : "Could not remember the peer API origin.",
+          ? `Could not remember the peer web-gateway origin: ${error.message}`
+          : "Could not remember the peer web-gateway origin.",
       );
     }
   }
@@ -3181,14 +3181,18 @@ function App() {
             </p>
             <p>
               Generate a token here, copy it into both installations’ <code>.env</code>
-              files as <code>SYNC_TOKEN</code>, and restart both API containers. The app
-              does not change server configuration; it sends the token only when you
-              preview a sync.
+              files as <code>SYNC_TOKEN</code>, and restart the API and sync API services
+              on both installations. The app does not change server configuration; it
+              sends the token only when you preview a sync.
+            </p>
+            <p>
+              Use the peer’s HTTPS web-gateway origin here, not its direct API address.
+              The gateway sends sync requests to a separate sync API service.
             </p>
           </div>
           <form className="sync-form" onSubmit={previewCatalogSync}>
             <label className="field-label" htmlFor="sync-peer-url">
-              Peer API origin
+              Peer web-gateway origin
             </label>
             <input
               id="sync-peer-url"

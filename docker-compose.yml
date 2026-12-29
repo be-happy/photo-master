@@ -67,6 +67,30 @@ services:
       timeout: 3s
       retries: 10
 
+  sync-api:
+    build:
+      context: ./backend
+      target: runtime
+    restart: unless-stopped
+    environment:
+      API_ROLE: sync
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-photo_master}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-photo_master}
+      REDIS_URL: redis://redis:6379/0
+      CONTROL_REDIS_URL: redis://redis:6379/1
+      PHOTO_ROOT: /photos
+      PREVIEW_ROOT: /app-data/previews
+      SYNC_TOKEN: ${SYNC_TOKEN:-}
+    volumes:
+      - ${PHOTO_CACHE_PATH:-./data/cache}:/app-data
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health')"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+
   worker:
     build:
       context: ./backend
@@ -203,4 +227,6 @@ services:
       - "${WEB_HOST_BIND:-127.0.0.1}:8080:80"
     depends_on:
       api:
+        condition: service_healthy
+      sync-api:
         condition: service_healthy

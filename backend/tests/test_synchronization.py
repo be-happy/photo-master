@@ -309,11 +309,12 @@ def test_preview_advances_through_bounded_change_pages(
         "_remote_sync_identity",
         lambda *_args: {
             "node_id": str(remote_node_id),
-            "sequence": 501,
+            "sequence": 1501,
             "received_sequence": 0,
         },
     )
     requested_limits = []
+    preview_step_calls = []
 
     def remote_request(_url, _token, path, **_kwargs):
         if path == "/api/sync/seed":
@@ -330,7 +331,7 @@ def test_preview_advances_through_bounded_change_pages(
         requested_limits.append(limit)
         return {
             "node_id": str(remote_node_id),
-            "sequence": 501,
+            "sequence": 1501,
             "changes": [
                 {
                     "sequence": sequence,
@@ -342,13 +343,14 @@ def test_preview_advances_through_bounded_change_pages(
                     "version": {str(remote_node_id): sequence},
                     "deleted": True,
                 }
-                for sequence in range(after + 1, min(after + limit, 501) + 1)
+                for sequence in range(after + 1, min(after + limit, 1501) + 1)
             ],
         }
 
     monkeypatch.setattr(main, "remote_request", remote_request)
     monkeypatch.setattr(main, "init_db", lambda: None)
     monkeypatch.setattr(main, "migrate_flat_previews", lambda *_args: None)
+    monkeypatch.setattr(main.settings, "api_role", "sync")
     monkeypatch.setattr(main.settings, "sync_token", "shared-secret")
     headers = {"Authorization": "Bearer shared-secret"}
 
@@ -373,6 +375,7 @@ def test_preview_advances_through_bounded_change_pages(
         for _ in range(12):
             if preview["state"] == "ready":
                 break
+            preview_step_calls.append(preview["id"])
             response = client.post(
                 f"/api/sync/{preview['id']}/preview-step",
                 headers=headers,
@@ -382,8 +385,9 @@ def test_preview_advances_through_bounded_change_pages(
             preview = response.json()
 
         assert preview["state"] == "ready"
-        assert preview["incoming_changes"] == 501
+        assert preview["incoming_changes"] == 1501
         assert preview["conflicts_count"] == 0
+        assert len(preview_step_calls) == 3
         conflict_page = client.get(
             f"/api/sync/{preview['id']}/conflicts",
             headers=headers,
@@ -396,13 +400,13 @@ def test_preview_advances_through_bounded_change_pages(
             "resolved_count": 0,
         }
 
-    assert requested_limits == [500, 500]
+    assert requested_limits == [500, 500, 500, 500]
     with session_factory() as db:
         assert (
             db.query(SyncSessionChange)
             .filter(SyncSessionChange.direction == "incoming")
             .count()
-            == 501
+            == 1501
         )
 
 
@@ -434,6 +438,7 @@ def test_preview_rejects_malformed_peer_change_pages(
     monkeypatch.setattr(main, "remote_request", remote_request)
     monkeypatch.setattr(main, "init_db", lambda: None)
     monkeypatch.setattr(main, "migrate_flat_previews", lambda *_args: None)
+    monkeypatch.setattr(main.settings, "api_role", "sync")
     monkeypatch.setattr(main.settings, "sync_token", "shared-secret")
     headers = {"Authorization": "Bearer shared-secret"}
 
@@ -445,15 +450,6 @@ def test_preview_rejects_malformed_peer_change_pages(
         )
         assert response.status_code == 200
         session_id = response.json()["id"]
-        for _ in range(5):
-            response = client.post(
-                f"/api/sync/{session_id}/preview-step",
-                headers=headers,
-            )
-            assert response.status_code == 200
-            if response.json()["state"] == "discovering":
-                break
-        assert response.json()["state"] == "discovering"
         response = client.post(
             f"/api/sync/{session_id}/preview-step",
             headers=headers,
@@ -561,7 +557,7 @@ def test_conflict_review_is_paged_and_choices_are_persisted(
     engine.dispose()
 
 
-def test_sync_apply_resumes_in_bounded_batches(
+def test_sync_apply_resumes_after_interrupted_multi_step_request(
     monkeypatch,
 ) -> None:
     engine = create_engine(
@@ -591,6 +587,17 @@ def test_sync_apply_resumes_in_bounded_batches(
         return {"received_sequence": body["through_sequence"]}
 
     monkeypatch.setattr(main, "remote_request", remote_request)
+    advance_once = main._apply_catalog_sync_once
+    advances = 0
+
+    def interrupt_after_first_batch(session_id, request, token):
+        nonlocal advances
+        advances += 1
+        if advances == 2:
+            raise HTTPException(status_code=502, detail="Simulated interruption")
+        return advance_once(session_id, request, token)
+
+    monkeypatch.setattr(main, "_apply_catalog_sync_once", interrupt_after_first_batch)
     session_id = uuid4()
     with session_factory() as db:
         db.add(
@@ -657,21 +664,20 @@ def test_sync_apply_resumes_in_bounded_batches(
         )
     assert error.value.status_code == 422
 
+    with pytest.raises(HTTPException) as interrupted:
+        main.apply_catalog_sync(
+            session_id,
+            SyncApplyRequest(confirmed=True),
+            token="shared-secret",
+        )
+    assert interrupted.value.status_code == 502
+
+    monkeypatch.setattr(main, "_apply_catalog_sync_once", advance_once)
     result = main.apply_catalog_sync(
         session_id,
         SyncApplyRequest(confirmed=True),
         token="shared-secret",
     )
-    assert result["status"] == "applying_incoming"
-    for _ in range(8):
-        if result["status"] == "complete":
-            break
-        result = main.apply_catalog_sync(
-            session_id,
-            SyncApplyRequest(confirmed=True),
-            token="shared-secret",
-        )
-
     assert result["status"] == "complete"
     assert receive_batch_sizes == [25, 1]
     with session_factory() as db:
@@ -690,6 +696,7 @@ def test_sync_identity_requires_the_shared_token(monkeypatch) -> None:
     monkeypatch.setattr(main, "SessionLocal", session_factory)
     monkeypatch.setattr(main, "init_db", lambda: None)
     monkeypatch.setattr(main, "migrate_flat_previews", lambda *_args: None)
+    monkeypatch.setattr(main.settings, "api_role", "sync")
     monkeypatch.setattr(main.settings, "sync_token", "shared-secret")
 
     with TestClient(main.app) as client:
@@ -702,6 +709,24 @@ def test_sync_identity_requires_the_shared_token(monkeypatch) -> None:
     assert response.status_code == 200
     assert "node_id" in response.json()
     engine.dispose()
+
+
+def test_api_roles_isolate_sync_routes(monkeypatch) -> None:
+    monkeypatch.setattr(main.settings, "sync_token", "")
+    with monkeypatch.context() as patch:
+        patch.setattr(main.settings, "api_role", "standard")
+        patch.setattr(main, "init_db", lambda: None)
+        patch.setattr(main, "migrate_flat_previews", lambda *_args: None)
+        with TestClient(main.app) as client:
+            assert client.get("/api/health").status_code == 200
+            assert client.get("/api/sync/identity").status_code == 404
+
+    with monkeypatch.context() as patch:
+        patch.setattr(main.settings, "api_role", "sync")
+        with TestClient(main.app) as client:
+            assert client.get("/api/health").status_code == 200
+            assert client.get("/api/settings/exclusions").status_code == 404
+            assert client.get("/api/sync/identity").status_code == 503
 
 
 def test_received_photo_import_is_idempotent_and_stays_unverified(

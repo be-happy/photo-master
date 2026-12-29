@@ -12,12 +12,13 @@ from pathlib import Path, PurePosixPath
 import shutil
 import stat
 import tempfile
+from time import monotonic
 from typing import Literal
 from urllib.parse import urlencode
 from uuid import UUID, uuid4
 
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query, Request
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from redis import Redis
 from sqlalchemy import and_, case, delete, func, literal, not_, or_, select, union_all, update
 
@@ -179,12 +180,28 @@ VIDEO_FINGERPRINT_REPROCESS_SETTING = "video_storyboard_fingerprint_reprocess_v2
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    init_db()
-    migrate_flat_previews(SessionLocal, settings.preview_root)
+    if settings.api_role == "standard":
+        init_db()
+        migrate_flat_previews(SessionLocal, settings.preview_root)
     yield
 
 
 app = FastAPI(title="Photo Master API", lifespan=lifespan)
+
+
+@app.middleware("http")
+async def enforce_api_role(request: Request, call_next):
+    is_sync_path = request.url.path == "/api/sync" or request.url.path.startswith(
+        "/api/sync/"
+    )
+    if settings.api_role == "sync":
+        allowed = is_sync_path or request.url.path == "/api/health"
+    else:
+        allowed = not is_sync_path
+    if not allowed:
+        return JSONResponse(status_code=404, content={"detail": "Not found"})
+    return await call_next(request)
+
 
 EXCLUSION_SETTING_KEY = "scan_exclusion_patterns"
 DEFAULT_EXCLUSION_PATTERNS = [".git"]
@@ -1033,6 +1050,8 @@ def _sync_conflict(
 _SYNC_PREVIEW_BATCH_SIZE = 500
 _SYNC_CONFLICT_PAGE_SIZE = 50
 _SYNC_APPLY_BATCH_SIZE = 25
+_SYNC_ADVANCE_STEPS_PER_REQUEST = 5
+_SYNC_ADVANCE_TIME_BUDGET_SECONDS = 2
 _SYNC_SESSION_RETENTION = timedelta(days=30)
 _SYNC_INCOMING_COUNT_FIELDS = (
     "incoming_changes",
@@ -1541,14 +1560,10 @@ def preview_catalog_sync(
         return _sync_preview_response(sync_session)
 
 
-@app.post(
-    "/api/sync/{session_id}/preview-step",
-    response_model=SyncPreviewProgress,
-)
-def advance_catalog_sync_preview(
+def _advance_catalog_sync_preview_once(
     session_id: UUID,
-    token: str = Depends(_require_sync_token),
-) -> SyncPreviewProgress:
+    token: str,
+) -> dict:
     with SessionLocal() as db:
         sync_session = db.get(SyncSession, session_id)
         if sync_session is None:
@@ -1814,6 +1829,26 @@ def advance_catalog_sync_preview(
         return _sync_preview_response(sync_session)
 
 
+@app.post(
+    "/api/sync/{session_id}/preview-step",
+    response_model=SyncPreviewProgress,
+)
+def advance_catalog_sync_preview(
+    session_id: UUID,
+    token: str = Depends(_require_sync_token),
+) -> SyncPreviewProgress:
+    deadline = monotonic() + _SYNC_ADVANCE_TIME_BUDGET_SECONDS
+    progress = _advance_catalog_sync_preview_once(session_id, token)
+    for _ in range(1, _SYNC_ADVANCE_STEPS_PER_REQUEST):
+        if (
+            progress["state"] not in {"seeding", "discovering", "conflicts"}
+            or monotonic() >= deadline
+        ):
+            break
+        progress = _advance_catalog_sync_preview_once(session_id, token)
+    return progress
+
+
 @app.get("/api/sync/{session_id}/conflicts", response_model=SyncConflictPage)
 def sync_conflict_page(
     session_id: UUID,
@@ -1949,11 +1984,10 @@ def save_sync_resolutions(
         }
 
 
-@app.post("/api/sync/{session_id}/apply")
-def apply_catalog_sync(
+def _apply_catalog_sync_once(
     session_id: UUID,
     request: SyncApplyRequest,
-    token: str = Depends(_require_sync_token),
+    token: str,
 ) -> dict:
     if not request.confirmed:
         raise HTTPException(
@@ -2275,6 +2309,21 @@ def apply_catalog_sync(
             raise HTTPException(
                 status_code=502, detail=f"Catalog sync did not finish: {error}"
             ) from error
+
+
+@app.post("/api/sync/{session_id}/apply")
+def apply_catalog_sync(
+    session_id: UUID,
+    request: SyncApplyRequest,
+    token: str = Depends(_require_sync_token),
+) -> dict:
+    deadline = monotonic() + _SYNC_ADVANCE_TIME_BUDGET_SECONDS
+    progress = _apply_catalog_sync_once(session_id, request, token)
+    for _ in range(1, _SYNC_ADVANCE_STEPS_PER_REQUEST):
+        if progress["status"] == "complete" or monotonic() >= deadline:
+            break
+        progress = _apply_catalog_sync_once(session_id, request, token)
+    return progress
 
 
 @app.get("/api/settings/exclusions", response_model=ExclusionPatternSettings)
