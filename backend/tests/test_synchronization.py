@@ -969,7 +969,7 @@ def test_api_roles_isolate_sync_routes(monkeypatch) -> None:
             assert client.get("/api/sync/identity").status_code == 503
 
 
-def test_sync_peer_lease_is_exclusive_and_can_expire(
+def test_sync_peer_lease_is_exclusive_and_can_expire_without_rowcount(
     tmp_path: Path, monkeypatch
 ) -> None:
     session_factory = _session_factory(tmp_path, monkeypatch)
@@ -979,6 +979,24 @@ def test_sync_peer_lease_is_exclusive_and_can_expire(
     competing_session_id = uuid4()
 
     with session_factory() as db:
+        execute = db.execute
+
+        class ResultWithoutRowcount:
+            rowcount = -1
+
+            def __init__(self, result):
+                self.result = result
+
+            def scalar_one_or_none(self):
+                return self.result.scalar_one_or_none()
+
+        def execute_with_unavailable_rowcount(*args, **kwargs):
+            result = execute(*args, **kwargs)
+            if getattr(args[0], "is_insert", False):
+                return ResultWithoutRowcount(result)
+            return result
+
+        monkeypatch.setattr(db, "execute", execute_with_unavailable_rowcount)
         assert main._claim_local_peer_lease(
             db, peer_node_id, local_node_id, first_session_id
         )

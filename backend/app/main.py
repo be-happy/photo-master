@@ -1135,7 +1135,8 @@ def _claim_local_peer_lease(
             ),
         ),
     )
-    acquired = db.execute(statement).rowcount == 1
+    result = db.execute(statement.returning(SyncPeerLease.peer_node_id))
+    acquired = result.scalar_one_or_none() is not None
     db.commit()
     return acquired
 
