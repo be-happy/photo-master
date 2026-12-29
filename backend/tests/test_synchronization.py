@@ -1,4 +1,5 @@
 from io import BytesIO
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -9,10 +10,12 @@ from zipfile import ZIP_STORED, ZipFile
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from pydantic import SecretStr, ValidationError
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from app.config import Settings, SyncPeerConfig
 from app.models import (
     Base,
     Photo,
@@ -21,8 +24,10 @@ from app.models import (
     SyncChange,
     SyncNode,
     SyncEntityState,
+    SyncPeerLease,
     SyncSession,
     SyncSessionChange,
+    SyncTrustedPeer,
     UnsupportedFile,
 )
 from app.schemas import (
@@ -49,6 +54,58 @@ def _session_factory(tmp_path: Path, monkeypatch):
     )
     synchronization.install_sync_tracking()
     return sessionmaker(bind=engine, expire_on_commit=False)
+
+
+def _configure_sync_peer(
+    session_factory, monkeypatch, remote_node_id: UUID, *, trusted: bool = True
+) -> None:
+    peer = SyncPeerConfig(
+        id="peer",
+        name="Peer",
+        origin="https://peer.example",
+        token="p" * 32,
+    )
+    monkeypatch.setattr(main.settings, "sync_peers", [peer])
+    monkeypatch.setattr(
+        main.settings, "sync_control_token", SecretStr("c" * 32)
+    )
+    if trusted:
+        with session_factory() as db:
+            db.add(
+                SyncTrustedPeer(
+                    peer_id=peer.id,
+                    remote_url=peer.origin,
+                    node_id=remote_node_id,
+                )
+            )
+            db.commit()
+
+
+def test_sync_peer_configuration_validates_credentials() -> None:
+    settings = Settings(_env_file=None, sync_control_token="")
+    assert settings.sync_control_token is None
+
+    peer = {
+        "id": "peer",
+        "name": "Peer",
+        "origin": "https://peer.example",
+        "token": "p" * 32,
+    }
+    with pytest.raises(ValidationError, match="must use a distinct token"):
+        Settings(
+            _env_file=None,
+            sync_peers=[
+                peer,
+                {
+                    **peer,
+                    "id": "second",
+                    "name": "Second",
+                    "origin": "https://other.example",
+                },
+            ],
+        )
+    with pytest.raises(ValidationError, match="HTTPS web-gateway origin"):
+        SyncPeerConfig(**{**peer, "origin": "http://peer.example"})
 
 
 def test_journals_multiple_library_entities_with_unique_sequences(
@@ -351,14 +408,29 @@ def test_preview_advances_through_bounded_change_pages(
     monkeypatch.setattr(main, "init_db", lambda: None)
     monkeypatch.setattr(main, "migrate_flat_previews", lambda *_args: None)
     monkeypatch.setattr(main.settings, "api_role", "sync")
-    monkeypatch.setattr(main.settings, "sync_token", "shared-secret")
-    headers = {"Authorization": "Bearer shared-secret"}
+    _configure_sync_peer(session_factory, monkeypatch, remote_node_id)
+    monkeypatch.setattr(
+        main, "_coordinate_peer_lease", lambda *_args: {"acquired": True}
+    )
+    headers = {"Authorization": f"Bearer {'c' * 32}"}
 
     with TestClient(main.app) as client:
+        config_response = client.get("/api/sync/config")
+        assert config_response.status_code == 200
+        assert "p" * 32 not in config_response.text
+        assert config_response.json()["peers"][0]["id"] == "peer"
+
+        unauthorized = client.post(
+            "/api/sync/preview",
+            headers={"Authorization": f"Bearer {'p' * 32}"},
+            json={"peer_id": "peer"},
+        )
+        assert unauthorized.status_code == 401
+
         response = client.post(
             "/api/sync/preview",
             headers=headers,
-            json={"remote_url": "https://peer.example"},
+            json={"peer_id": "peer"},
         )
         assert response.status_code == 200
         assert len(response.content) < 2_000
@@ -428,7 +500,10 @@ def test_preview_restarts_when_conflict_policy_changes(
     monkeypatch.setattr(main, "init_db", lambda: None)
     monkeypatch.setattr(main, "migrate_flat_previews", lambda *_args: None)
     monkeypatch.setattr(main.settings, "api_role", "sync")
-    monkeypatch.setattr(main.settings, "sync_token", "shared-secret")
+    _configure_sync_peer(session_factory, monkeypatch, remote_node_id)
+    monkeypatch.setattr(
+        main, "_coordinate_peer_lease", lambda *_args: {"acquired": True}
+    )
 
     with session_factory() as db:
         _, local_sequence = synchronization.node_identity(db)
@@ -449,8 +524,8 @@ def test_preview_restarts_when_conflict_policy_changes(
     with TestClient(main.app) as client:
         response = client.post(
             "/api/sync/preview",
-            headers={"Authorization": "Bearer shared-secret"},
-            json={"remote_url": "https://peer.example"},
+            headers={"Authorization": f"Bearer {'c' * 32}"},
+            json={"peer_id": "peer"},
         )
 
     assert response.status_code == 200
@@ -495,14 +570,17 @@ def test_preview_rejects_malformed_peer_change_pages(
     monkeypatch.setattr(main, "init_db", lambda: None)
     monkeypatch.setattr(main, "migrate_flat_previews", lambda *_args: None)
     monkeypatch.setattr(main.settings, "api_role", "sync")
-    monkeypatch.setattr(main.settings, "sync_token", "shared-secret")
-    headers = {"Authorization": "Bearer shared-secret"}
+    _configure_sync_peer(session_factory, monkeypatch, remote_node_id)
+    monkeypatch.setattr(
+        main, "_coordinate_peer_lease", lambda *_args: {"acquired": True}
+    )
+    headers = {"Authorization": f"Bearer {'c' * 32}"}
 
     with TestClient(main.app) as client:
         response = client.post(
             "/api/sync/preview",
             headers=headers,
-            json={"remote_url": "https://peer.example"},
+            json={"peer_id": "peer"},
         )
         assert response.status_code == 200
         session_id = response.json()["id"]
@@ -528,6 +606,7 @@ def test_conflict_review_is_paged_and_choices_are_persisted(
     Base.metadata.create_all(engine)
     session_factory = sessionmaker(bind=engine, expire_on_commit=False)
     monkeypatch.setattr(main, "SessionLocal", session_factory)
+    monkeypatch.setattr(main, "_require_sync_session_lease", lambda *_args: None)
     session_id = uuid4()
     peer_id = uuid4()
     with session_factory() as db:
@@ -624,6 +703,8 @@ def test_sync_apply_resumes_after_interrupted_multi_step_request(
     Base.metadata.create_all(engine)
     session_factory = sessionmaker(bind=engine, expire_on_commit=False)
     monkeypatch.setattr(main, "SessionLocal", session_factory)
+    monkeypatch.setattr(main, "_require_sync_session_lease", lambda *_args: None)
+    monkeypatch.setattr(main, "_change_sync_session_lease", lambda *_args: None)
     remote_node_id = uuid4()
     monkeypatch.setattr(
         main,
@@ -713,35 +794,38 @@ def test_sync_apply_resumes_after_interrupted_multi_step_request(
         db.commit()
 
     with pytest.raises(HTTPException) as error:
-        main.apply_catalog_sync(
+        main._run_catalog_sync_apply(
             session_id,
             SyncApplyRequest(confirmed=False),
-            token="shared-secret",
+            "shared-secret",
         )
     assert error.value.status_code == 422
 
     with pytest.raises(HTTPException) as interrupted:
-        main.apply_catalog_sync(
+        main._run_catalog_sync_apply(
             session_id,
             SyncApplyRequest(confirmed=True),
-            token="shared-secret",
+            "shared-secret",
         )
     assert interrupted.value.status_code == 502
 
     monkeypatch.setattr(main, "_apply_catalog_sync_once", advance_once)
-    result = main.apply_catalog_sync(
+    result = main._run_catalog_sync_apply(
         session_id,
         SyncApplyRequest(confirmed=True),
-        token="shared-secret",
+        "shared-secret",
     )
     assert result["status"] == "complete"
     assert receive_batch_sizes == [25, 1]
     with session_factory() as db:
         assert db.query(SyncChange).count() == 26
+        completed_session = db.get(SyncSession, session_id)
+        assert completed_session is not None
+        assert json.loads(completed_session.summary)["completed_at"]
     engine.dispose()
 
 
-def test_sync_identity_requires_the_shared_token(monkeypatch) -> None:
+def test_sync_identity_requires_a_configured_peer_token(monkeypatch) -> None:
     engine = create_engine(
         "sqlite://",
         connect_args={"check_same_thread": False},
@@ -753,13 +837,17 @@ def test_sync_identity_requires_the_shared_token(monkeypatch) -> None:
     monkeypatch.setattr(main, "init_db", lambda: None)
     monkeypatch.setattr(main, "migrate_flat_previews", lambda *_args: None)
     monkeypatch.setattr(main.settings, "api_role", "sync")
-    monkeypatch.setattr(main.settings, "sync_token", "shared-secret")
+    _configure_sync_peer(session_factory, monkeypatch, uuid4(), trusted=False)
+    requester_node_id = uuid4()
 
     with TestClient(main.app) as client:
         assert client.get("/api/sync/identity").status_code == 401
         response = client.get(
-            "/api/sync/identity",
-            headers={"Authorization": "Bearer shared-secret"},
+            f"/api/sync/identity?requester_node_id={requester_node_id}",
+            headers={
+                "Authorization": f"Bearer {'p' * 32}",
+                "X-Sync-Node-ID": str(requester_node_id),
+            },
         )
 
     assert response.status_code == 200
@@ -767,8 +855,60 @@ def test_sync_identity_requires_the_shared_token(monkeypatch) -> None:
     engine.dispose()
 
 
+def test_peer_trust_requires_a_matching_authenticated_sender_identity(
+    tmp_path: Path, monkeypatch
+) -> None:
+    session_factory = _session_factory(tmp_path, monkeypatch)
+    sender_node_id = uuid4()
+    monkeypatch.setattr(main, "SessionLocal", session_factory)
+    monkeypatch.setattr(main, "init_db", lambda: None)
+    monkeypatch.setattr(main, "migrate_flat_previews", lambda *_args: None)
+    monkeypatch.setattr(main.settings, "api_role", "sync")
+    _configure_sync_peer(
+        session_factory, monkeypatch, sender_node_id, trusted=False
+    )
+    monkeypatch.setattr(
+        main,
+        "_remote_sync_identity",
+        lambda *_args: {"node_id": str(uuid4()), "sequence": 0, "received_sequence": 0},
+    )
+    headers = {
+        "Authorization": f"Bearer {'p' * 32}",
+        "X-Sync-Node-ID": str(sender_node_id),
+    }
+
+    with TestClient(main.app) as client:
+        mismatched = client.post(
+            "/api/sync/peer-trust",
+            headers=headers,
+            json={"node_id": str(sender_node_id)},
+        )
+        assert mismatched.status_code == 401
+
+        monkeypatch.setattr(
+            main,
+            "_remote_sync_identity",
+            lambda *_args: {
+                "node_id": str(sender_node_id),
+                "sequence": 0,
+                "received_sequence": 0,
+            },
+        )
+        accepted = client.post(
+            "/api/sync/peer-trust",
+            headers=headers,
+            json={"node_id": str(sender_node_id)},
+        )
+        assert accepted.status_code == 200
+
+    with session_factory() as db:
+        trusted = db.get(SyncTrustedPeer, "peer")
+        assert trusted is not None and trusted.node_id == sender_node_id
+
+
 def test_api_roles_isolate_sync_routes(monkeypatch) -> None:
-    monkeypatch.setattr(main.settings, "sync_token", "")
+    monkeypatch.setattr(main.settings, "sync_peers", [])
+    monkeypatch.setattr(main.settings, "sync_control_token", None)
     with monkeypatch.context() as patch:
         patch.setattr(main.settings, "api_role", "standard")
         patch.setattr(main, "init_db", lambda: None)
@@ -783,6 +923,91 @@ def test_api_roles_isolate_sync_routes(monkeypatch) -> None:
             assert client.get("/api/health").status_code == 200
             assert client.get("/api/settings/exclusions").status_code == 404
             assert client.get("/api/sync/identity").status_code == 503
+
+
+def test_sync_peer_lease_is_exclusive_and_can_expire(
+    tmp_path: Path, monkeypatch
+) -> None:
+    session_factory = _session_factory(tmp_path, monkeypatch)
+    local_node_id = uuid4()
+    peer_node_id = uuid4()
+    first_session_id = uuid4()
+    competing_session_id = uuid4()
+
+    with session_factory() as db:
+        assert main._claim_local_peer_lease(
+            db, peer_node_id, local_node_id, first_session_id
+        )
+        assert not main._claim_local_peer_lease(
+            db, peer_node_id, local_node_id, competing_session_id
+        )
+        assert main._local_peer_lease_status(db, peer_node_id)["session_id"] == str(
+            first_session_id
+        )
+
+        lease = db.get(SyncPeerLease, peer_node_id)
+        assert lease is not None
+        lease.lease_until = datetime.now(timezone.utc) - timedelta(seconds=1)
+        db.commit()
+
+        assert main._claim_local_peer_lease(
+            db, peer_node_id, local_node_id, competing_session_id
+        )
+        assert main._local_peer_lease_status(db, peer_node_id)["session_id"] == str(
+            competing_session_id
+        )
+
+
+def test_old_sync_session_cleanup_keeps_completed_result(
+    tmp_path: Path, monkeypatch
+) -> None:
+    session_factory = _session_factory(tmp_path, monkeypatch)
+    monkeypatch.setattr(main, "SessionLocal", session_factory)
+    session_id = uuid4()
+    with session_factory() as db:
+        db.add(
+            SyncSession(
+                id=session_id,
+                peer_node_id=uuid4(),
+                remote_url="https://peer.example",
+                local_sequence=1,
+                remote_sequence=1,
+                state="complete",
+                created_at=datetime.now(timezone.utc) - timedelta(days=40),
+                summary=json.dumps(
+                    {
+                        "counts": {"incoming_changes": 1},
+                        "completed_at": "2025-01-01T00:00:00+00:00",
+                    }
+                ),
+            )
+        )
+        db.add(
+            SyncSessionChange(
+                session_id=session_id,
+                direction="incoming",
+                sequence=1,
+                payload="{}",
+            )
+        )
+        db.commit()
+
+        main._purge_old_sync_sessions(db)
+        db.commit()
+
+        completed = db.get(SyncSession, session_id)
+        assert completed is not None
+        assert json.loads(completed.summary)["completed_at"]
+        assert (
+            db.query(SyncSessionChange)
+            .filter(SyncSessionChange.session_id == session_id)
+            .count()
+            == 0
+        )
+
+    with pytest.raises(HTTPException) as inactive:
+        main._require_sync_session_lease(session_id)
+    assert inactive.value.status_code == 409
 
 
 def test_received_photo_import_is_idempotent_and_stays_unverified(
@@ -826,8 +1051,17 @@ def test_received_photo_import_is_idempotent_and_stays_unverified(
         through_sequence=1,
         changes=[photo_change],
     )
-    first_result = main.receive_sync_changes(batch, _token="shared-secret")
-    repeated_result = main.receive_sync_changes(batch, _token="shared-secret")
+    with pytest.raises(HTTPException) as mismatch:
+        main.receive_sync_changes(
+            batch, sync_requester_node_id=uuid4(), _token="shared-secret"
+        )
+    assert mismatch.value.status_code == 401
+    first_result = main.receive_sync_changes(
+        batch, sync_requester_node_id=sender_id, _token="shared-secret"
+    )
+    repeated_result = main.receive_sync_changes(
+        batch, sync_requester_node_id=sender_id, _token="shared-secret"
+    )
 
     with session_factory() as db:
         photo = db.scalar(
@@ -858,6 +1092,7 @@ def test_received_photo_import_is_idempotent_and_stays_unverified(
             through_sequence=2,
             changes=[tombstone],
         ),
+        sync_requester_node_id=sender_id,
         _token="shared-secret",
     )
 

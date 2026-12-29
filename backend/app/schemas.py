@@ -37,7 +37,16 @@ class PhotoRemovalResult(BaseModel):
 
 
 class SyncPreviewRequest(BaseModel):
-    remote_url: str = Field(min_length=8, max_length=2048)
+    peer_id: str = Field(min_length=1, max_length=64)
+
+
+class SyncPeerTrustRequest(BaseModel):
+    node_id: UUID
+
+
+class SyncPeerLeaseRequest(BaseModel):
+    requester_node_id: UUID
+    session_id: UUID
 
 
 class SyncConflict(BaseModel):

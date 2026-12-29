@@ -105,6 +105,24 @@ class SyncPeerState(Base):
     sent_sequence: Mapped[int] = mapped_column(BigInteger, default=0)
 
 
+class SyncTrustedPeer(Base):
+    __tablename__ = "sync_trusted_peers"
+
+    peer_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    remote_url: Mapped[str] = mapped_column(String(2048))
+    node_id: Mapped[UUID] = mapped_column(Uuid, unique=True)
+    trusted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class SyncPeerLease(Base):
+    __tablename__ = "sync_peer_leases"
+
+    peer_node_id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    owner_node_id: Mapped[UUID] = mapped_column(Uuid)
+    session_id: Mapped[UUID] = mapped_column(Uuid)
+    lease_until: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
 class SyncSession(Base):
     __tablename__ = "sync_sessions"
 

@@ -25,13 +25,6 @@ import {
   type AppNotification,
   type NotificationKind,
 } from "./notifications";
-import { generateSyncToken } from "./syncToken";
-import {
-  readSyncPeerOrigin,
-  readSyncToken,
-  writeSyncPeerOrigin,
-  writeSyncToken,
-} from "./syncPreferences";
 
 const SYNC_BATCH_COOLDOWN_MS = 250;
 
@@ -628,6 +621,38 @@ type CatalogSyncPreview = {
   conflicts_count: number;
 };
 
+type SyncPeer = {
+  id: string;
+  name: string;
+  origin: string;
+  trusted_node_id: string | null;
+};
+
+type SyncPeerLease = {
+  session_id: string | null;
+  owner_node_id: string | null;
+  lease_until: string | null;
+  error?: string;
+};
+
+type SyncPeerStatus = {
+  peer_id: string;
+  status: "unavailable" | "trust_required" | "identity_changed" | "online";
+  last_checked_at: string;
+  error: string | null;
+  trusted_node_id: string | null;
+  remote_node_id?: string;
+  active_lease: SyncPeerLease | null;
+  active_session: CatalogSyncPreview | null;
+  latest_completed: CatalogSyncPreview | null;
+  latest_completed_at: string | null;
+};
+
+type SyncConfiguration = {
+  peers: SyncPeer[];
+  control_available: boolean;
+};
+
 type CatalogSyncConflictPage = {
   conflicts: CatalogSyncConflict[];
   next_cursor: number | null;
@@ -1163,9 +1188,12 @@ function App() {
   const [exclusionsOpen, setExclusionsOpen] = useState(false);
   const [savingExclusions, setSavingExclusions] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
-  const [syncRemoteUrl, setSyncRemoteUrl] = useState("");
-  const [syncToken, setSyncToken] = useState("");
-  const [syncTokenCopied, setSyncTokenCopied] = useState(false);
+  const [syncPeers, setSyncPeers] = useState<SyncPeer[]>([]);
+  const [syncPeerId, setSyncPeerId] = useState("");
+  const [syncControlAvailable, setSyncControlAvailable] = useState(false);
+  const [syncControlToken, setSyncControlToken] = useState("");
+  const [syncPeerStatus, setSyncPeerStatus] = useState<SyncPeerStatus | null>(null);
+  const [syncStatusLoading, setSyncStatusLoading] = useState(false);
   const [syncPreview, setSyncPreview] = useState<CatalogSyncPreview | null>(null);
   const [syncConflictPage, setSyncConflictPage] =
     useState<CatalogSyncConflictPage | null>(null);
@@ -1175,6 +1203,7 @@ function App() {
   >({});
   const [syncBusy, setSyncBusy] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
+  const selectedSyncPeer = syncPeers.find((peer) => peer.id === syncPeerId);
   const unreadNotifications = unreadNotificationCount(notifications);
   const moreNavigationActive =
     ["trash", "report", "preview-issues", "sync"].includes(activeView) ||
@@ -1391,17 +1420,56 @@ function App() {
   }, []);
 
   useEffect(() => {
-    try {
-      setSyncRemoteUrl(readSyncPeerOrigin(window.localStorage));
-      setSyncToken(readSyncToken(window.localStorage));
-    } catch (error) {
-      setSyncError(
-        error instanceof Error
-          ? `Could not restore saved sync preferences: ${error.message}`
-          : "Could not restore saved sync preferences.",
-      );
-    }
+    let cancelled = false;
+    void api<SyncConfiguration>("/sync/config")
+      .then((configuration) => {
+        if (cancelled) return;
+        setSyncPeers(configuration.peers);
+        setSyncControlAvailable(configuration.control_available);
+        setSyncPeerId((current) => current || configuration.peers[0]?.id || "");
+        if (configuration.peers.length === 0) {
+          setActiveView((current) => (current === "sync" ? "library" : current));
+        }
+      })
+      .catch((error: unknown) => {
+        if (!cancelled) {
+          setSyncError(
+            error instanceof Error
+              ? error.message
+              : "Could not load configured sync peers.",
+          );
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
   }, []);
+
+  useEffect(() => {
+    if (activeView !== "sync" || !syncPeerId || !syncControlToken) return;
+    void loadSyncPeerStatus(syncPeerId, syncControlToken);
+  }, [activeView, syncPeerId, syncControlToken]);
+
+  useEffect(() => {
+    if (
+      !syncControlToken ||
+      !syncPreview ||
+      ["complete", "cancelled", "stale"].includes(syncPreview.state)
+    ) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      void api<{ renewed: boolean }>(`/sync/${syncPreview.id}/lease-renew`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${syncControlToken}` },
+      }).catch((error: unknown) => {
+        setSyncError(
+          error instanceof Error ? error.message : "Could not renew the sync lease.",
+        );
+      });
+    }, 30_000);
+    return () => window.clearInterval(timer);
+  }, [syncControlToken, syncPreview?.id, syncPreview?.state]);
 
   useEffect(() => {
     if (activeView !== "report" && activeView !== "preview-issues") return;
@@ -1551,35 +1619,6 @@ function App() {
     }
   }
 
-  function updateSyncPeerOrigin(value: string) {
-    setSyncRemoteUrl(value);
-    setSyncError(null);
-    try {
-      writeSyncPeerOrigin(value, window.localStorage);
-    } catch (error) {
-      setSyncError(
-        error instanceof Error
-          ? `Could not remember the peer web-gateway origin: ${error.message}`
-          : "Could not remember the peer web-gateway origin.",
-      );
-    }
-  }
-
-  function updateSyncToken(value: string) {
-    setSyncToken(value);
-    setSyncTokenCopied(false);
-    setSyncError(null);
-    try {
-      writeSyncToken(value, window.localStorage);
-    } catch (error) {
-      setSyncError(
-        error instanceof Error
-          ? `Could not remember the sync token: ${error.message}`
-          : "Could not remember the sync token.",
-      );
-    }
-  }
-
   async function loadSyncConflictPage(
     sessionId: string,
     after: number,
@@ -1601,15 +1640,74 @@ function App() {
     );
   }
 
-  async function previewCatalogSync(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
+  async function loadSyncPeerStatus(peerId: string, token = syncControlToken) {
+    if (!token) return;
+    setSyncStatusLoading(true);
+    setSyncError(null);
+    try {
+      const status = await api<SyncPeerStatus>(`/sync/peers/${peerId}/status`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      setSyncPeerStatus(status);
+      if (status.active_session) {
+        setSyncPreview(status.active_session);
+        if (status.active_session.state === "ready") {
+          await loadSyncConflictPage(status.active_session.id, 0, token);
+        } else {
+          setSyncConflictPage(null);
+          setSyncResolutions({});
+        }
+      } else {
+        setSyncPreview(null);
+        setSyncConflictPage(null);
+        setSyncResolutions({});
+      }
+    } catch (error) {
+      setSyncError(
+        error instanceof Error ? error.message : "Could not check sync peer status.",
+      );
+    } finally {
+      setSyncStatusLoading(false);
+    }
+  }
+
+  async function trustSyncPeer() {
+    if (!syncPeerStatus?.remote_node_id || !syncPeerId || !syncControlToken) return;
+    const identityChanged = syncPeerStatus.status === "identity_changed";
+    if (
+      !window.confirm(
+        `${identityChanged ? "Replace the trusted identity with" : "Trust"} peer installation ${syncPeerStatus.remote_node_id}?`,
+      )
+    ) {
+      return;
+    }
+    setSyncBusy(true);
+    setSyncError(null);
+    try {
+      await api(`/sync/peers/${syncPeerId}/trust`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${syncControlToken}` },
+        body: JSON.stringify({ node_id: syncPeerStatus.remote_node_id }),
+      });
+      await loadSyncPeerStatus(syncPeerId, syncControlToken);
+    } catch (error) {
+      setSyncError(
+        error instanceof Error ? error.message : "Could not trust sync peer.",
+      );
+    } finally {
+      setSyncBusy(false);
+    }
+  }
+
+  async function previewCatalogSync() {
+    if (!syncPeerId || !syncControlToken) return;
     setSyncBusy(true);
     setSyncError(null);
     try {
       let preview = await api<CatalogSyncPreview>("/sync/preview", {
         method: "POST",
-        headers: { Authorization: `Bearer ${syncToken}` },
-        body: JSON.stringify({ remote_url: syncRemoteUrl }),
+        headers: { Authorization: `Bearer ${syncControlToken}` },
+        body: JSON.stringify({ peer_id: syncPeerId }),
       });
       setSyncPreview(preview);
       setSyncConflictPage(null);
@@ -1623,14 +1721,15 @@ function App() {
           `/sync/${preview.id}/preview-step`,
           {
             method: "POST",
-            headers: { Authorization: `Bearer ${syncToken}` },
+            headers: { Authorization: `Bearer ${syncControlToken}` },
           },
         );
         setSyncPreview(preview);
       }
       if (preview.state === "ready") {
-        await loadSyncConflictPage(preview.id, 0, syncToken);
+        await loadSyncConflictPage(preview.id, 0, syncControlToken);
       }
+      await loadSyncPeerStatus(syncPeerId, syncControlToken);
     } catch (error) {
       setSyncError(
         error instanceof Error ? error.message : "Could not preview catalog sync.",
@@ -1640,28 +1739,25 @@ function App() {
     }
   }
 
-  function generateNewSyncToken() {
+  async function cancelCatalogSync() {
+    if (!syncPreview || !syncControlToken) return;
+    setSyncBusy(true);
+    setSyncError(null);
     try {
-      updateSyncToken(generateSyncToken());
+      await api(`/sync/${syncPreview.id}/cancel`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${syncControlToken}` },
+      });
+      setSyncPreview(null);
+      setSyncConflictPage(null);
+      setSyncResolutions({});
+      await loadSyncPeerStatus(syncPeerId, syncControlToken);
     } catch (error) {
       setSyncError(
-        error instanceof Error ? error.message : "Could not generate a secure sync token.",
+        error instanceof Error ? error.message : "Could not cancel sync.",
       );
-    }
-  }
-
-  async function copySyncToken() {
-    try {
-      await navigator.clipboard.writeText(syncToken);
-      setSyncTokenCopied(true);
-      setSyncError(null);
-    } catch (error) {
-      setSyncTokenCopied(false);
-      setSyncError(
-        error instanceof Error
-          ? `Could not copy the sync token: ${error.message}`
-          : "Could not copy the sync token.",
-      );
+    } finally {
+      setSyncBusy(false);
     }
   }
 
@@ -1690,7 +1786,7 @@ function App() {
         `/sync/${syncPreview.id}/apply`,
         {
           method: "POST",
-          headers: { Authorization: `Bearer ${syncToken}` },
+          headers: { Authorization: `Bearer ${syncControlToken}` },
           body: JSON.stringify({ confirmed: true }),
         },
       );
@@ -1713,7 +1809,7 @@ function App() {
           `/sync/${syncPreview.id}/apply`,
           {
             method: "POST",
-            headers: { Authorization: `Bearer ${syncToken}` },
+            headers: { Authorization: `Bearer ${syncControlToken}` },
             body: JSON.stringify({ confirmed: true }),
           },
         );
@@ -1722,6 +1818,7 @@ function App() {
       setSyncConflictPage(null);
       setSyncResolutions({});
       notify(result.message);
+      await loadSyncPeerStatus(syncPeerId, syncControlToken);
       setSourceReload((current) => current + 1);
       await refresh(true);
     } catch (error) {
@@ -1745,7 +1842,7 @@ function App() {
         `/sync/${syncPreview.id}/resolutions`,
         {
           method: "PUT",
-          headers: { Authorization: `Bearer ${syncToken}` },
+          headers: { Authorization: `Bearer ${syncControlToken}` },
           body: JSON.stringify({ resolutions }),
         },
       );
@@ -1790,7 +1887,7 @@ function App() {
     setSyncBusy(true);
     setSyncError(null);
     try {
-      await loadSyncConflictPage(syncPreview.id, after, syncToken);
+      await loadSyncConflictPage(syncPreview.id, after, syncControlToken);
       setSyncConflictCursors(cursors);
     } catch (error) {
       setSyncError(
@@ -2941,17 +3038,19 @@ function App() {
                       <span className="nav-count">{exclusionPatterns.length}</span>
                     ) : null}
                   </button>
-                  <button
-                    className={`button quiet more-menu-item ${activeView === "sync" ? "active" : ""}`}
-                    type="button"
-                    onClick={() => {
-                      setActiveView("sync");
-                      setExclusionsOpen(false);
-                      setMoreMenuOpen(false);
-                    }}
-                  >
-                    Sync
-                  </button>
+                  {syncPeers.length > 0 && (
+                    <button
+                      className={`button quiet more-menu-item ${activeView === "sync" ? "active" : ""}`}
+                      type="button"
+                      onClick={() => {
+                        setActiveView("sync");
+                        setExclusionsOpen(false);
+                        setMoreMenuOpen(false);
+                      }}
+                    >
+                      Sync
+                    </button>
+                  )}
                 </div>
               )}
             </div>
@@ -3170,78 +3269,97 @@ function App() {
           <div className="sync-description">
             <h2>Synchronize Library catalogs</h2>
             <p>
-              Connect to the other installation over HTTPS or a trusted VPN. Enter the
-              same sync token configured in both installations. Sync previews, metadata,
-              fingerprints, unsupported-file inventory, and catalog removals; Inbox,
-              Trash, scans, and worker queues stay local.
+              Peers and their credentials are configured on the server. Sync previews
+              metadata, fingerprints, unsupported-file inventory, and catalog removals;
+              Inbox, Trash, scans, and worker queues stay local.
             </p>
             <p>
               Sync never copies originals. New catalog entries need a successful local
               Library scan before their original availability is verified.
             </p>
             <p>
-              Generate a token here, copy it into both installations’ <code>.env</code>
-              files as <code>SYNC_TOKEN</code>, and restart the API and sync API services
-              on both installations. The app does not change server configuration; it
-              sends the token only when you preview a sync.
-            </p>
-            <p>
-              Use the peer’s HTTPS web-gateway origin here, not its direct API address.
-              The gateway sends sync requests to a separate sync API service.
+              A pair lock prevents overlapping previews or applies. The lock renews while
+              this page is active and expires if a session is abandoned.
             </p>
           </div>
-          <form className="sync-form" onSubmit={previewCatalogSync}>
-            <label className="field-label" htmlFor="sync-peer-url">
-              Peer web-gateway origin
+          {!syncControlAvailable && (
+            <p className="sync-error" role="alert">
+              Sync controls are disabled. Configure <code>SYNC_CONTROL_TOKEN</code> on
+              this installation.
+            </p>
+          )}
+          <div className="sync-form">
+            <label className="field-label" htmlFor="sync-control-token">
+              Local sync controls token
             </label>
             <input
-              id="sync-peer-url"
-              className="text-input"
-              type="url"
-              value={syncRemoteUrl}
-              onChange={(event) => updateSyncPeerOrigin(event.target.value)}
-              placeholder="https://photos.example.net"
-              required
-            />
-            <label className="field-label" htmlFor="sync-shared-token">
-              Shared sync token
-            </label>
-            <div className="sync-token-tools">
-              <button
-                className="button quiet"
-                type="button"
-                onClick={generateNewSyncToken}
-              >
-                Generate token
-              </button>
-              <button
-                className="button quiet"
-                type="button"
-                disabled={!syncToken}
-                onClick={() => void copySyncToken()}
-              >
-                Copy token
-              </button>
-              {syncTokenCopied && <span role="status">Copied to clipboard.</span>}
-            </div>
-            <input
-              id="sync-shared-token"
+              id="sync-control-token"
               className="text-input"
               type="password"
-              autoComplete="new-password"
-              value={syncToken}
-              onChange={(event) => updateSyncToken(event.target.value)}
-              required
+              autoComplete="off"
+              value={syncControlToken}
+              onChange={(event) => {
+                setSyncControlToken(event.target.value);
+                setSyncError(null);
+              }}
+              aria-describedby="sync-control-token-help"
             />
+            <span id="sync-control-token-help">
+              This token is held in memory for this tab only; peer credentials never enter
+              the browser.
+            </span>
+            {syncPeers.length > 1 && (
+              <>
+                <label className="field-label" htmlFor="sync-peer">
+                  Configured peer
+                </label>
+                <select
+                  id="sync-peer"
+                  className="text-input"
+                  value={syncPeerId}
+                  onChange={(event) => {
+                    setSyncPeerId(event.target.value);
+                    setSyncPreview(null);
+                    setSyncConflictPage(null);
+                    setSyncPeerStatus(null);
+                  }}
+                >
+                  {syncPeers.map((peer) => (
+                    <option value={peer.id} key={peer.id}>
+                      {peer.name}
+                    </option>
+                  ))}
+                </select>
+              </>
+            )}
             <div className="sync-actions">
               <span>
-                Peer origin and token persist in this browser's local storage. The token is not
-                encrypted; use only on a trusted device. Clear the token field to forget it.
+                {selectedSyncPeer
+                  ? `${selectedSyncPeer.name} · ${selectedSyncPeer.origin}`
+                  : "No peer selected"}
               </span>
               <button
+                className="button quiet"
+                type="button"
+                disabled={syncStatusLoading || !syncControlToken || !syncPeerId}
+                onClick={() => void loadSyncPeerStatus(syncPeerId)}
+              >
+                {syncStatusLoading ? "Checking…" : "Refresh status"}
+              </button>
+              <button
                 className="button primary"
-                type="submit"
-                disabled={syncBusy || !syncToken || !syncRemoteUrl}
+                type="button"
+                disabled={
+                  syncBusy ||
+                  !syncControlToken ||
+                  syncPeerStatus?.status !== "online" ||
+                  !syncPeerStatus.trusted_node_id ||
+                  Boolean(
+                    syncPeerStatus.active_lease?.session_id &&
+                      syncPeerStatus.active_lease.session_id !== syncPreview?.id,
+                  )
+                }
+                onClick={() => void previewCatalogSync()}
               >
                 {syncBusy
                   ? "Processing batches…"
@@ -3251,8 +3369,67 @@ function App() {
                     : "Preview sync"}
               </button>
             </div>
+            {syncPeerStatus && (
+              <div className="sync-peer-status" role="status">
+                <p>
+                  Peer status: <strong>{syncPeerStatus.status.replaceAll("_", " ")}</strong>
+                  {" · "}Checked {new Date(syncPeerStatus.last_checked_at).toLocaleString()}
+                </p>
+                {syncPeerStatus.error && (
+                  <p className="sync-error">{syncPeerStatus.error}</p>
+                )}
+                {syncPeerStatus.status === "trust_required" ||
+                syncPeerStatus.status === "identity_changed" ? (
+                  <div className="sync-actions">
+                    <span>
+                      Peer installation ID: {syncPeerStatus.remote_node_id ?? "unknown"}
+                    </span>
+                    <button
+                      className="button primary"
+                      type="button"
+                      disabled={syncBusy || !syncPeerStatus.remote_node_id}
+                      onClick={() => void trustSyncPeer()}
+                    >
+                      {syncPeerStatus.status === "identity_changed"
+                        ? "Confirm new peer identity"
+                        : "Trust peer"}
+                    </button>
+                  </div>
+                ) : null}
+                {syncPeerStatus.active_lease?.session_id &&
+                  !syncPeerStatus.active_session && (
+                    <p>
+                      The peer pair is currently locked by another sync session until{" "}
+                      {syncPeerStatus.active_lease.lease_until
+                        ? new Date(
+                            syncPeerStatus.active_lease.lease_until,
+                          ).toLocaleTimeString()
+                        : "the lease expires"}
+                      .
+                    </p>
+                  )}
+                {syncPeerStatus.active_lease?.error && (
+                  <p className="sync-error">{syncPeerStatus.active_lease.error}</p>
+                )}
+                {syncPeerStatus.latest_completed && (
+                  <p>
+                    Latest completed sync:{" "}
+                    {syncPeerStatus.latest_completed_at
+                      ? new Date(
+                          syncPeerStatus.latest_completed_at,
+                        ).toLocaleString()
+                      : "completion time unavailable"}
+                    {" · "}
+                    {syncPeerStatus.latest_completed.incoming_changes.toLocaleString()}{" "}
+                    incoming and{" "}
+                    {syncPeerStatus.latest_completed.outgoing_changes.toLocaleString()}{" "}
+                    outgoing changes.
+                  </p>
+                )}
+              </div>
+            )}
             {syncError && <p className="sync-error" role="alert">{syncError}</p>}
-          </form>
+          </div>
           {syncPreview && (
             <div className="sync-preview">
               <h3>
@@ -3410,6 +3587,19 @@ function App() {
                       : syncPreview.state === "ready"
                         ? "Confirm and apply"
                         : "Confirm and resume apply"}
+                  </button>
+                </div>
+              )}
+              {!syncPreview.state.startsWith("applying_") && (
+                <div className="sync-actions">
+                  <span>Cancel releases the peer lock without applying changes.</span>
+                  <button
+                    className="button quiet"
+                    type="button"
+                    disabled={syncBusy}
+                    onClick={() => void cancelCatalogSync()}
+                  >
+                    Cancel sync
                   </button>
                 </div>
               )}

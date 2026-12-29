@@ -578,6 +578,7 @@ def remote_request(
     token: str,
     path: str,
     *,
+    requester_node_id: UUID | None = None,
     method: str = "GET",
     body: dict[str, Any] | None = None,
     timeout: float = 45,
@@ -593,6 +594,11 @@ def remote_request(
         headers={
             "Authorization": f"Bearer {token}",
             "Accept": "application/json",
+            **(
+                {"X-Sync-Node-ID": str(requester_node_id)}
+                if requester_node_id is not None
+                else {}
+            ),
             **({"Content-Type": "application/json"} if encoded is not None else {}),
         },
     )
@@ -618,6 +624,7 @@ def remote_request_bytes(
     token: str,
     path: str,
     *,
+    requester_node_id: UUID | None = None,
     body: bytes,
     content_type: str,
     timeout: float = 90,
@@ -631,6 +638,11 @@ def remote_request_bytes(
             "Authorization": f"Bearer {token}",
             "Content-Type": content_type,
             "Accept": "application/json",
+            **(
+                {"X-Sync-Node-ID": str(requester_node_id)}
+                if requester_node_id is not None
+                else {}
+            ),
         },
     )
     try:
@@ -778,6 +790,7 @@ def fetch_remote_changes(
     base_url: str,
     token: str,
     *,
+    requester_node_id: UUID | None = None,
     after: int,
     through: int,
     batch_size: int = 500,
@@ -787,7 +800,10 @@ def fetch_remote_changes(
     while cursor < through:
         query = urlencode({"after": cursor, "limit": batch_size})
         page = remote_request(
-            base_url, token, f"/api/sync/changes?{query}"
+            base_url,
+            token,
+            f"/api/sync/changes?{query}",
+            requester_node_id=requester_node_id,
         )
         page_changes = page.get("changes")
         if not isinstance(page_changes, list):

@@ -22,7 +22,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from redis import Redis
 from sqlalchemy import and_, case, delete, func, literal, not_, or_, select, union_all, update
 
-from app.config import get_settings
+from app.config import SyncPeerConfig, get_settings
 from app.db import SessionLocal, init_db
 from app.errors import truncate_error_message
 from app.exclusions import is_excluded
@@ -45,9 +45,11 @@ from app.models import (
     ScanSourceCount,
     Source,
     SyncNode,
+    SyncPeerLease,
     SyncPeerState,
     SyncSession,
     SyncSessionChange,
+    SyncTrustedPeer,
     UnsupportedFile,
     utc_now,
 )
@@ -107,6 +109,8 @@ from app.schemas import (
     SyncPreviewArchiveRequest,
     SyncPreviewProgress,
     SyncPreviewRequest,
+    SyncPeerLeaseRequest,
+    SyncPeerTrustRequest,
     SyncResolutionBatch,
     TrashInventory,
     TrashItemResult,
@@ -168,7 +172,6 @@ from app.synchronization import (
     remote_request_bytes,
     seed_catalog_batch,
     SYNC_JSON_RESPONSE_LIMIT,
-    validate_remote_url,
 )
 from app.processing import VIDEO_EXTENSIONS
 
@@ -943,18 +946,511 @@ def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
-def _require_sync_token(authorization: str | None = Header(default=None)) -> str:
-    if not settings.sync_token:
+def _configured_peer(peer_id: str) -> SyncPeerConfig:
+    for peer in settings.sync_peers:
+        if peer.id == peer_id:
+            return peer
+    raise HTTPException(status_code=404, detail="Sync peer is not configured")
+
+
+def _sync_peer_for_session(db, sync_session: SyncSession) -> SyncPeerConfig:
+    for peer in settings.sync_peers:
+        if peer.origin == sync_session.remote_url:
+            trusted_node_id = _trusted_peer_node_id(db, peer)
+            if trusted_node_id == sync_session.peer_node_id:
+                return peer
+    raise HTTPException(
+        status_code=409,
+        detail="The sync peer is no longer configured or trusted.",
+    )
+
+
+def _change_sync_session_lease(
+    session_id: UUID, action: Literal["renew", "release"]
+) -> dict:
+    with SessionLocal() as db:
+        sync_session = db.get(SyncSession, session_id)
+        if sync_session is None:
+            raise HTTPException(status_code=404, detail="Sync preview not found")
+        if action == "renew" and sync_session.state in {
+            "complete",
+            "cancelled",
+            "stale",
+        }:
+            raise HTTPException(
+                status_code=409, detail="This sync session is no longer active."
+            )
+        peer = _sync_peer_for_session(db, sync_session)
+        local_node_id, _ = node_identity(db)
+        db.commit()
+        try:
+            return _coordinate_peer_lease(
+                db,
+                peer,
+                sync_session.peer_node_id,
+                local_node_id,
+                sync_session.id,
+                action,
+            )
+        except (RuntimeError, ValueError) as error:
+            raise HTTPException(
+                status_code=502, detail=f"Could not {action} sync lease: {error}"
+            ) from error
+
+
+def _require_sync_session_lease(session_id: UUID) -> None:
+    result = _change_sync_session_lease(session_id, "renew")
+    if not result["acquired"]:
+        raise HTTPException(
+            status_code=409,
+            detail="The sync lease expired or was acquired by another session.",
+        )
+
+
+def _peer_for_token(token: str) -> SyncPeerConfig:
+    for peer in settings.sync_peers:
+        if hmac.compare_digest(token, peer.token.get_secret_value()):
+            return peer
+    raise HTTPException(status_code=401, detail="Invalid sync credentials")
+
+
+def _trusted_peer_node_id(db, peer: SyncPeerConfig) -> UUID | None:
+    trusted = db.get(SyncTrustedPeer, peer.id)
+    if trusted is None or trusted.remote_url != peer.origin:
+        return None
+    return trusted.node_id
+
+
+def _require_sync_control_token(
+    authorization: str | None = Header(default=None),
+) -> str:
+    if settings.sync_control_token is None:
         raise HTTPException(
             status_code=503,
-            detail="Catalog sync is disabled; configure SYNC_TOKEN on both peers.",
+            detail="Local sync controls are disabled; configure SYNC_CONTROL_TOKEN.",
         )
     scheme, _, supplied = (authorization or "").partition(" ")
-    if scheme.lower() != "bearer" or not hmac.compare_digest(
-        supplied, settings.sync_token
-    ):
-        raise HTTPException(status_code=401, detail="Invalid sync credentials")
+    expected = settings.sync_control_token.get_secret_value()
+    if scheme.lower() != "bearer" or not hmac.compare_digest(supplied, expected):
+        raise HTTPException(status_code=401, detail="Invalid local sync controls token")
     return supplied
+
+
+def _require_sync_token(
+    request: Request,
+    authorization: str | None = Header(default=None),
+    requester_node_id: UUID | None = Header(default=None, alias="X-Sync-Node-ID"),
+) -> str:
+    if not settings.sync_peers:
+        raise HTTPException(
+            status_code=503,
+            detail="Catalog sync is disabled; configure SYNC_PEERS.",
+        )
+    scheme, _, supplied = (authorization or "").partition(" ")
+    if scheme.lower() != "bearer":
+        raise HTTPException(status_code=401, detail="Invalid sync credentials")
+    peer = _peer_for_token(supplied)
+    if request.url.path in {"/api/sync/identity", "/api/sync/peer-trust"}:
+        return supplied
+    if requester_node_id is None:
+        raise HTTPException(status_code=401, detail="Missing sync peer identity")
+    with SessionLocal() as db:
+        trusted_node_id = _trusted_peer_node_id(db, peer)
+    if trusted_node_id is None:
+        raise HTTPException(status_code=403, detail="Sync peer has not been trusted")
+    if requester_node_id != trusted_node_id:
+        raise HTTPException(status_code=403, detail="Sync peer identity does not match")
+    return supplied
+
+
+def _trust_sync_peer(
+    db, peer: SyncPeerConfig, node_id: UUID, *, allow_identity_change: bool
+) -> None:
+    existing = db.get(SyncTrustedPeer, peer.id)
+    if existing is not None:
+        if existing.node_id != node_id and not allow_identity_change:
+            raise HTTPException(
+                status_code=409,
+                detail="Peer identity changed; confirm trust from the Sync page.",
+            )
+        if existing.node_id == node_id and existing.remote_url == peer.origin:
+            return
+    duplicate = db.scalar(
+        select(SyncTrustedPeer).where(
+            SyncTrustedPeer.node_id == node_id,
+            SyncTrustedPeer.peer_id != peer.id,
+        )
+    )
+    if duplicate is not None:
+        raise HTTPException(
+            status_code=409,
+            detail="This installation is already configured under another peer.",
+        )
+    if existing is None:
+        db.add(
+            SyncTrustedPeer(
+                peer_id=peer.id,
+                remote_url=peer.origin,
+                node_id=node_id,
+            )
+        )
+    else:
+        existing.remote_url = peer.origin
+        existing.node_id = node_id
+        existing.trusted_at = utc_now()
+
+
+_SYNC_PEER_LEASE_SECONDS = 90
+
+
+def _claim_local_peer_lease(
+    db, peer_node_id: UUID, owner_node_id: UUID, session_id: UUID
+) -> bool:
+    now = utc_now()
+    lease_until = now + timedelta(seconds=_SYNC_PEER_LEASE_SECONDS)
+    if db.bind.dialect.name == "postgresql":
+        from sqlalchemy.dialects.postgresql import insert
+    elif db.bind.dialect.name == "sqlite":
+        from sqlalchemy.dialects.sqlite import insert
+    else:
+        raise RuntimeError("Sync peer leases require PostgreSQL or SQLite")
+    statement = insert(SyncPeerLease).values(
+        peer_node_id=peer_node_id,
+        owner_node_id=owner_node_id,
+        session_id=session_id,
+        lease_until=lease_until,
+    )
+    statement = statement.on_conflict_do_update(
+        index_elements=[SyncPeerLease.peer_node_id],
+        set_={
+            "owner_node_id": owner_node_id,
+            "session_id": session_id,
+            "lease_until": lease_until,
+        },
+        where=or_(
+            SyncPeerLease.lease_until <= now,
+            and_(
+                SyncPeerLease.session_id == session_id,
+                SyncPeerLease.owner_node_id == owner_node_id,
+            ),
+        ),
+    )
+    acquired = db.execute(statement).rowcount == 1
+    db.commit()
+    return acquired
+
+
+def _local_peer_lease_status(db, peer_node_id: UUID) -> dict:
+    lease = db.get(SyncPeerLease, peer_node_id, populate_existing=True)
+    if lease is None:
+        return {"session_id": None, "owner_node_id": None, "lease_until": None}
+    lease_until = lease.lease_until
+    if lease_until.tzinfo is None:
+        lease_until = lease_until.replace(tzinfo=timezone.utc)
+    if lease_until <= utc_now():
+        return {"session_id": None, "owner_node_id": None, "lease_until": None}
+    return {
+        "session_id": str(lease.session_id),
+        "owner_node_id": str(lease.owner_node_id),
+        "lease_until": lease_until.isoformat(),
+    }
+
+
+def _release_local_peer_lease(
+    db, peer_node_id: UUID, owner_node_id: UUID, session_id: UUID
+) -> None:
+    db.execute(
+        delete(SyncPeerLease).where(
+            SyncPeerLease.peer_node_id == peer_node_id,
+            SyncPeerLease.owner_node_id == owner_node_id,
+            SyncPeerLease.session_id == session_id,
+        )
+    )
+    db.commit()
+
+
+def _coordinate_peer_lease(
+    db,
+    peer: SyncPeerConfig,
+    peer_node_id: UUID,
+    local_node_id: UUID,
+    session_id: UUID,
+    action: Literal["acquire", "renew", "release"],
+) -> dict:
+    if local_node_id.int < peer_node_id.int:
+        if action == "release":
+            _release_local_peer_lease(db, peer_node_id, local_node_id, session_id)
+            return {"acquired": True}
+        acquired = _claim_local_peer_lease(
+            db, peer_node_id, local_node_id, session_id
+        )
+        return {"acquired": acquired}
+
+    result = remote_request(
+        peer.origin,
+        peer.token.get_secret_value(),
+        f"/api/sync/lease/{action}",
+        method="POST",
+        body={"requester_node_id": str(local_node_id), "session_id": str(session_id)},
+        requester_node_id=local_node_id,
+    )
+    if not isinstance(result, dict) or not isinstance(result.get("acquired"), bool):
+        raise RuntimeError("Peer returned an invalid sync lease response")
+    return result
+
+
+@app.get("/api/sync/config")
+def sync_config() -> dict:
+    with SessionLocal() as db:
+        peers = []
+        for peer in settings.sync_peers:
+            peers.append(
+                {
+                    "id": peer.id,
+                    "name": peer.name,
+                    "origin": peer.origin,
+                    "trusted_node_id": _trusted_peer_node_id(db, peer),
+                }
+            )
+    return {
+        "peers": peers,
+        "control_available": settings.sync_control_token is not None,
+    }
+
+
+@app.get("/api/sync/peers/{peer_id}/status")
+def sync_peer_status(
+    peer_id: str,
+    _token: str = Depends(_require_sync_control_token),
+) -> dict:
+    peer = _configured_peer(peer_id)
+    checked_at = utc_now()
+    with SessionLocal() as db:
+        local_node_id, _ = node_identity(db)
+        trusted_node_id = _trusted_peer_node_id(db, peer)
+        db.commit()
+    try:
+        identity = _remote_sync_identity(
+            peer.origin,
+            peer.token.get_secret_value(),
+            local_node_id,
+        )
+        remote_node_id = UUID(identity["node_id"])
+    except (RuntimeError, ValueError) as error:
+        status = "unavailable"
+        status_error = str(error)
+        remote_node_id = None
+    else:
+        status_error = None
+        if trusted_node_id is None:
+            status = "trust_required"
+        elif remote_node_id != trusted_node_id:
+            status = "identity_changed"
+        else:
+            status = "online"
+
+    lease_status = {"session_id": None, "owner_node_id": None, "lease_until": None}
+    if status == "online" and remote_node_id is not None:
+        try:
+            if local_node_id.int < remote_node_id.int:
+                with SessionLocal() as db:
+                    lease_status = _local_peer_lease_status(db, remote_node_id)
+            else:
+                lease_status = remote_request(
+                    peer.origin,
+                    peer.token.get_secret_value(),
+                    f"/api/sync/lease/status?requester_node_id={local_node_id}",
+                    requester_node_id=local_node_id,
+                )
+        except (RuntimeError, ValueError) as error:
+            lease_status = {
+                "session_id": None,
+                "owner_node_id": None,
+                "lease_until": None,
+                "error": str(error),
+            }
+
+    with SessionLocal() as db:
+        session_node_id = trusted_node_id or remote_node_id
+        session_query = select(SyncSession).where(
+            SyncSession.remote_url == peer.origin,
+        )
+        if session_node_id is not None:
+            session_query = session_query.where(
+                SyncSession.peer_node_id == session_node_id
+            )
+        active_session = db.scalar(
+            session_query.where(
+                SyncSession.state.in_(
+                    (
+                        "seeding",
+                        "discovering",
+                        "conflicts",
+                        "ready",
+                        "applying_incoming",
+                        "applying_assets",
+                        "applying_outgoing",
+                    )
+                )
+            )
+            .order_by(SyncSession.created_at.desc())
+            .limit(1)
+        )
+        latest_completed = db.scalar(
+            session_query.where(SyncSession.state == "complete")
+            .order_by(SyncSession.created_at.desc())
+            .limit(1)
+        )
+        return {
+            "peer_id": peer.id,
+            "status": status,
+            "last_checked_at": checked_at,
+            "error": status_error,
+            "trusted_node_id": trusted_node_id,
+            "remote_node_id": remote_node_id,
+            "active_lease": lease_status,
+            "active_session": (
+                _sync_preview_response(active_session)
+                if active_session is not None
+                else None
+            ),
+            "latest_completed": (
+                _sync_preview_response(latest_completed)
+                if latest_completed is not None
+                else None
+            ),
+            "latest_completed_at": (
+                _sync_session_data(latest_completed).get("completed_at")
+                if latest_completed is not None
+                else None
+            ),
+        }
+
+
+@app.post("/api/sync/peers/{peer_id}/trust")
+def trust_sync_peer(
+    peer_id: str,
+    request: SyncPeerTrustRequest,
+    _token: str = Depends(_require_sync_control_token),
+) -> dict:
+    peer = _configured_peer(peer_id)
+    with SessionLocal() as db:
+        local_node_id, _ = node_identity(db)
+        db.commit()
+    try:
+        identity = _remote_sync_identity(
+            peer.origin,
+            peer.token.get_secret_value(),
+            local_node_id,
+        )
+    except (RuntimeError, ValueError) as error:
+        raise HTTPException(
+            status_code=502, detail=f"Could not verify sync peer identity: {error}"
+        ) from error
+    remote_node_id = UUID(identity["node_id"])
+    if remote_node_id != request.node_id:
+        raise HTTPException(
+            status_code=409,
+            detail="Peer identity changed; refresh status and confirm the displayed identity.",
+        )
+    try:
+        remote_request(
+            peer.origin,
+            peer.token.get_secret_value(),
+            "/api/sync/peer-trust",
+            method="POST",
+            body={"node_id": str(local_node_id)},
+            requester_node_id=local_node_id,
+        )
+    except (RuntimeError, ValueError) as error:
+        raise HTTPException(
+            status_code=502, detail=f"Could not establish reciprocal peer trust: {error}"
+        ) from error
+    with SessionLocal() as db:
+        _trust_sync_peer(db, peer, remote_node_id, allow_identity_change=True)
+        db.commit()
+    return {"peer_id": peer.id, "trusted_node_id": remote_node_id}
+
+
+@app.post("/api/sync/peer-trust")
+def accept_sync_peer_trust(
+    request: SyncPeerTrustRequest,
+    sync_requester_node_id: UUID | None = Header(
+        default=None, alias="X-Sync-Node-ID"
+    ),
+    _token: str = Depends(_require_sync_token),
+) -> dict:
+    if sync_requester_node_id is None or request.node_id != sync_requester_node_id:
+        raise HTTPException(status_code=401, detail="Missing or mismatched peer identity")
+    peer = _peer_for_token(_token)
+    try:
+        sender_identity = _remote_sync_identity(
+            peer.origin, peer.token.get_secret_value(), request.node_id
+        )
+    except (RuntimeError, ValueError) as error:
+        raise HTTPException(
+            status_code=502, detail=f"Could not verify reciprocal peer identity: {error}"
+        ) from error
+    if UUID(sender_identity["node_id"]) != request.node_id:
+        raise HTTPException(status_code=401, detail="Sync sender identity does not match")
+    with SessionLocal() as db:
+        _trust_sync_peer(db, peer, request.node_id, allow_identity_change=False)
+        db.commit()
+    return {"trusted_node_id": request.node_id}
+
+
+@app.post("/api/sync/lease/{action}")
+def coordinate_sync_peer_lease(
+    action: Literal["acquire", "renew", "release"],
+    request: SyncPeerLeaseRequest,
+    sync_requester_node_id: UUID | None = Header(
+        default=None, alias="X-Sync-Node-ID"
+    ),
+    _token: str = Depends(_require_sync_token),
+) -> dict:
+    if (
+        sync_requester_node_id is None
+        or request.requester_node_id != sync_requester_node_id
+    ):
+        raise HTTPException(status_code=401, detail="Missing or mismatched peer identity")
+    with SessionLocal() as db:
+        local_node_id, _ = node_identity(db)
+        db.commit()
+        if local_node_id.int >= request.requester_node_id.int:
+            raise HTTPException(
+                status_code=409,
+                detail="This installation is not the sync lease coordinator.",
+            )
+        if action == "release":
+            _release_local_peer_lease(
+                db, request.requester_node_id, local_node_id, request.session_id
+            )
+            return {"acquired": True}
+        acquired = _claim_local_peer_lease(
+            db, request.requester_node_id, local_node_id, request.session_id
+        )
+        status = _local_peer_lease_status(db, request.requester_node_id)
+        return {"acquired": acquired, **status}
+
+
+@app.get("/api/sync/lease/status")
+def sync_peer_lease_status(
+    requester_node_id: UUID = Query(...),
+    sync_requester_node_id: UUID | None = Header(
+        default=None, alias="X-Sync-Node-ID"
+    ),
+    _token: str = Depends(_require_sync_token),
+) -> dict:
+    if sync_requester_node_id != requester_node_id:
+        raise HTTPException(status_code=401, detail="Missing or mismatched peer identity")
+    with SessionLocal() as db:
+        local_node_id, _ = node_identity(db)
+        if local_node_id.int >= requester_node_id.int:
+            raise HTTPException(
+                status_code=409,
+                detail="This installation is not the sync lease coordinator.",
+            )
+        return _local_peer_lease_status(db, requester_node_id)
 
 
 def _preview_mappings(changes: list[dict]) -> list[dict[str, str]]:
@@ -976,6 +1472,7 @@ def _transfer_incoming_previews(
     remote_url: str,
     token: str,
     entries: list[dict[str, str]],
+    requester_node_id: UUID,
 ) -> None:
     for start in range(0, len(entries), 25):
         batch = entries[start : start + 25]
@@ -991,6 +1488,7 @@ def _transfer_incoming_previews(
                 {"photo_ids": list(mapping)}, separators=(",", ":")
             ).encode(),
             content_type="application/json",
+            requester_node_id=requester_node_id,
         )
         if len(archive) > 50 * 1024 * 1024:
             raise RuntimeError("Peer preview archive exceeded the transfer limit")
@@ -1003,6 +1501,7 @@ def _send_outgoing_previews(
     remote_url: str,
     token: str,
     changes: list[dict],
+    requester_node_id: UUID,
 ) -> None:
     entries = _preview_mappings(changes)
     for start in range(0, len(entries), 25):
@@ -1024,6 +1523,7 @@ def _send_outgoing_previews(
             f"/api/sync/previews/import?{query}",
             body=archive,
             content_type="application/zip",
+            requester_node_id=requester_node_id,
         )
 
 
@@ -1054,6 +1554,7 @@ _SYNC_CONFLICT_POLICY_VERSION = 2
 _SYNC_ADVANCE_STEPS_PER_REQUEST = 5
 _SYNC_ADVANCE_TIME_BUDGET_SECONDS = 2
 _SYNC_SESSION_RETENTION = timedelta(days=30)
+_SYNC_PEER_LEASE_DURATION = timedelta(minutes=10)
 _SYNC_INCOMING_COUNT_FIELDS = (
     "incoming_changes",
     "incoming_photos",
@@ -1231,7 +1732,6 @@ def _purge_old_sync_sessions(db) -> None:
             SyncSession.state == "complete",
         )
     ).all()
-    expired_ids.extend(completed_ids)
     if expired_ids:
         db.execute(
             delete(SyncSessionChange).where(
@@ -1239,6 +1739,12 @@ def _purge_old_sync_sessions(db) -> None:
             )
         )
         db.execute(delete(SyncSession).where(SyncSession.id.in_(expired_ids)))
+    if completed_ids:
+        db.execute(
+            delete(SyncSessionChange).where(
+                SyncSessionChange.session_id.in_(completed_ids)
+            )
+        )
 
 
 def _remote_sync_identity(base_url: str, token: str, local_node_id: UUID) -> dict:
@@ -1246,6 +1752,7 @@ def _remote_sync_identity(base_url: str, token: str, local_node_id: UUID) -> dic
         base_url,
         token,
         f"/api/sync/identity?requester_node_id={local_node_id}",
+        requester_node_id=local_node_id,
     )
     if not isinstance(result, dict) or not isinstance(result.get("node_id"), str):
         raise RuntimeError("Peer returned an invalid sync identity")
@@ -1263,8 +1770,17 @@ def _remote_sync_identity(base_url: str, token: str, local_node_id: UUID) -> dic
 @app.get("/api/sync/identity")
 def sync_identity(
     requester_node_id: UUID | None = Query(default=None),
+    sync_requester_node_id: UUID | None = Header(
+        default=None, alias="X-Sync-Node-ID"
+    ),
     _token: str = Depends(_require_sync_token),
 ) -> dict:
+    if (
+        requester_node_id is None
+        or sync_requester_node_id is None
+        or requester_node_id != sync_requester_node_id
+    ):
+        raise HTTPException(status_code=401, detail="Missing or mismatched peer identity")
     with SessionLocal() as db:
         local_node_id, sequence = node_identity(db)
         peer = (
@@ -1325,8 +1841,13 @@ def sync_changes(
 @app.post("/api/sync/receive")
 def receive_sync_changes(
     request: SyncChangeBatch,
+    sync_requester_node_id: UUID | None = Header(
+        default=None, alias="X-Sync-Node-ID"
+    ),
     _token: str = Depends(_require_sync_token),
 ) -> dict:
+    if sync_requester_node_id != request.sender_node_id:
+        raise HTTPException(status_code=401, detail="Sync sender identity does not match")
     with SessionLocal() as db:
         local_node_id, _ = node_identity(db)
         if request.sender_node_id == local_node_id:
@@ -1449,12 +1970,11 @@ async def import_sync_previews(
 @app.post("/api/sync/preview", response_model=SyncPreviewProgress)
 def preview_catalog_sync(
     request: SyncPreviewRequest,
-    token: str = Depends(_require_sync_token),
+    _token: str = Depends(_require_sync_control_token),
 ) -> SyncPreviewProgress:
-    try:
-        remote_url = validate_remote_url(request.remote_url)
-    except ValueError as error:
-        raise HTTPException(status_code=422, detail=str(error)) from error
+    peer_config = _configured_peer(request.peer_id)
+    token = peer_config.token.get_secret_value()
+    remote_url = peer_config.origin
     with SessionLocal() as db:
         local_node_id, local_sequence = node_identity(db)
         db.commit()
@@ -1466,6 +1986,17 @@ def preview_catalog_sync(
             if remote_node_id == local_node_id:
                 raise HTTPException(
                     status_code=409, detail="This installation cannot sync to itself"
+                )
+            trusted_node_id = _trusted_peer_node_id(db, peer_config)
+            if trusted_node_id is not None and trusted_node_id != remote_node_id:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Peer identity changed; confirm trust before syncing.",
+                )
+            if trusted_node_id is None:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Trust this peer before starting sync.",
                 )
         except HTTPException:
             raise
@@ -1496,8 +2027,6 @@ def preview_catalog_sync(
         ).all()
         local_peer = db.get(SyncPeerState, remote_node_id)
         for existing in active_sessions:
-            if existing.state.startswith("applying_"):
-                return _sync_preview_response(existing)
             existing_data = _sync_session_data(existing)
             if existing.state in {"seeding", "discovering"} and (
                 existing_data.get("conflict_policy_version")
@@ -1513,7 +2042,35 @@ def preview_catalog_sync(
                 != _SYNC_CONFLICT_POLICY_VERSION
             ):
                 existing.state = "stale"
+                _coordinate_peer_lease(
+                    db,
+                    peer_config,
+                    remote_node_id,
+                    local_node_id,
+                    existing.id,
+                    "release",
+                )
                 continue
+            try:
+                lease = _coordinate_peer_lease(
+                    db,
+                    peer_config,
+                    remote_node_id,
+                    local_node_id,
+                    existing.id,
+                    "renew",
+                )
+            except (RuntimeError, ValueError) as error:
+                raise HTTPException(
+                    status_code=502, detail=f"Could not renew sync lease: {error}"
+                ) from error
+            if not lease["acquired"]:
+                raise HTTPException(
+                    status_code=409,
+                    detail="The peer is coordinating another sync session.",
+                )
+            if existing.state.startswith("applying_"):
+                return _sync_preview_response(existing)
             if existing.state == "seeding":
                 return _sync_preview_response(existing)
             progress = existing_data["progress"]
@@ -1526,12 +2083,38 @@ def preview_catalog_sync(
                 != progress["incoming_start"]
             ):
                 existing.state = "stale"
+                _coordinate_peer_lease(
+                    db,
+                    peer_config,
+                    remote_node_id,
+                    local_node_id,
+                    existing.id,
+                    "release",
+                )
                 continue
             return _sync_preview_response(existing)
 
         peer = db.get(SyncPeerState, remote_node_id)
         starting_received_sequence = peer.received_sequence if peer else 0
         session_id = uuid4()
+        try:
+            lease = _coordinate_peer_lease(
+                db,
+                peer_config,
+                remote_node_id,
+                local_node_id,
+                session_id,
+                "acquire",
+            )
+        except (RuntimeError, ValueError) as error:
+            raise HTTPException(
+                status_code=502, detail=f"Could not acquire sync lease: {error}"
+            ) from error
+        if not lease["acquired"]:
+            raise HTTPException(
+                status_code=409,
+                detail="The peer is coordinating another sync session.",
+            )
         summary = {
             "counts": {
                 "incoming_changes": 0,
@@ -1595,6 +2178,8 @@ def _advance_catalog_sync_preview_once(
                 status_code=409,
                 detail="The catalog changed during preview; start a new preview.",
             )
+        local_node_id, _ = node_identity(db)
+        db.commit()
         data = _sync_session_data(sync_session)
         progress = data["progress"]
         counts = data["counts"]
@@ -1612,6 +2197,7 @@ def _advance_catalog_sync_preview_once(
                         sync_session.remote_url,
                         token,
                         "/api/sync/seed",
+                        requester_node_id=local_node_id,
                         method="POST",
                     )
                 except Exception as error:
@@ -1692,6 +2278,7 @@ def _advance_catalog_sync_preview_once(
                         sync_session.remote_url,
                         token,
                         f"/api/sync/changes?{query}",
+                        requester_node_id=local_node_id,
                     )
                 except Exception as error:
                     raise HTTPException(
@@ -1855,8 +2442,16 @@ def _advance_catalog_sync_preview_once(
 )
 def advance_catalog_sync_preview(
     session_id: UUID,
-    token: str = Depends(_require_sync_token),
+    _token: str = Depends(_require_sync_control_token),
 ) -> SyncPreviewProgress:
+    with SessionLocal() as db:
+        sync_session = db.get(SyncSession, session_id)
+        if sync_session is None:
+            raise HTTPException(status_code=404, detail="Sync preview not found")
+        if sync_session.state == "complete":
+            return _sync_preview_response(sync_session)
+        token = _sync_peer_for_session(db, sync_session).token.get_secret_value()
+    _require_sync_session_lease(session_id)
     deadline = monotonic() + _SYNC_ADVANCE_TIME_BUDGET_SECONDS
     progress = _advance_catalog_sync_preview_once(session_id, token)
     for _ in range(1, _SYNC_ADVANCE_STEPS_PER_REQUEST):
@@ -1874,8 +2469,9 @@ def sync_conflict_page(
     session_id: UUID,
     after: int = Query(default=0, ge=0),
     limit: int = Query(default=_SYNC_CONFLICT_PAGE_SIZE, ge=1, le=50),
-    _token: str = Depends(_require_sync_token),
+    _token: str = Depends(_require_sync_control_token),
 ) -> SyncConflictPage:
+    _require_sync_session_lease(session_id)
     with SessionLocal() as db:
         sync_session = db.get(SyncSession, session_id)
         if sync_session is None:
@@ -1937,12 +2533,13 @@ def sync_conflict_page(
 def save_sync_resolutions(
     session_id: UUID,
     request: SyncResolutionBatch,
-    _token: str = Depends(_require_sync_token),
+    _token: str = Depends(_require_sync_control_token),
 ) -> dict:
     if len({item.entity_key for item in request.resolutions}) != len(
         request.resolutions
     ):
         raise HTTPException(status_code=422, detail="Duplicate conflict resolution.")
+    _require_sync_session_lease(session_id)
     with SessionLocal() as db:
         sync_session = db.get(SyncSession, session_id)
         if sync_session is None:
@@ -2227,6 +2824,7 @@ def _apply_catalog_sync_once(
                         sync_session.remote_url,
                         token,
                         _preview_mappings(entries),
+                        local_node_id,
                     )
                 if asset_rows:
                     progress["assets_apply_cursor"] = asset_rows[-1].id
@@ -2277,6 +2875,7 @@ def _apply_catalog_sync_once(
                         token,
                         "/api/sync/receive",
                         method="POST",
+                        requester_node_id=local_node_id,
                         body={
                             "sender_node_id": str(local_node_id),
                             "through_sequence": through_sequence,
@@ -2297,6 +2896,7 @@ def _apply_catalog_sync_once(
                         sync_session.remote_url,
                         token,
                         outgoing,
+                        local_node_id,
                     )
                     peer.sent_sequence = max(
                         peer.sent_sequence, acknowledged_sequence
@@ -2312,6 +2912,7 @@ def _apply_catalog_sync_once(
                         peer.received_sequence, sync_session.remote_sequence
                     )
                     sync_session.state = "complete"
+                    data["completed_at"] = utc_now().isoformat()
                 _save_sync_session_data(sync_session, data)
                 db.commit()
                 if sync_session.state == "complete":
@@ -2331,19 +2932,73 @@ def _apply_catalog_sync_once(
             ) from error
 
 
-@app.post("/api/sync/{session_id}/apply")
-def apply_catalog_sync(
-    session_id: UUID,
-    request: SyncApplyRequest,
-    token: str = Depends(_require_sync_token),
+def _run_catalog_sync_apply(
+    session_id: UUID, request: SyncApplyRequest, token: str
 ) -> dict:
+    with SessionLocal() as db:
+        sync_session = db.get(SyncSession, session_id)
+        if sync_session is None:
+            raise HTTPException(status_code=404, detail="Sync preview not found")
+        is_complete = sync_session.state == "complete"
+    if is_complete:
+        _change_sync_session_lease(session_id, "release")
+    else:
+        _require_sync_session_lease(session_id)
     deadline = monotonic() + _SYNC_ADVANCE_TIME_BUDGET_SECONDS
     progress = _apply_catalog_sync_once(session_id, request, token)
     for _ in range(1, _SYNC_ADVANCE_STEPS_PER_REQUEST):
         if progress["status"] == "complete" or monotonic() >= deadline:
             break
+        _require_sync_session_lease(session_id)
         progress = _apply_catalog_sync_once(session_id, request, token)
+    if progress["status"] == "complete":
+        _change_sync_session_lease(session_id, "release")
     return progress
+
+
+@app.post("/api/sync/{session_id}/apply")
+def apply_catalog_sync(
+    session_id: UUID,
+    request: SyncApplyRequest,
+    _token: str = Depends(_require_sync_control_token),
+) -> dict:
+    with SessionLocal() as db:
+        sync_session = db.get(SyncSession, session_id)
+        if sync_session is None:
+            raise HTTPException(status_code=404, detail="Sync preview not found")
+        token = _sync_peer_for_session(db, sync_session).token.get_secret_value()
+    return _run_catalog_sync_apply(session_id, request, token)
+
+
+@app.post("/api/sync/{session_id}/lease-renew")
+def renew_sync_session_lease(
+    session_id: UUID,
+    _token: str = Depends(_require_sync_control_token),
+) -> dict:
+    _require_sync_session_lease(session_id)
+    return {"renewed": True}
+
+
+@app.post("/api/sync/{session_id}/cancel")
+def cancel_catalog_sync(
+    session_id: UUID,
+    _token: str = Depends(_require_sync_control_token),
+) -> dict:
+    with SessionLocal() as db:
+        sync_session = db.get(SyncSession, session_id)
+        if sync_session is None:
+            raise HTTPException(status_code=404, detail="Sync preview not found")
+        if sync_session.state.startswith("applying_"):
+            raise HTTPException(
+                status_code=409,
+                detail="An apply already in progress cannot be cancelled.",
+            )
+        if sync_session.state == "complete":
+            return {"status": "complete"}
+        sync_session.state = "cancelled"
+        db.commit()
+    _change_sync_session_lease(session_id, "release")
+    return {"status": "cancelled"}
 
 
 @app.get("/api/settings/exclusions", response_model=ExclusionPatternSettings)
