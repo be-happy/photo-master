@@ -26,7 +26,12 @@ import {
   type NotificationKind,
 } from "./notifications";
 import { generateSyncToken } from "./syncToken";
-import { readSyncPeerOrigin, writeSyncPeerOrigin } from "./syncPreferences";
+import {
+  readSyncPeerOrigin,
+  readSyncToken,
+  writeSyncPeerOrigin,
+  writeSyncToken,
+} from "./syncPreferences";
 
 const SYNC_BATCH_COOLDOWN_MS = 250;
 
@@ -1388,11 +1393,12 @@ function App() {
   useEffect(() => {
     try {
       setSyncRemoteUrl(readSyncPeerOrigin(window.localStorage));
+      setSyncToken(readSyncToken(window.localStorage));
     } catch (error) {
       setSyncError(
         error instanceof Error
-          ? `Could not restore the peer API origin: ${error.message}`
-          : "Could not restore the peer API origin.",
+          ? `Could not restore saved sync preferences: ${error.message}`
+          : "Could not restore saved sync preferences.",
       );
     }
   }, []);
@@ -1559,6 +1565,21 @@ function App() {
     }
   }
 
+  function updateSyncToken(value: string) {
+    setSyncToken(value);
+    setSyncTokenCopied(false);
+    setSyncError(null);
+    try {
+      writeSyncToken(value, window.localStorage);
+    } catch (error) {
+      setSyncError(
+        error instanceof Error
+          ? `Could not remember the sync token: ${error.message}`
+          : "Could not remember the sync token.",
+      );
+    }
+  }
+
   async function loadSyncConflictPage(
     sessionId: string,
     after: number,
@@ -1621,9 +1642,7 @@ function App() {
 
   function generateNewSyncToken() {
     try {
-      setSyncToken(generateSyncToken());
-      setSyncTokenCopied(false);
-      setSyncError(null);
+      updateSyncToken(generateSyncToken());
     } catch (error) {
       setSyncError(
         error instanceof Error ? error.message : "Could not generate a secure sync token.",
@@ -3207,16 +3226,13 @@ function App() {
               type="password"
               autoComplete="new-password"
               value={syncToken}
-              onChange={(event) => {
-                setSyncToken(event.target.value);
-                setSyncTokenCopied(false);
-              }}
+              onChange={(event) => updateSyncToken(event.target.value)}
               required
             />
             <div className="sync-actions">
               <span>
-                Peer origin is remembered in this browser. The token stays in page memory
-                and is not saved.
+                Peer origin and token persist in this browser's local storage. The token is not
+                encrypted; use only on a trusted device. Clear the token field to forget it.
               </span>
               <button
                 className="button primary"
