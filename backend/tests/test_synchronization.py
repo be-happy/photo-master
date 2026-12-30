@@ -886,11 +886,19 @@ def test_sync_apply_sends_saved_resolved_state_with_outgoing_changes(
     peer_id = uuid4()
     session_id = uuid4()
     entity_key = "unsupported:media/clip.mov"
+    fingerprint_key = "fingerprint:media/clip.mov"
     selected_payload = {
         "relative_path": "media/clip.mov",
         "extension": ".mov",
         "file_size": 100,
         "modified_ns": 10,
+    }
+    selected_fingerprint = {
+        "relative_path": "media/clip.mov",
+        "file_size": 400,
+        "modified_ns": 10,
+        "sha256": "a" * 64,
+        "storyboard_fingerprints": '[{"hash":"selected"}]',
     }
     sent_batches = []
 
@@ -914,36 +922,51 @@ def test_sync_apply_sends_saved_resolved_state_with_outgoing_changes(
             origin_node_id=sender_id,
             origin_sequence=1,
         )
+        synchronization.record_change(
+            db,
+            entity_type="fingerprint",
+            entity_key=fingerprint_key,
+            payload={**selected_fingerprint, "storyboard_fingerprints": '[{"hash":"old"}]'},
+            version={str(sender_id): 1},
+            origin_node_id=sender_id,
+            origin_sequence=2,
+        )
         state = db.get(SyncEntityState, entity_key)
         assert state is not None
         state.payload = json.dumps(selected_payload)
         state.version = json.dumps({str(sender_id): 2, str(peer_id): 1})
+        fingerprint_state = db.get(SyncEntityState, fingerprint_key)
+        assert fingerprint_state is not None
+        fingerprint_state.payload = json.dumps(selected_fingerprint)
+        fingerprint_state.version = json.dumps(
+            {str(sender_id): 2, str(peer_id): 1}
+        )
         db.add(
             SyncSession(
                 id=session_id,
                 peer_node_id=peer_id,
                 remote_url="https://peer.example",
-                local_sequence=1,
+                local_sequence=2,
                 remote_sequence=0,
                 remote_received_local_sequence=0,
-                outgoing_through_sequence=1,
+                outgoing_through_sequence=2,
                 state="applying_outgoing",
                 summary=json.dumps(
                     {
                         "counts": {
                             "incoming_changes": 0,
-                            "outgoing_changes": 1,
+                            "outgoing_changes": 2,
                             "incoming_photos": 0,
                             "incoming_fingerprints": 0,
                             "incoming_unsupported_files": 0,
                             "incoming_deletions": 0,
-                            "conflicts_count": 1,
+                            "conflicts_count": 2,
                         },
                         "progress": {
                             "incoming_start": 0,
                             "outgoing_apply_cursor": 0,
                             "outgoing_apply_processed": 0,
-                            "outgoing_apply_total": 1,
+                            "outgoing_apply_total": 2,
                             "assets_apply_cursor": 0,
                             "assets_apply_processed": 0,
                             "assets_apply_total": 0,
@@ -952,26 +975,25 @@ def test_sync_apply_sends_saved_resolved_state_with_outgoing_changes(
                 ),
             )
         )
-        digest = main.entity_key_digest(entity_key)
+        digests = {
+            key: main.entity_key_digest(key)
+            for key in (entity_key, fingerprint_key)
+        }
         db.add_all(
-            [
-                SyncSessionChange(
-                    session_id=session_id,
-                    direction="conflict",
-                    entity_key=entity_key,
-                    entity_key_digest=digest,
-                    sequence=1,
-                    payload=json.dumps({"entity_key": entity_key}),
+            SyncSessionChange(
+                session_id=session_id,
+                direction=direction,
+                entity_key=key,
+                entity_key_digest=digests[key],
+                sequence=sequence,
+                payload=json.dumps(
+                    {"entity_key": key}
+                    if direction == "conflict"
+                    else {"resolution": "remote"}
                 ),
-                SyncSessionChange(
-                    session_id=session_id,
-                    direction="resolution",
-                    entity_key=entity_key,
-                    entity_key_digest=digest,
-                    sequence=0,
-                    payload=json.dumps({"resolution": "remote"}),
-                ),
-            ]
+            )
+            for key, sequence in ((entity_key, 1), (fingerprint_key, 2))
+            for direction in ("conflict", "resolution")
         )
         db.commit()
 
@@ -992,6 +1014,63 @@ def test_sync_apply_sends_saved_resolved_state_with_outgoing_changes(
             "deleted": False,
         }
     ]
+    engine.dispose()
+
+
+def test_sync_apply_splits_preview_archives_under_request_limit(monkeypatch) -> None:
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine)
+    session_factory = sessionmaker(bind=engine, expire_on_commit=False)
+    monkeypatch.setattr(main, "SessionLocal", session_factory)
+    photo_ids = [uuid4() for _ in range(3)]
+    changes = [
+        {
+            "entity_type": "photo",
+            "deleted": False,
+            "payload": {
+                "photo_id": str(photo_id),
+                "relative_path": f"media/photo-{index}.jpg",
+            },
+        }
+        for index, photo_id in enumerate(photo_ids)
+    ]
+    sent_sizes = []
+    sent_photo_ids = []
+
+    monkeypatch.setattr(
+        main,
+        "build_preview_archive",
+        lambda _db, ids: b"x" * (400_000 * len(ids)),
+    )
+
+    def capture_request(_url, _token, path, **kwargs):
+        sent_sizes.append(len(kwargs["body"]))
+        sent_photo_ids.extend(
+            json.loads(parse_qs(urlsplit(path).query)["mapping"][0])
+        )
+
+    monkeypatch.setattr(main, "remote_request_bytes", capture_request)
+    main._send_outgoing_previews(
+        "https://peer.example", "peer-token", changes, uuid4()
+    )
+
+    assert sent_sizes == [400_000, 400_000, 400_000]
+    assert set(sent_photo_ids) == {str(photo_id) for photo_id in photo_ids}
+
+    monkeypatch.setattr(
+        main,
+        "build_preview_archive",
+        lambda *_args: b"x" * (main._SYNC_PREVIEW_ARCHIVE_REQUEST_MAX_BYTES + 1),
+    )
+    with pytest.raises(RuntimeError, match="single photo preview archive"):
+        main._send_outgoing_previews(
+            "https://peer.example", "peer-token", changes[:1], uuid4()
+        )
+    assert len(sent_sizes) == 3
     engine.dispose()
 
 

@@ -1506,16 +1506,9 @@ def _send_outgoing_previews(
     requester_node_id: UUID,
 ) -> None:
     entries = _preview_mappings(changes)
-    for start in range(0, len(entries), 25):
-        batch = entries[start : start + 25]
-        mapping = {
-            entry["photo_id"]: entry["relative_path"]
-            for entry in batch
-        }
-        with SessionLocal() as db:
-            archive = build_preview_archive(
-                db, [UUID(photo_id) for photo_id in mapping]
-            )
+
+    def send_batch(batch: list[dict[str, str]], archive: bytes) -> None:
+        mapping = {entry["photo_id"]: entry["relative_path"] for entry in batch}
         query = urlencode(
             {"mapping": json.dumps(mapping, separators=(",", ":"))}
         )
@@ -1527,6 +1520,38 @@ def _send_outgoing_previews(
             content_type="application/zip",
             requester_node_id=requester_node_id,
         )
+
+    def create_archive(batch: list[dict[str, str]]) -> bytes:
+        mapping = {entry["photo_id"]: entry["relative_path"] for entry in batch}
+        with SessionLocal() as db:
+            return build_preview_archive(
+                db, [UUID(photo_id) for photo_id in mapping]
+            )
+
+    pending: list[dict[str, str]] = []
+    pending_archive: bytes | None = None
+    for entry in entries:
+        candidate = pending + [entry]
+        archive = create_archive(candidate)
+        if len(archive) > _SYNC_PREVIEW_ARCHIVE_REQUEST_MAX_BYTES:
+            if not pending or pending_archive is None:
+                raise RuntimeError(
+                    "A single photo preview archive exceeds the "
+                    "768 KiB sync request limit"
+                )
+            send_batch(pending, pending_archive)
+            pending = [entry]
+            pending_archive = create_archive(pending)
+            if len(pending_archive) > _SYNC_PREVIEW_ARCHIVE_REQUEST_MAX_BYTES:
+                raise RuntimeError(
+                    "A single photo preview archive exceeds the "
+                    "768 KiB sync request limit"
+                )
+        else:
+            pending = candidate
+            pending_archive = archive
+    if pending and pending_archive is not None:
+        send_batch(pending, pending_archive)
 
 
 def _sync_conflict(
@@ -1552,6 +1577,7 @@ def _sync_conflict(
 _SYNC_PREVIEW_BATCH_SIZE = 500
 _SYNC_CONFLICT_PAGE_SIZE = 50
 _SYNC_APPLY_BATCH_SIZE = 25
+_SYNC_PREVIEW_ARCHIVE_REQUEST_MAX_BYTES = 768 * 1024
 _SYNC_CONFLICT_POLICY_VERSION = 4
 _SYNC_ADVANCE_STEPS_PER_REQUEST = 5
 _SYNC_ADVANCE_TIME_BUDGET_SECONDS = 2
@@ -2989,6 +3015,8 @@ def _apply_catalog_sync_once(
                                         f"{entity_key}"
                                     ),
                                 )
+                            if content_digest(resolved) == content_digest(change):
+                                continue
                             resolved_states_by_key[entity_key] = SyncResolvedState(
                                 entity_key=entity_key,
                                 entity_type=resolved["entity_type"],
