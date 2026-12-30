@@ -849,7 +849,8 @@ def content_digest(change: dict[str, Any]) -> str:
             payload = _normalize_photo_payload(payload)
         ignored_fields = {
             "photo": {"photo_id", "modified_at"},
-            "fingerprint": {"modified_ns"},
+            "fingerprint": {"modified_ns", "storyboard_fingerprints"},
+            "unsupported": {"modified_ns"},
         }.get(change["entity_type"], set())
         payload = {
             key: value

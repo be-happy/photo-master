@@ -112,6 +112,7 @@ from app.schemas import (
     SyncPeerLeaseRequest,
     SyncPeerTrustRequest,
     SyncResolutionBatch,
+    SyncResolvedState,
     TrashInventory,
     TrashItemResult,
     UnsupportedFileInventory,
@@ -1551,7 +1552,7 @@ def _sync_conflict(
 _SYNC_PREVIEW_BATCH_SIZE = 500
 _SYNC_CONFLICT_PAGE_SIZE = 50
 _SYNC_APPLY_BATCH_SIZE = 25
-_SYNC_CONFLICT_POLICY_VERSION = 3
+_SYNC_CONFLICT_POLICY_VERSION = 4
 _SYNC_ADVANCE_STEPS_PER_REQUEST = 5
 _SYNC_ADVANCE_TIME_BUDGET_SECONDS = 2
 _SYNC_SESSION_RETENTION = timedelta(days=30)
@@ -1872,8 +1873,75 @@ def receive_sync_changes(
                     status_code=422,
                     detail="Sync batch does not reach its declared cursor.",
                 )
+        try:
+            resolved_states = [
+                change_from_dict(
+                    {
+                        **state.model_dump(),
+                        "sequence": 1,
+                        "origin_node_id": str(request.sender_node_id),
+                        "origin_sequence": 1,
+                    }
+                )
+                for state in request.resolved_states
+            ]
+        except (TypeError, ValueError) as error:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Invalid resolved sync state: {error}",
+            ) from error
+        outgoing_keys = {change["entity_key"] for change in changes}
+        if any(state["entity_key"] not in outgoing_keys for state in resolved_states):
+            raise HTTPException(
+                status_code=422,
+                detail="A resolved sync state is not part of this change batch.",
+            )
         db.info["catalog_sync_importing"] = True
         try:
+            for resolved in resolved_states:
+                local = current_change(db, resolved["entity_key"])
+                relation = compare_versions(
+                    local["version"] if local else {},
+                    resolved["version"],
+                )
+                if relation == "local":
+                    continue
+                if relation == "equal":
+                    if (
+                        local is not None
+                        and content_digest(local) != content_digest(resolved)
+                    ):
+                        raise HTTPException(
+                            status_code=409,
+                            detail=(
+                                "Conflicting resolved catalog state: "
+                                f"{resolved['entity_key']}"
+                            ),
+                        )
+                    continue
+                if relation == "concurrent" and (
+                    local is None
+                    or content_digest(local) != content_digest(resolved)
+                ):
+                    raise HTTPException(
+                        status_code=409,
+                        detail=(
+                            "Peer catalog changed after conflict resolution: "
+                            f"{resolved['entity_key']}"
+                        ),
+                    )
+                if relation == "remote":
+                    if local is not None and content_digest(local) == content_digest(
+                        resolved
+                    ):
+                        selected = local
+                    else:
+                        apply_domain_change(db, resolved)
+                        selected = resolved
+                else:
+                    selected = local
+                append_resolved_change(db, selected, local, resolved)
+
             for change in changes:
                 local = current_change(db, change["entity_key"])
                 relation = compare_versions(
@@ -2871,6 +2939,63 @@ def _apply_catalog_sync_once(
                             status_code=500,
                             detail="Local sync send cursor is behind its journal.",
                         )
+                    resolved_states_by_key: dict[str, SyncResolvedState] = {}
+                    if outgoing:
+                        digests = [
+                            entity_key_digest(change["entity_key"])
+                            for change in outgoing
+                        ]
+                        conflicts = db.scalars(
+                            select(SyncSessionChange).where(
+                                SyncSessionChange.session_id == session_id,
+                                SyncSessionChange.direction == "conflict",
+                                SyncSessionChange.entity_key_digest.in_(digests),
+                            )
+                        ).all()
+                        resolutions = db.scalars(
+                            select(SyncSessionChange).where(
+                                SyncSessionChange.session_id == session_id,
+                                SyncSessionChange.direction == "resolution",
+                                SyncSessionChange.entity_key_digest.in_(digests),
+                            )
+                        ).all()
+                        conflicts_by_digest = {
+                            row.entity_key_digest: row for row in conflicts
+                        }
+                        resolutions_by_digest = {
+                            row.entity_key_digest: row for row in resolutions
+                        }
+                        for change in outgoing:
+                            entity_key = change["entity_key"]
+                            digest = entity_key_digest(entity_key)
+                            conflict = conflicts_by_digest.get(digest)
+                            if conflict is None:
+                                continue
+                            if conflict.entity_key != entity_key:
+                                raise RuntimeError("Sync entity-key digest collision")
+                            if digest not in resolutions_by_digest:
+                                raise HTTPException(
+                                    status_code=422,
+                                    detail=(
+                                        "A sync conflict has no saved resolution."
+                                    ),
+                                )
+                            resolved = current_change(db, entity_key)
+                            if resolved is None:
+                                raise HTTPException(
+                                    status_code=409,
+                                    detail=(
+                                        "Resolved conflict state disappeared: "
+                                        f"{entity_key}"
+                                    ),
+                                )
+                            resolved_states_by_key[entity_key] = SyncResolvedState(
+                                entity_key=entity_key,
+                                entity_type=resolved["entity_type"],
+                                payload=resolved["payload"],
+                                version=resolved["version"],
+                                deleted=resolved["deleted"],
+                            )
                     result = remote_request(
                         sync_session.remote_url,
                         token,
@@ -2881,6 +3006,10 @@ def _apply_catalog_sync_once(
                             "sender_node_id": str(local_node_id),
                             "through_sequence": through_sequence,
                             "changes": outgoing,
+                            "resolved_states": [
+                                state.model_dump(mode="json")
+                                for state in resolved_states_by_key.values()
+                            ],
                         },
                     )
                     acknowledged_sequence = result.get("received_sequence")

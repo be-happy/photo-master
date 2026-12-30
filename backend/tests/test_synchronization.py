@@ -25,6 +25,7 @@ from app.models import (
     SyncNode,
     SyncEntityState,
     SyncPeerLease,
+    SyncPeerState,
     SyncSession,
     SyncSessionChange,
     SyncTrustedPeer,
@@ -35,6 +36,7 @@ from app.schemas import (
     SyncChangeBatch,
     SyncResolution,
     SyncResolutionBatch,
+    SyncResolvedState,
 )
 from app import main
 from app import synchronization
@@ -869,6 +871,130 @@ def test_sync_apply_resumes_after_interrupted_multi_step_request(
     engine.dispose()
 
 
+def test_sync_apply_sends_saved_resolved_state_with_outgoing_changes(
+    monkeypatch,
+) -> None:
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine)
+    session_factory = sessionmaker(bind=engine, expire_on_commit=False)
+    monkeypatch.setattr(main, "SessionLocal", session_factory)
+    sender_id = uuid4()
+    peer_id = uuid4()
+    session_id = uuid4()
+    entity_key = "unsupported:media/clip.mov"
+    selected_payload = {
+        "relative_path": "media/clip.mov",
+        "extension": ".mov",
+        "file_size": 100,
+        "modified_ns": 10,
+    }
+    sent_batches = []
+
+    def remote_request(_url, _token, path, **kwargs):
+        assert path == "/api/sync/receive"
+        sent_batches.append(kwargs["body"])
+        return {"received_sequence": kwargs["body"]["through_sequence"]}
+
+    monkeypatch.setattr(main, "remote_request", remote_request)
+    monkeypatch.setattr(main, "_send_outgoing_previews", lambda *_args: None)
+
+    with session_factory() as db:
+        db.add(SyncNode(id=1, node_id=sender_id, sequence=0))
+        db.add(SyncPeerState(node_id=peer_id, received_sequence=0, sent_sequence=0))
+        synchronization.record_change(
+            db,
+            entity_type="unsupported",
+            entity_key=entity_key,
+            payload={**selected_payload, "file_size": 200},
+            version={str(sender_id): 1},
+            origin_node_id=sender_id,
+            origin_sequence=1,
+        )
+        state = db.get(SyncEntityState, entity_key)
+        assert state is not None
+        state.payload = json.dumps(selected_payload)
+        state.version = json.dumps({str(sender_id): 2, str(peer_id): 1})
+        db.add(
+            SyncSession(
+                id=session_id,
+                peer_node_id=peer_id,
+                remote_url="https://peer.example",
+                local_sequence=1,
+                remote_sequence=0,
+                remote_received_local_sequence=0,
+                outgoing_through_sequence=1,
+                state="applying_outgoing",
+                summary=json.dumps(
+                    {
+                        "counts": {
+                            "incoming_changes": 0,
+                            "outgoing_changes": 1,
+                            "incoming_photos": 0,
+                            "incoming_fingerprints": 0,
+                            "incoming_unsupported_files": 0,
+                            "incoming_deletions": 0,
+                            "conflicts_count": 1,
+                        },
+                        "progress": {
+                            "incoming_start": 0,
+                            "outgoing_apply_cursor": 0,
+                            "outgoing_apply_processed": 0,
+                            "outgoing_apply_total": 1,
+                            "assets_apply_cursor": 0,
+                            "assets_apply_processed": 0,
+                            "assets_apply_total": 0,
+                        },
+                    }
+                ),
+            )
+        )
+        digest = main.entity_key_digest(entity_key)
+        db.add_all(
+            [
+                SyncSessionChange(
+                    session_id=session_id,
+                    direction="conflict",
+                    entity_key=entity_key,
+                    entity_key_digest=digest,
+                    sequence=1,
+                    payload=json.dumps({"entity_key": entity_key}),
+                ),
+                SyncSessionChange(
+                    session_id=session_id,
+                    direction="resolution",
+                    entity_key=entity_key,
+                    entity_key_digest=digest,
+                    sequence=0,
+                    payload=json.dumps({"resolution": "remote"}),
+                ),
+            ]
+        )
+        db.commit()
+
+    result = main._apply_catalog_sync_once(
+        session_id,
+        SyncApplyRequest(confirmed=True),
+        "shared-secret",
+    )
+
+    assert result["status"] == "complete"
+    assert len(sent_batches) == 1
+    assert sent_batches[0]["resolved_states"] == [
+        {
+            "entity_key": entity_key,
+            "entity_type": "unsupported",
+            "payload": selected_payload,
+            "version": {str(sender_id): 2, str(peer_id): 1},
+            "deleted": False,
+        }
+    ]
+    engine.dispose()
+
+
 def test_sync_identity_requires_a_configured_peer_token(monkeypatch) -> None:
     engine = create_engine(
         "sqlite://",
@@ -1171,6 +1297,102 @@ def test_received_photo_import_is_idempotent_and_stays_unverified(
         assert len(db.scalars(select(SyncChange)).all()) == 2
 
 
+@pytest.mark.parametrize("resolved_file_size", [100, 200])
+def test_received_resolution_state_precedes_stale_conflicting_change(
+    tmp_path: Path, monkeypatch, resolved_file_size: int
+) -> None:
+    session_factory = _session_factory(tmp_path, monkeypatch)
+    monkeypatch.setattr(main, "SessionLocal", session_factory)
+    sender_id = uuid4()
+    receiver_id = uuid4()
+    entity_key = "unsupported:media/clip.mov"
+    local_payload = {
+        "relative_path": "media/clip.mov",
+        "extension": ".mov",
+        "file_size": 100,
+        "modified_ns": 10,
+    }
+    stale_payload = {**local_payload, "file_size": 150, "modified_ns": 20}
+    resolved_payload = {
+        **local_payload,
+        "file_size": resolved_file_size,
+        "modified_ns": 30,
+    }
+    with session_factory() as db:
+        db.info["catalog_sync_importing"] = True
+        db.add(SyncNode(id=1, node_id=receiver_id, sequence=0))
+        db.add(
+            UnsupportedFile(
+                location="library",
+                relative_path="media/clip.mov",
+                extension=".mov",
+                file_size=local_payload["file_size"],
+                modified_ns=local_payload["modified_ns"],
+                last_seen_scan_id=uuid4(),
+            )
+        )
+        db.add(
+            SyncEntityState(
+                entity_key=entity_key,
+                entity_type="unsupported",
+                payload=json.dumps(local_payload),
+                version=json.dumps({str(receiver_id): 1}),
+                deleted=False,
+                last_sequence=0,
+            )
+        )
+        db.commit()
+        db.info.pop("catalog_sync_importing", None)
+
+    result = main.receive_sync_changes(
+        SyncChangeBatch(
+            sender_node_id=sender_id,
+            through_sequence=1,
+            changes=[
+                {
+                    "sequence": 1,
+                    "origin_node_id": str(sender_id),
+                    "origin_sequence": 1,
+                    "entity_key": entity_key,
+                    "entity_type": "unsupported",
+                    "payload": stale_payload,
+                    "version": {str(sender_id): 1},
+                    "deleted": False,
+                }
+            ],
+            resolved_states=[
+                SyncResolvedState(
+                    entity_key=entity_key,
+                    entity_type="unsupported",
+                    payload=resolved_payload,
+                    version={str(sender_id): 2, str(receiver_id): 1},
+                    deleted=False,
+                )
+            ],
+        ),
+        sync_requester_node_id=sender_id,
+        _token="shared-secret",
+    )
+
+    assert result["received_sequence"] == 1
+    with session_factory() as db:
+        unsupported = db.scalar(
+            select(UnsupportedFile).where(
+                UnsupportedFile.location == "library",
+                UnsupportedFile.relative_path == "media/clip.mov",
+            )
+        )
+        assert unsupported is not None
+        assert unsupported.file_size == resolved_file_size
+        assert unsupported.modified_ns == (
+            10 if resolved_file_size == local_payload["file_size"] else 30
+        )
+        state = db.get(SyncEntityState, entity_key)
+        assert state is not None
+        assert json.loads(state.version)[str(sender_id)] == 2
+        assert db.get(SyncPeerState, sender_id).received_sequence == 1
+
+
 def test_identical_bootstrapped_records_do_not_show_conflicts() -> None:
     local = {
         "entity_key": "photo:photo.jpg",
@@ -1258,13 +1480,21 @@ def test_identical_file_fingerprints_ignore_filesystem_timestamp_conflicts() -> 
     local = {
         "entity_key": "fingerprint:photo.jpg",
         "entity_type": "fingerprint",
-        "payload": {"sha256": "a" * 64, "modified_ns": 1},
+        "payload": {
+            "sha256": "a" * 64,
+            "modified_ns": 1,
+            "storyboard_fingerprints": '[{"hash":"left"}]',
+        },
         "version": {"local-node": 1},
         "deleted": False,
     }
     remote = {
         **local,
-        "payload": {"sha256": "a" * 64, "modified_ns": 2},
+        "payload": {
+            "sha256": "a" * 64,
+            "modified_ns": 2,
+            "storyboard_fingerprints": '[{"hash":"right"}]',
+        },
         "version": {"peer-node": 1},
     }
 
@@ -1272,6 +1502,34 @@ def test_identical_file_fingerprints_ignore_filesystem_timestamp_conflicts() -> 
 
     remote["payload"]["sha256"] = "b" * 64
     assert main._sync_conflict("fingerprint:photo.jpg", local, remote) is not None
+
+
+def test_unsupported_file_modification_time_is_not_a_conflict_but_size_is() -> None:
+    local = {
+        "entity_key": "unsupported:media/clip.mov",
+        "entity_type": "unsupported",
+        "payload": {
+            "relative_path": "media/clip.mov",
+            "extension": ".mov",
+            "file_size": 100,
+            "modified_ns": 1,
+        },
+        "version": {"local-node": 1},
+        "deleted": False,
+    }
+    remote = {
+        **local,
+        "payload": {
+            **local["payload"],
+            "modified_ns": 2,
+        },
+        "version": {"peer-node": 1},
+    }
+
+    assert main._sync_conflict(local["entity_key"], local, remote) is None
+
+    remote["payload"]["file_size"] = 101
+    assert main._sync_conflict(local["entity_key"], local, remote) is not None
 
 
 def test_preview_archive_imports_only_managed_jpeg_files(

@@ -97,13 +97,41 @@ class SyncApplyRequest(BaseModel):
     confirmed: bool
 
 
+class SyncResolvedState(BaseModel):
+    entity_key: str = Field(max_length=8192)
+    entity_type: Literal["photo", "fingerprint", "unsupported"]
+    payload: dict[str, object] | None
+    version: dict[str, int]
+    deleted: bool
+
+    @model_validator(mode="after")
+    def validate_entity_state(self) -> "SyncResolvedState":
+        expected_prefix = {
+            "photo": "photo:",
+            "fingerprint": "fingerprint:",
+            "unsupported": "unsupported:",
+        }[self.entity_type]
+        if not self.entity_key.startswith(expected_prefix):
+            raise ValueError("Sync key does not match entity type")
+        if self.deleted and self.payload is not None:
+            raise ValueError("Deleted sync state must not contain a payload")
+        if not self.deleted and self.payload is None:
+            raise ValueError("Non-deleted sync state must contain a payload")
+        return self
+
+
 class SyncChangeBatch(BaseModel):
     sender_node_id: UUID
     through_sequence: int = Field(ge=0)
     changes: list[dict[str, object]] = Field(max_length=500)
+    resolved_states: list[SyncResolvedState] = Field(default_factory=list, max_length=25)
 
     @model_validator(mode="after")
     def limit_sync_batch_size(self) -> "SyncChangeBatch":
+        if len({state.entity_key for state in self.resolved_states}) != len(
+            self.resolved_states
+        ):
+            raise ValueError("Duplicate resolved sync state.")
         total_size = len(
             json.dumps(self.model_dump(mode="json"), separators=(",", ":")).encode(
                 "utf-8"
