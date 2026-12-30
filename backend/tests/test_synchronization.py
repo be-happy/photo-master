@@ -1516,6 +1516,267 @@ def test_manifest_reconciliation_merges_shared_state_and_sends_only_additions(
         assert peer.sent_sequence == 2
 
 
+def test_manifest_apply_imports_photos_before_fingerprints(
+    tmp_path: Path, monkeypatch
+) -> None:
+    session_factory = _session_factory(tmp_path, monkeypatch)
+    local_node_id = uuid4()
+    remote_node_id = uuid4()
+    photo_key = "photo:album/example.jpg"
+    fingerprint_key = "fingerprint:album/example.jpg"
+    photo_path = str(tmp_path / "album/example.jpg")
+    photo_payload = {
+        "photo_id": str(uuid4()),
+        "relative_path": "album/example.jpg",
+        "file_name": "example.jpg",
+        "file_size": 1024,
+        "modified_at": None,
+        "is_video": False,
+        "video_duration_seconds": None,
+        "video_codec": None,
+        "video_frame_count": 0,
+        "captured_at": None,
+        "camera_make": None,
+        "camera_model": None,
+        "lens_model": None,
+        "width": 800,
+        "height": 600,
+        "latitude": None,
+        "longitude": None,
+    }
+    fingerprint_payload = {
+        "relative_path": "album/example.jpg",
+        "file_size": 1024,
+        "modified_ns": 1,
+        "sha256": "a" * 64,
+        "visual_hash": None,
+        "visual_color_hash": None,
+        "visual_region_hashes": None,
+        "storyboard_fingerprints": None,
+    }
+    version = {str(remote_node_id): 1}
+    session_id = uuid4()
+    fingerprint_change = {
+        "sequence": 1,
+        "origin_node_id": str(remote_node_id),
+        "origin_sequence": 1,
+        "entity_key": fingerprint_key,
+        "entity_type": "fingerprint",
+        "payload": fingerprint_payload,
+        "version": version,
+        "deleted": False,
+    }
+    photo_change = {
+        "sequence": 2,
+        "origin_node_id": str(remote_node_id),
+        "origin_sequence": 2,
+        "entity_key": photo_key,
+        "entity_type": "photo",
+        "payload": photo_payload,
+        "version": version,
+        "deleted": False,
+    }
+    with session_factory() as db:
+        db.add(SyncNode(id=1, node_id=local_node_id, sequence=0))
+        db.add(
+            SyncSession(
+                id=session_id,
+                peer_node_id=remote_node_id,
+                remote_url="https://peer.example",
+                local_sequence=0,
+                remote_sequence=2,
+                remote_received_local_sequence=0,
+                state="applying_incoming",
+                summary=json.dumps(
+                    {
+                        "catalog_manifest_protocol": 1,
+                        "counts": {"incoming_changes": 2, "conflicts_count": 0},
+                        "progress": {
+                            "incoming_apply_cursor": 0,
+                            "incoming_photo_cursor": 0,
+                            "incoming_apply_processed": 0,
+                            "incoming_apply_total": 2,
+                            "merge_apply_cursor": 0,
+                            "merge_apply_processed": 0,
+                            "merge_apply_total": 0,
+                            "local_expected_sequence": 0,
+                            "remote_expected_sequence": 2,
+                        },
+                    }
+                ),
+            )
+        )
+        db.add_all(
+            [
+                SyncSessionChange(
+                    session_id=session_id,
+                    direction="incoming",
+                    entity_key=fingerprint_key,
+                    entity_key_digest=main.entity_key_digest(fingerprint_key),
+                    sequence=1,
+                    payload=json.dumps(fingerprint_change),
+                ),
+                SyncSessionChange(
+                    session_id=session_id,
+                    direction="incoming",
+                    entity_key=photo_key,
+                    entity_key_digest=main.entity_key_digest(photo_key),
+                    sequence=2,
+                    payload=json.dumps(photo_change),
+                ),
+            ]
+        )
+        db.commit()
+
+    monkeypatch.setattr(main, "SessionLocal", session_factory)
+    with session_factory() as db:
+        sync_session = db.get(SyncSession, session_id)
+        assert sync_session is not None
+        data = main._sync_session_data(sync_session)
+        first = main._apply_manifest_catalog_sync_once(
+            db, sync_session, data, "shared-secret"
+        )
+        photo = db.scalar(select(Photo).where(Photo.file_path == photo_path))
+        assert photo is not None
+        assert db.get(PhotoFingerprint, photo.id) is None
+        assert first["processed"] == 1
+
+        data = main._sync_session_data(sync_session)
+        second = main._apply_manifest_catalog_sync_once(
+            db, sync_session, data, "shared-secret"
+        )
+        photo = db.scalar(select(Photo).where(Photo.file_path == photo_path))
+        assert photo is not None
+        assert db.get(PhotoFingerprint, photo.id) is not None
+        assert second["processed"] == 2
+
+
+def test_manifest_outgoing_applies_photos_before_fingerprints(
+    tmp_path: Path, monkeypatch
+) -> None:
+    session_factory = _session_factory(tmp_path, monkeypatch)
+    local_node_id = uuid4()
+    remote_node_id = uuid4()
+    session_id = uuid4()
+    keys = [
+        (f"fingerprint:album/{index}.jpg", "fingerprint")
+        for index in range(25)
+    ]
+    photo_key = "photo:album/0.jpg"
+    keys.append((photo_key, "photo"))
+    sent_batches: list[list[str]] = []
+    remote_sequence = 100
+
+    def remote_request(_url, _token, path, **kwargs):
+        nonlocal remote_sequence
+        assert path == "/api/sync/reconcile/apply"
+        body = kwargs["body"]
+        assert body["expected_sequence"] == remote_sequence
+        sent_batches.append([state["entity_type"] for state in body["states"]])
+        remote_sequence += len(body["states"])
+        return {
+            "node_sequence": remote_sequence,
+            "applied_states": len(body["states"]),
+            "applied_merges": len(body["merges"]),
+        }
+
+    monkeypatch.setattr(main, "SessionLocal", session_factory)
+    monkeypatch.setattr(main, "remote_request", remote_request)
+    monkeypatch.setattr(main, "_send_outgoing_previews", lambda *_args: None)
+    with session_factory() as db:
+        db.add(SyncNode(id=1, node_id=local_node_id, sequence=26))
+        db.add(
+            SyncSession(
+                id=session_id,
+                peer_node_id=remote_node_id,
+                remote_url="https://peer.example",
+                local_sequence=26,
+                remote_sequence=100,
+                remote_received_local_sequence=0,
+                state="applying_outgoing",
+                summary=json.dumps(
+                    {
+                        "catalog_manifest_protocol": 1,
+                        "counts": {"outgoing_changes": 26, "conflicts_count": 0},
+                        "progress": {
+                            "local_expected_sequence": 26,
+                            "remote_expected_sequence": 100,
+                            "outgoing_apply_cursor": 0,
+                            "outgoing_photo_cursor": 0,
+                            "outgoing_merge_cursor": 0,
+                            "outgoing_apply_processed": 0,
+                        },
+                    }
+                ),
+            )
+        )
+        for sequence, (entity_key, entity_type) in enumerate(keys, start=1):
+            relative_path = entity_key.split(":", 1)[1]
+            payload = (
+                {
+                    "relative_path": relative_path,
+                    "file_size": 1024,
+                    "modified_ns": 1,
+                    "sha256": "a" * 64,
+                }
+                if entity_type == "fingerprint"
+                else {
+                    "relative_path": relative_path,
+                    "file_name": "0.jpg",
+                    "file_size": 1024,
+                    "is_video": False,
+                }
+            )
+            db.add(
+                SyncEntityState(
+                    entity_key=entity_key,
+                    entity_type=entity_type,
+                    payload=json.dumps(payload),
+                    version=json.dumps({str(local_node_id): 1}),
+                    deleted=False,
+                    last_sequence=sequence,
+                )
+            )
+            db.add(
+                SyncChange(
+                    sequence=sequence,
+                    origin_node_id=local_node_id,
+                    origin_sequence=sequence,
+                    entity_key=entity_key,
+                    entity_type=entity_type,
+                    payload=json.dumps(payload),
+                    version=json.dumps({str(local_node_id): 1}),
+                    deleted=False,
+                )
+            )
+            db.add(
+                SyncSessionChange(
+                    session_id=session_id,
+                    direction="outgoing",
+                    entity_key=entity_key,
+                    entity_key_digest=main.entity_key_digest(entity_key),
+                    sequence=sequence,
+                    payload="{}",
+                )
+            )
+        db.commit()
+
+    with session_factory() as db:
+        sync_session = db.get(SyncSession, session_id)
+        assert sync_session is not None
+        data = main._sync_session_data(sync_session)
+        main._apply_manifest_catalog_sync_once(
+            db, sync_session, data, "shared-secret"
+        )
+        data = main._sync_session_data(sync_session)
+        main._apply_manifest_catalog_sync_once(
+            db, sync_session, data, "shared-secret"
+        )
+
+    assert sent_batches[0] == ["photo"]
+    assert sent_batches[1] == ["fingerprint"] * 25
+
+
 def test_sync_state_batches_are_idempotent_and_commit_peer_baselines(
     tmp_path: Path, monkeypatch
 ) -> None:

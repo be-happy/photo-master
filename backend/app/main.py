@@ -1674,11 +1674,18 @@ def _sync_preview_response(sync_session: SyncSession) -> dict:
 def _sync_apply_progress_response(sync_session: SyncSession, data: dict) -> dict:
     progress = data["progress"]
     phase = sync_session.state.removeprefix("applying_")
+    if phase == "incoming" and progress.get("apply_subphase") == "versions":
+        phase = "versions"
+        processed = progress.get("merge_apply_processed", 0)
+        total = progress.get("merge_apply_total", 0)
+    else:
+        processed = progress.get(f"{phase}_apply_processed", 0)
+        total = progress.get(f"{phase}_apply_total", 0)
     return {
         "status": sync_session.state,
         "phase": phase,
-        "processed": progress.get(f"{phase}_apply_processed", 0),
-        "total": progress.get(f"{phase}_apply_total", 0),
+        "processed": processed,
+        "total": total,
         "message": "Catalog sync is progressing in bounded batches.",
     }
 
@@ -1695,6 +1702,7 @@ def _start_sync_asset_apply(db, sync_session: SyncSession, progress: dict) -> No
     ) or 0
     if data.get("catalog_manifest_protocol") == SYNC_CATALOG_MANIFEST_PROTOCOL_VERSION:
         progress["outgoing_apply_cursor"] = 0
+        progress["outgoing_photo_cursor"] = 0
         progress["outgoing_merge_cursor"] = 0
         progress["remote_expected_sequence"] = sync_session.remote_sequence
         progress["merge_apply_total"] = db.scalar(
@@ -3634,10 +3642,18 @@ def _apply_manifest_catalog_sync_once(
             )
         sync_session.state = "applying_incoming"
         progress["incoming_apply_cursor"] = 0
+        progress["incoming_photo_cursor"] = 0
         progress["incoming_apply_processed"] = 0
         progress["incoming_apply_total"] = data["counts"]["incoming_changes"]
         progress["merge_apply_cursor"] = 0
         progress["merge_apply_processed"] = 0
+        progress["merge_apply_total"] = db.scalar(
+            select(func.count()).select_from(SyncSessionChange).where(
+                SyncSessionChange.session_id == sync_session.id,
+                SyncSessionChange.direction == "merge",
+            )
+        ) or 0
+        progress["apply_subphase"] = "incoming"
         progress["local_expected_sequence"] = local_sequence
         progress["remote_expected_sequence"] = sync_session.remote_sequence
         _save_sync_session_data(sync_session, data)
@@ -3651,16 +3667,31 @@ def _apply_manifest_catalog_sync_once(
         )
 
     if sync_session.state == "applying_incoming":
-        incoming_rows = db.scalars(
+        incoming_photo_rows = db.scalars(
             select(SyncSessionChange)
             .where(
                 SyncSessionChange.session_id == sync_session.id,
                 SyncSessionChange.direction == "incoming",
-                SyncSessionChange.id > progress["incoming_apply_cursor"],
+                SyncSessionChange.entity_key.startswith("photo:"),
+                SyncSessionChange.id > progress.get("incoming_photo_cursor", 0),
             )
             .order_by(SyncSessionChange.id)
             .limit(_SYNC_APPLY_BATCH_SIZE)
         ).all()
+        incoming_rows = incoming_photo_rows
+        incoming_photo_batch = bool(incoming_photo_rows)
+        if not incoming_rows:
+            incoming_rows = db.scalars(
+                select(SyncSessionChange)
+                .where(
+                    SyncSessionChange.session_id == sync_session.id,
+                    SyncSessionChange.direction == "incoming",
+                    ~SyncSessionChange.entity_key.startswith("photo:"),
+                    SyncSessionChange.id > progress["incoming_apply_cursor"],
+                )
+                .order_by(SyncSessionChange.id)
+                .limit(_SYNC_APPLY_BATCH_SIZE)
+            ).all()
         if incoming_rows:
             digests = [row.entity_key_digest for row in incoming_rows]
             conflict_rows = db.scalars(
@@ -3732,7 +3763,10 @@ def _apply_manifest_catalog_sync_once(
                                 separators=(",", ":"),
                                 sort_keys=True,
                             )
-                progress["incoming_apply_cursor"] = incoming_rows[-1].id
+                if incoming_photo_batch:
+                    progress["incoming_photo_cursor"] = incoming_rows[-1].id
+                else:
+                    progress["incoming_apply_cursor"] = incoming_rows[-1].id
                 progress["incoming_apply_processed"] += len(incoming_rows)
                 _, progress["local_expected_sequence"] = node_identity(db)
                 _save_sync_session_data(sync_session, data)
@@ -3751,6 +3785,8 @@ def _apply_manifest_catalog_sync_once(
             .order_by(SyncSessionChange.id)
             .limit(_SYNC_PREVIEW_BATCH_SIZE)
         ).all()
+        if merge_rows:
+            progress["apply_subphase"] = "versions"
         for row in merge_rows:
             merge = json.loads(row.payload)
             local = current_change(db, merge["entity_key"])
@@ -3819,16 +3855,31 @@ def _apply_manifest_catalog_sync_once(
         return _sync_apply_progress_response(sync_session, data)
 
     if sync_session.state == "applying_outgoing":
-        outgoing_rows = db.scalars(
+        outgoing_photo_rows = db.scalars(
             select(SyncSessionChange)
             .where(
                 SyncSessionChange.session_id == sync_session.id,
                 SyncSessionChange.direction == "outgoing",
-                SyncSessionChange.id > progress["outgoing_apply_cursor"],
+                SyncSessionChange.entity_key.startswith("photo:"),
+                SyncSessionChange.id > progress.get("outgoing_photo_cursor", 0),
             )
             .order_by(SyncSessionChange.id)
             .limit(_SYNC_APPLY_BATCH_SIZE)
         ).all()
+        outgoing_rows = outgoing_photo_rows
+        outgoing_photo_batch = bool(outgoing_photo_rows)
+        if not outgoing_rows:
+            outgoing_rows = db.scalars(
+                select(SyncSessionChange)
+                .where(
+                    SyncSessionChange.session_id == sync_session.id,
+                    SyncSessionChange.direction == "outgoing",
+                    ~SyncSessionChange.entity_key.startswith("photo:"),
+                    SyncSessionChange.id > progress["outgoing_apply_cursor"],
+                )
+                .order_by(SyncSessionChange.id)
+                .limit(_SYNC_APPLY_BATCH_SIZE)
+            ).all()
         merge_rows = db.scalars(
             select(SyncSessionChange)
             .where(
@@ -3902,18 +3953,24 @@ def _apply_manifest_catalog_sync_once(
                 if row.entity_key_digest in conflicts_by_digest
                 and choices_by_digest.get(row.entity_key_digest) == "local"
             ]
-            next_out_cursor = (
+            current_state_cursor = (
                 outgoing_rows[-1].id
                 if outgoing_rows
-                else progress["outgoing_apply_cursor"]
+                else (
+                    progress.get("outgoing_photo_cursor", 0)
+                    if outgoing_photo_batch
+                    else progress["outgoing_apply_cursor"]
+                )
             )
+            next_out_cursor = current_state_cursor
             next_merge_cursor = (
                 merge_rows[-1].id
                 if merge_rows
                 else progress["outgoing_merge_cursor"]
             )
+            batch_scope = "photos" if outgoing_photo_batch else "other"
             batch_id = hashlib.sha256(
-                f"{next_out_cursor}:{next_merge_cursor}".encode()
+                f"{batch_scope}:{next_out_cursor}:{next_merge_cursor}".encode()
             ).hexdigest()[:32]
             batch = SyncStateApplyBatch(
                 sender_node_id=local_node_id,
@@ -3961,14 +4018,18 @@ def _apply_manifest_catalog_sync_once(
                 )
             progress["remote_expected_sequence"] = remote_sequence
             if outgoing_rows:
-                progress["outgoing_apply_cursor"] = outgoing_rows[-1].id
+                if outgoing_photo_batch:
+                    progress["outgoing_photo_cursor"] = outgoing_rows[-1].id
+                else:
+                    progress["outgoing_apply_cursor"] = outgoing_rows[-1].id
             if merge_rows:
                 progress["outgoing_merge_cursor"] = merge_rows[-1].id
             progress["outgoing_apply_processed"] += len(outgoing_rows) + len(merge_rows)
             _save_sync_session_data(sync_session, data)
             db.commit()
             if (
-                len(outgoing_rows) >= _SYNC_APPLY_BATCH_SIZE
+                outgoing_photo_batch
+                or len(outgoing_rows) >= _SYNC_APPLY_BATCH_SIZE
                 or len(merge_rows) >= _SYNC_PREVIEW_BATCH_SIZE
             ):
                 return _sync_apply_progress_response(sync_session, data)
