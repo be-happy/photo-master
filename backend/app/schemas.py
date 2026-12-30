@@ -120,6 +120,156 @@ class SyncResolvedState(BaseModel):
         return self
 
 
+class SyncManifestRequest(BaseModel):
+    snapshot_sequence: int = Field(ge=0)
+    after_key: str | None = Field(default=None, max_length=8192)
+    limit: int = Field(default=500, ge=1, le=500)
+
+
+class SyncManifestEntry(BaseModel):
+    entity_key: str = Field(max_length=8192)
+    entity_type: Literal["photo", "fingerprint", "unsupported"]
+    content_digest: str = Field(pattern="^[0-9a-f]{64}$")
+    version: dict[str, int]
+    deleted: bool
+    last_sequence: int = Field(ge=0)
+    sha256: str | None = Field(default=None, pattern="^[0-9a-f]{64}$")
+
+    @field_validator("version", mode="before")
+    @classmethod
+    def validate_version(cls, value: object) -> dict[str, int]:
+        if not isinstance(value, dict) or any(
+            not isinstance(node_id, str)
+            or type(counter) is not int
+            or counter < 0
+            for node_id, counter in value.items()
+        ):
+            raise ValueError("Invalid sync version vector")
+        return value
+
+
+class SyncManifestPage(BaseModel):
+    node_id: UUID
+    sequence: int = Field(ge=0)
+    total_entities: int = Field(ge=0)
+    entries: list[SyncManifestEntry] = Field(max_length=500)
+    next_cursor: str | None = Field(default=None, max_length=8192)
+
+
+class SyncStateLookupRequest(BaseModel):
+    snapshot_sequence: int = Field(ge=0)
+    entity_keys: list[str] = Field(min_length=1, max_length=25)
+
+    @field_validator("entity_keys")
+    @classmethod
+    def validate_entity_keys(cls, value: list[str]) -> list[str]:
+        if len(set(value)) != len(value):
+            raise ValueError("Duplicate sync entity key")
+        return value
+
+
+class SyncStateSnapshot(BaseModel):
+    entity_key: str = Field(max_length=8192)
+    entity_type: Literal["photo", "fingerprint", "unsupported"]
+    payload: dict[str, object] | None
+    version: dict[str, int]
+    deleted: bool
+    sequence: int = Field(ge=0)
+    origin_node_id: UUID
+    origin_sequence: int = Field(ge=1)
+
+    @field_validator("version", mode="before")
+    @classmethod
+    def validate_version(cls, value: object) -> dict[str, int]:
+        if not isinstance(value, dict) or any(
+            not isinstance(node_id, str)
+            or type(counter) is not int
+            or counter < 0
+            for node_id, counter in value.items()
+        ):
+            raise ValueError("Invalid sync version vector")
+        return value
+
+    @model_validator(mode="after")
+    def validate_entity_state(self) -> "SyncStateSnapshot":
+        expected_prefix = {
+            "photo": "photo:",
+            "fingerprint": "fingerprint:",
+            "unsupported": "unsupported:",
+        }[self.entity_type]
+        if not self.entity_key.startswith(expected_prefix):
+            raise ValueError("Sync entity key does not match its type")
+        if not self.deleted and self.payload is None:
+            raise ValueError("Live sync entities must include a payload")
+        return self
+
+
+class SyncStateLookupResponse(BaseModel):
+    node_id: UUID
+    sequence: int = Field(ge=0)
+    states: list[SyncStateSnapshot] = Field(max_length=25)
+
+
+class SyncVersionMerge(BaseModel):
+    entity_key: str = Field(max_length=8192)
+    content_digest: str = Field(pattern="^[0-9a-f]{64}$")
+    deleted: bool
+    version: dict[str, int]
+
+    @field_validator("version", mode="before")
+    @classmethod
+    def validate_version(cls, value: object) -> dict[str, int]:
+        if not isinstance(value, dict) or any(
+            not isinstance(node_id, str)
+            or type(counter) is not int
+            or counter < 0
+            for node_id, counter in value.items()
+        ):
+            raise ValueError("Invalid sync version vector")
+        return value
+
+
+class SyncStateApplyBatch(BaseModel):
+    sender_node_id: UUID
+    session_id: UUID
+    batch_id: str = Field(min_length=1, max_length=128)
+    expected_sequence: int = Field(ge=0)
+    states: list[SyncStateSnapshot] = Field(default_factory=list, max_length=25)
+    merges: list[SyncVersionMerge] = Field(default_factory=list, max_length=500)
+    resolved_entity_keys: list[str] = Field(default_factory=list, max_length=25)
+
+    @model_validator(mode="after")
+    def validate_batch(self) -> "SyncStateApplyBatch":
+        state_keys = [state.entity_key for state in self.states]
+        merge_keys = [merge.entity_key for merge in self.merges]
+        if len(set(state_keys)) != len(state_keys) or len(set(merge_keys)) != len(
+            merge_keys
+        ):
+            raise ValueError("Duplicate sync state in batch")
+        if set(state_keys) & set(merge_keys):
+            raise ValueError("A sync entity cannot be both a state and a merge")
+        if (
+            len(set(self.resolved_entity_keys)) != len(self.resolved_entity_keys)
+            or not set(self.resolved_entity_keys).issubset(state_keys)
+        ):
+            raise ValueError("Invalid resolved sync state keys")
+        total_size = len(
+            json.dumps(self.model_dump(mode="json"), separators=(",", ":")).encode(
+                "utf-8"
+            )
+        )
+        if total_size > 8 * 1024 * 1024:
+            raise ValueError("Sync state batch exceeds the 8 MiB request limit")
+        return self
+
+
+class SyncBaselineCommitRequest(BaseModel):
+    sender_node_id: UUID
+    session_id: UUID
+    sender_sequence: int = Field(ge=0)
+    expected_sequence: int = Field(ge=0)
+
+
 class SyncChangeBatch(BaseModel):
     sender_node_id: UUID
     through_sequence: int = Field(ge=0)

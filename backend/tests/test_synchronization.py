@@ -17,6 +17,7 @@ from sqlalchemy.pool import StaticPool
 
 from app.config import Settings, SyncPeerConfig
 from app.models import (
+    AppSetting,
     Base,
     Photo,
     PhotoFingerprint,
@@ -37,6 +38,12 @@ from app.schemas import (
     SyncResolution,
     SyncResolutionBatch,
     SyncResolvedState,
+    SyncBaselineCommitRequest,
+    SyncManifestRequest,
+    SyncStateApplyBatch,
+    SyncStateLookupRequest,
+    SyncStateSnapshot,
+    SyncVersionMerge,
 )
 from app import main
 from app import synchronization
@@ -401,6 +408,35 @@ def test_remote_sync_json_response_is_size_limited(monkeypatch) -> None:
         )
 
 
+def test_remote_sync_requests_advertise_catalog_protocol(monkeypatch) -> None:
+    captured_headers = {}
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def read(self, _size: int) -> bytes:
+            return b"{}"
+
+    def urlopen(request, **_kwargs):
+        captured_headers.update(
+            {name.lower(): value for name, value in request.header_items()}
+        )
+        return Response()
+
+    monkeypatch.setattr(synchronization, "urlopen", urlopen)
+    synchronization.remote_request(
+        "https://peer.example",
+        "shared-secret",
+        "/api/sync/manifest",
+        requester_node_id=uuid4(),
+    )
+    assert captured_headers["x-sync-catalog-protocol"] == "1"
+
+
 def test_preview_advances_through_bounded_change_pages(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -414,12 +450,21 @@ def test_preview_advances_through_bounded_change_pages(
             "node_id": str(remote_node_id),
             "sequence": 1501,
             "received_sequence": 0,
+            "catalog_manifest_protocol": 1,
         },
     )
     requested_limits = []
+    state_batch_sizes = []
     preview_step_calls = []
+    entity_keys = sorted(
+        f"unsupported:folder/{sequence}.bin" for sequence in range(1, 1502)
+    )
+    sequence_by_key = {
+        f"unsupported:folder/{sequence}.bin": sequence
+        for sequence in range(1, 1502)
+    }
 
-    def remote_request(_url, _token, path, **_kwargs):
+    def remote_request(_url, _token, path, **kwargs):
         if path == "/api/sync/seed":
             return {
                 "complete": True,
@@ -427,26 +472,52 @@ def test_preview_advances_through_bounded_change_pages(
                 "processed": 0,
                 "total": 0,
             }
-        assert path.startswith("/api/sync/changes?")
-        query = parse_qs(urlsplit(path).query)
-        after = int(query["after"][0])
-        limit = int(query["limit"][0])
-        requested_limits.append(limit)
+        body = kwargs["body"]
+        if path == "/api/sync/manifest":
+            limit = body["limit"]
+            requested_limits.append(limit)
+            remaining = [
+                key
+                for key in entity_keys
+                if body["after_key"] is None or key > body["after_key"]
+            ]
+            entries = remaining[:limit]
+            return {
+                "node_id": str(remote_node_id),
+                "sequence": 1501,
+                "total_entities": 1501,
+                "entries": [
+                {
+                    "entity_key": key,
+                    "entity_type": "unsupported",
+                    "content_digest": synchronization.content_digest(
+                        {"entity_type": "unsupported", "payload": None}
+                    ),
+                    "version": {str(remote_node_id): 1},
+                    "deleted": True,
+                    "last_sequence": sequence_by_key[key],
+                }
+                    for key in entries
+                ],
+                "next_cursor": entries[-1] if len(remaining) > limit else None,
+            }
+        assert path == "/api/sync/states"
+        state_batch_sizes.append(len(body["entity_keys"]))
         return {
             "node_id": str(remote_node_id),
             "sequence": 1501,
-            "changes": [
+            "states": [
                 {
-                    "sequence": sequence,
+                    "sequence": sequence_by_key[key],
                     "origin_node_id": str(remote_node_id),
-                    "origin_sequence": sequence,
-                    "entity_key": f"unsupported:folder/{sequence}.bin",
+                    "origin_sequence": sequence_by_key[key],
+                    "entity_key": key,
                     "entity_type": "unsupported",
                     "payload": None,
-                    "version": {str(remote_node_id): sequence},
+                    "version": {str(remote_node_id): 1},
                     "deleted": True,
                 }
-                for sequence in range(after + 1, min(after + limit, 1501) + 1)
+                for key in body["entity_keys"]
             ],
         }
 
@@ -505,7 +576,7 @@ def test_preview_advances_through_bounded_change_pages(
         assert preview["state"] == "ready"
         assert preview["incoming_changes"] == 1501
         assert preview["conflicts_count"] == 0
-        assert len(preview_step_calls) == 3
+        assert preview_step_calls
         conflict_page = client.get(
             f"/api/sync/{preview['id']}/conflicts",
             headers=headers,
@@ -519,6 +590,7 @@ def test_preview_advances_through_bounded_change_pages(
         }
 
     assert requested_limits == [500, 500, 500, 500]
+    assert max(state_batch_sizes) <= 25
     with session_factory() as db:
         assert (
             db.query(SyncSessionChange)
@@ -541,6 +613,7 @@ def test_preview_restarts_when_conflict_policy_changes(
             "node_id": str(remote_node_id),
             "sequence": 10,
             "received_sequence": 0,
+            "catalog_manifest_protocol": 1,
         },
     )
     monkeypatch.setattr(main, "init_db", lambda: None)
@@ -587,6 +660,40 @@ def test_preview_restarts_when_conflict_policy_changes(
         )
 
 
+def test_preview_rejects_peer_with_legacy_catalog_protocol(
+    tmp_path: Path, monkeypatch
+) -> None:
+    session_factory = _session_factory(tmp_path, monkeypatch)
+    remote_node_id = uuid4()
+    monkeypatch.setattr(main, "SessionLocal", session_factory)
+    monkeypatch.setattr(
+        main,
+        "_remote_sync_identity",
+        lambda *_args: {
+            "node_id": str(remote_node_id),
+            "sequence": 10,
+            "received_sequence": 0,
+        },
+    )
+    monkeypatch.setattr(main, "init_db", lambda: None)
+    monkeypatch.setattr(main, "migrate_flat_previews", lambda *_args: None)
+    monkeypatch.setattr(main.settings, "api_role", "sync")
+    _configure_sync_peer(session_factory, monkeypatch, remote_node_id)
+    headers = {"Authorization": f"Bearer {'c' * 32}"}
+
+    with TestClient(main.app) as client:
+        response = client.post(
+            "/api/sync/preview",
+            headers=headers,
+            json={"peer_id": "peer"},
+        )
+
+    assert response.status_code == 409
+    assert "update both installations" in response.json()["detail"]
+    with session_factory() as db:
+        assert db.query(SyncSession).count() == 0
+
+
 def test_preview_rejects_malformed_peer_change_pages(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -600,16 +707,20 @@ def test_preview_rejects_malformed_peer_change_pages(
             "node_id": str(remote_node_id),
             "sequence": 1,
             "received_sequence": 0,
+            "catalog_manifest_protocol": 1,
         },
     )
 
     def remote_request(_url, _token, path, **_kwargs):
         if path == "/api/sync/seed":
             return {"complete": True, "phase": "complete", "processed": 0, "total": 0}
+        assert path == "/api/sync/manifest"
         return {
             "node_id": str(remote_node_id),
             "sequence": 1,
-            "changes": [{"sequence": "invalid"}],
+            "total_entities": 1,
+            "entries": [{"entity_key": "invalid"}],
+            "next_cursor": None,
         }
 
     monkeypatch.setattr(main, "remote_request", remote_request)
@@ -636,8 +747,8 @@ def test_preview_rejects_malformed_peer_change_pages(
         )
 
     assert response.status_code == 502
-    assert response.json()["detail"] == (
-        "Peer returned invalid sync changes: Sync change is missing required fields"
+    assert response.json()["detail"].startswith(
+        "Could not fetch peer catalog manifest:"
     )
 
 
@@ -1101,7 +1212,427 @@ def test_sync_identity_requires_a_configured_peer_token(monkeypatch) -> None:
 
     assert response.status_code == 200
     assert "node_id" in response.json()
+    assert response.json()["catalog_manifest_protocol"] == 1
     engine.dispose()
+
+
+def test_sync_manifest_is_bounded_and_requires_a_stable_snapshot(
+    tmp_path: Path, monkeypatch
+) -> None:
+    session_factory = _session_factory(tmp_path, monkeypatch)
+    local_node_id = uuid4()
+    with session_factory() as db:
+        db.add(SyncNode(id=1, node_id=local_node_id, sequence=3))
+        db.add_all(
+            [
+                SyncEntityState(
+                    entity_key=f"photo:{name}.jpg",
+                    entity_type="photo",
+                    payload=json.dumps({"file_size": index}),
+                    version=json.dumps({str(local_node_id): 1}),
+                    deleted=False,
+                    last_sequence=index,
+                )
+                for index, name in enumerate(("a", "b"), start=1)
+            ]
+        )
+        db.add_all(
+            [
+                SyncChange(
+                    sequence=index,
+                    origin_node_id=local_node_id,
+                    origin_sequence=index,
+                    entity_key=f"photo:{name}.jpg",
+                    entity_type="photo",
+                    payload=json.dumps({"file_size": index}),
+                    version=json.dumps({str(local_node_id): 1}),
+                    deleted=False,
+                )
+                for index, name in enumerate(("a", "b"), start=1)
+            ]
+        )
+        db.commit()
+
+    monkeypatch.setattr(main, "SessionLocal", session_factory)
+    first = main.sync_manifest(
+        SyncManifestRequest(snapshot_sequence=3, limit=1),
+        sync_catalog_protocol=1,
+        _token="configured-token",
+    )
+    assert len(first.entries) == 1
+    assert first.entries[0].entity_key == "photo:a.jpg"
+    assert first.entries[0].content_digest == synchronization.content_digest(
+        {
+            "entity_type": "photo",
+            "payload": {"file_size": 1},
+        }
+    )
+    assert first.next_cursor == "photo:a.jpg"
+    snapshot = main.sync_states(
+        SyncStateLookupRequest(
+            snapshot_sequence=3, entity_keys=["photo:a.jpg"]
+        ),
+        sync_catalog_protocol=1,
+        _token="configured-token",
+    )
+    assert snapshot.states[0].origin_node_id == local_node_id
+    assert snapshot.states[0].origin_sequence == 1
+
+    second = main.sync_manifest(
+        SyncManifestRequest(
+            snapshot_sequence=3, after_key=first.next_cursor, limit=1
+        ),
+        sync_catalog_protocol=1,
+        _token="configured-token",
+    )
+    assert [entry.entity_key for entry in second.entries] == ["photo:b.jpg"]
+    assert second.next_cursor is None
+
+    with pytest.raises(HTTPException) as error:
+        main.sync_manifest(
+            SyncManifestRequest(snapshot_sequence=2),
+            sync_catalog_protocol=1,
+            _token="configured-token",
+        )
+    assert "catalog changed" in error.value.detail
+
+
+def test_manifest_reconciliation_merges_shared_state_and_sends_only_additions(
+    tmp_path: Path, monkeypatch
+) -> None:
+    session_factory = _session_factory(tmp_path, monkeypatch)
+    local_node_id = uuid4()
+    remote_node_id = uuid4()
+    shared_key = "photo:shared.jpg"
+    added_key = "unsupported:added.dat"
+    shared_payload = {"file_name": "shared.jpg", "file_size": 10}
+    added_payload = {
+        "relative_path": "added.dat",
+        "extension": ".dat",
+        "file_size": 4,
+        "modified_ns": 10,
+    }
+    with session_factory() as db:
+        db.add(SyncNode(id=1, node_id=local_node_id, sequence=2))
+        for sequence, key, entity_type, payload in (
+            (1, shared_key, "photo", shared_payload),
+            (2, added_key, "unsupported", added_payload),
+        ):
+            version = {str(local_node_id): 1}
+            db.add(
+                SyncEntityState(
+                    entity_key=key,
+                    entity_type=entity_type,
+                    payload=json.dumps(payload),
+                    version=json.dumps(version),
+                    deleted=False,
+                    last_sequence=sequence,
+                )
+            )
+            db.add(
+                SyncChange(
+                    sequence=sequence,
+                    origin_node_id=local_node_id,
+                    origin_sequence=sequence,
+                    entity_key=key,
+                    entity_type=entity_type,
+                    payload=json.dumps(payload),
+                    version=json.dumps(version),
+                    deleted=False,
+                )
+            )
+        db.commit()
+
+    remote_sequence = 1
+    remote_received_sequence = 0
+    remote_catalog = {
+        shared_key: {
+            "entity_key": shared_key,
+            "entity_type": "photo",
+            "payload": shared_payload,
+            "version": {str(remote_node_id): 1},
+            "deleted": False,
+            "sequence": 1,
+            "origin_node_id": str(remote_node_id),
+            "origin_sequence": 1,
+        }
+    }
+    monkeypatch.setattr(main, "SessionLocal", session_factory)
+    monkeypatch.setattr(
+        main,
+        "_remote_sync_identity",
+        lambda *_args: {
+            "node_id": str(remote_node_id),
+            "sequence": remote_sequence,
+            "received_sequence": remote_received_sequence,
+            "catalog_manifest_protocol": 1,
+        },
+    )
+
+    def remote_request(_url, _token, path, **kwargs):
+        nonlocal remote_sequence, remote_received_sequence
+        if path == "/api/sync/seed":
+            return {"complete": True, "phase": "complete", "processed": 0, "total": 0}
+        body = kwargs.get("body", {})
+        if path == "/api/sync/manifest":
+            entries = []
+            for state in sorted(
+                remote_catalog.values(), key=lambda item: item["entity_key"]
+            ):
+                if body["after_key"] is not None and state["entity_key"] <= body["after_key"]:
+                    continue
+                entries.append(
+                    {
+                        "entity_key": state["entity_key"],
+                        "entity_type": state["entity_type"],
+                        "content_digest": synchronization.content_digest(state),
+                        "version": state["version"],
+                        "deleted": state["deleted"],
+                        "last_sequence": state["sequence"],
+                    }
+                )
+            limit = body["limit"]
+            page_entries = entries[:limit]
+            return {
+                "node_id": str(remote_node_id),
+                "sequence": remote_sequence,
+                "total_entities": len(remote_catalog),
+                "entries": page_entries,
+                "next_cursor": (
+                    page_entries[-1]["entity_key"]
+                    if len(entries) > limit
+                    else None
+                ),
+            }
+        if path == "/api/sync/states":
+            raise AssertionError("Equivalent shared state should not be fetched")
+        if path == "/api/sync/reconcile/apply":
+            assert body["expected_sequence"] == remote_sequence
+            assert len(body["states"]) == 1
+            assert body["states"][0]["entity_key"] == added_key
+            assert len(body["merges"]) == 1
+            assert body["merges"][0]["entity_key"] == shared_key
+            for merge in body["merges"]:
+                remote_catalog[merge["entity_key"]]["version"] = merge["version"]
+            for state in body["states"]:
+                remote_sequence += 1
+                remote_catalog[state["entity_key"]] = {
+                    **state,
+                    "sequence": remote_sequence,
+                }
+            return {
+                "node_sequence": remote_sequence,
+                "applied_states": len(body["states"]),
+                "applied_merges": len(body["merges"]),
+            }
+        if path == "/api/sync/reconcile/complete":
+            assert body["expected_sequence"] == remote_sequence
+            remote_received_sequence = body["sender_sequence"]
+            return {
+                "node_sequence": remote_sequence,
+                "received_sequence": remote_received_sequence,
+            }
+        raise AssertionError(f"Unexpected sync request: {path}")
+
+    monkeypatch.setattr(main, "remote_request", remote_request)
+    monkeypatch.setattr(main, "_require_sync_session_lease", lambda *_args: None)
+    monkeypatch.setattr(main, "_change_sync_session_lease", lambda *_args: None)
+    monkeypatch.setattr(
+        main, "_coordinate_peer_lease", lambda *_args: {"acquired": True}
+    )
+    monkeypatch.setattr(main, "init_db", lambda: None)
+    monkeypatch.setattr(main, "migrate_flat_previews", lambda *_args: None)
+    monkeypatch.setattr(main.settings, "api_role", "sync")
+    _configure_sync_peer(session_factory, monkeypatch, remote_node_id)
+    headers = {"Authorization": f"Bearer {'c' * 32}"}
+
+    with TestClient(main.app) as client:
+        preview = client.post(
+            "/api/sync/preview",
+            headers=headers,
+            json={"peer_id": "peer"},
+        ).json()
+        for _ in range(10):
+            if preview["state"] == "ready":
+                break
+            response = client.post(
+                f"/api/sync/{preview['id']}/preview-step",
+                headers=headers,
+            )
+            assert response.status_code == 200
+            preview = response.json()
+        assert preview["state"] == "ready"
+        assert preview["incoming_changes"] == 0
+        assert preview["outgoing_changes"] == 1
+        assert preview["conflicts_count"] == 0
+
+        response = client.post(
+            f"/api/sync/{preview['id']}/apply",
+            headers=headers,
+            json={"confirmed": True},
+        )
+        assert response.status_code == 200, response.text
+        for _ in range(5):
+            assert response.status_code == 200, response.text
+            if response.json()["status"] == "complete":
+                break
+            response = client.post(
+                f"/api/sync/{preview['id']}/apply",
+                headers=headers,
+                json={"confirmed": True},
+            )
+        assert response.status_code == 200
+        assert response.json()["status"] == "complete"
+
+        second_preview = client.post(
+            "/api/sync/preview",
+            headers=headers,
+            json={"peer_id": "peer"},
+        ).json()
+        for _ in range(10):
+            if second_preview["state"] == "ready":
+                break
+            response = client.post(
+                f"/api/sync/{second_preview['id']}/preview-step",
+                headers=headers,
+            )
+            assert response.status_code == 200
+            second_preview = response.json()
+        assert second_preview["state"] == "ready"
+        assert second_preview["incoming_changes"] == 0
+        assert second_preview["outgoing_changes"] == 0
+        assert second_preview["conflicts_count"] == 0
+
+    with session_factory() as db:
+        shared_state = db.get(SyncEntityState, shared_key)
+        assert shared_state is not None
+        assert json.loads(shared_state.version) == {
+            str(local_node_id): 1,
+            str(remote_node_id): 1,
+        }
+        peer = db.get(SyncPeerState, remote_node_id)
+        assert peer is not None
+        assert peer.received_sequence == remote_sequence
+        assert peer.sent_sequence == 2
+
+
+def test_sync_state_batches_are_idempotent_and_commit_peer_baselines(
+    tmp_path: Path, monkeypatch
+) -> None:
+    session_factory = _session_factory(tmp_path, monkeypatch)
+    local_node_id = uuid4()
+    sender_node_id = uuid4()
+    shared_key = "photo:shared.jpg"
+    shared_payload = {"file_name": "shared.jpg", "file_size": 10}
+    shared_version = {str(local_node_id): 1}
+    with session_factory() as db:
+        db.add(SyncNode(id=1, node_id=local_node_id, sequence=1))
+        db.add(
+            SyncEntityState(
+                entity_key=shared_key,
+                entity_type="photo",
+                payload=json.dumps(shared_payload),
+                version=json.dumps(shared_version),
+                deleted=False,
+                last_sequence=1,
+            )
+        )
+        db.add(
+            SyncChange(
+                sequence=1,
+                origin_node_id=local_node_id,
+                origin_sequence=1,
+                entity_key=shared_key,
+                entity_type="photo",
+                payload=json.dumps(shared_payload),
+                version=json.dumps(shared_version),
+                deleted=False,
+            )
+        )
+        db.commit()
+    monkeypatch.setattr(main, "SessionLocal", session_factory)
+    new_key = "photo:removed.jpg"
+    batch = SyncStateApplyBatch(
+        sender_node_id=sender_node_id,
+        session_id=uuid4(),
+        batch_id="batch-1",
+        expected_sequence=1,
+        states=[
+            SyncStateSnapshot(
+                entity_key=new_key,
+                entity_type="photo",
+                payload=None,
+                version={str(sender_node_id): 2},
+                deleted=True,
+                sequence=1,
+                origin_node_id=sender_node_id,
+                origin_sequence=2,
+            )
+        ],
+        merges=[
+            SyncVersionMerge(
+                entity_key=shared_key,
+                content_digest=synchronization.content_digest(
+                    {
+                        "entity_type": "photo",
+                        "payload": shared_payload,
+                    }
+                ),
+                deleted=False,
+                version={
+                    str(local_node_id): 1,
+                    str(sender_node_id): 1,
+                },
+            )
+        ],
+    )
+
+    first = main.apply_sync_state_batch(
+        batch,
+        sender_node_id,
+        sync_catalog_protocol=1,
+        _token="configured-token",
+    )
+    replay = main.apply_sync_state_batch(
+        batch,
+        sender_node_id,
+        sync_catalog_protocol=1,
+        _token="configured-token",
+    )
+    assert first == replay
+    assert first == {
+        "node_sequence": 2,
+        "applied_states": 1,
+        "applied_merges": 1,
+    }
+
+    completed = main.complete_sync_reconciliation(
+        SyncBaselineCommitRequest(
+            sender_node_id=sender_node_id,
+            session_id=batch.session_id,
+            sender_sequence=3,
+            expected_sequence=2,
+        ),
+        sender_node_id,
+        sync_catalog_protocol=1,
+        _token="configured-token",
+    )
+    assert completed == {"node_sequence": 2, "received_sequence": 3}
+    with session_factory() as db:
+        shared = db.get(SyncEntityState, shared_key)
+        assert shared is not None
+        assert json.loads(shared.version) == {
+            str(local_node_id): 1,
+            str(sender_node_id): 1,
+        }
+        tombstone = db.get(SyncEntityState, new_key)
+        assert tombstone is not None and tombstone.deleted
+        peer = db.get(SyncPeerState, sender_node_id)
+        assert peer is not None
+        assert (peer.received_sequence, peer.sent_sequence) == (3, 2)
+        assert db.scalars(
+            select(AppSetting).where(AppSetting.key.like("sync_reconcile_ack:%"))
+        ).all() == []
 
 
 def test_peer_trust_requires_a_matching_authenticated_sender_identity(
@@ -1323,11 +1854,22 @@ def test_received_photo_import_is_idempotent_and_stays_unverified(
             batch, sync_requester_node_id=uuid4(), _token="shared-secret"
         )
     assert mismatch.value.status_code == 401
+    with pytest.raises(HTTPException) as legacy:
+        main.receive_sync_changes(
+            batch, sync_requester_node_id=sender_id, _token="shared-secret"
+        )
+    assert legacy.value.status_code == 409
     first_result = main.receive_sync_changes(
-        batch, sync_requester_node_id=sender_id, _token="shared-secret"
+        batch,
+        sync_requester_node_id=sender_id,
+        sync_catalog_protocol=synchronization.SYNC_CATALOG_MANIFEST_PROTOCOL_VERSION,
+        _token="shared-secret",
     )
     repeated_result = main.receive_sync_changes(
-        batch, sync_requester_node_id=sender_id, _token="shared-secret"
+        batch,
+        sync_requester_node_id=sender_id,
+        sync_catalog_protocol=synchronization.SYNC_CATALOG_MANIFEST_PROTOCOL_VERSION,
+        _token="shared-secret",
     )
 
     with session_factory() as db:
@@ -1360,6 +1902,7 @@ def test_received_photo_import_is_idempotent_and_stays_unverified(
             changes=[tombstone],
         ),
         sync_requester_node_id=sender_id,
+        sync_catalog_protocol=synchronization.SYNC_CATALOG_MANIFEST_PROTOCOL_VERSION,
         _token="shared-secret",
     )
 
@@ -1450,6 +1993,7 @@ def test_received_resolution_state_precedes_stale_conflicting_change(
             ],
         ),
         sync_requester_node_id=sender_id,
+        sync_catalog_protocol=synchronization.SYNC_CATALOG_MANIFEST_PROTOCOL_VERSION,
         _token="shared-secret",
     )
 

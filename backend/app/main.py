@@ -2,6 +2,7 @@ from collections import defaultdict
 from contextlib import asynccontextmanager
 from datetime import date, datetime, time, timedelta, timezone
 import errno
+import hashlib
 import hmac
 from heapq import merge as merge_sorted
 from itertools import chain
@@ -44,6 +45,8 @@ from app.models import (
     ScanPhotoContribution,
     ScanSourceCount,
     Source,
+    SyncChange,
+    SyncEntityState,
     SyncNode,
     SyncPeerLease,
     SyncPeerState,
@@ -109,6 +112,15 @@ from app.schemas import (
     SyncPreviewArchiveRequest,
     SyncPreviewProgress,
     SyncPreviewRequest,
+    SyncManifestEntry,
+    SyncManifestPage,
+    SyncManifestRequest,
+    SyncBaselineCommitRequest,
+    SyncStateApplyBatch,
+    SyncStateLookupRequest,
+    SyncStateLookupResponse,
+    SyncStateSnapshot,
+    SyncVersionMerge,
     SyncPeerLeaseRequest,
     SyncPeerTrustRequest,
     SyncResolutionBatch,
@@ -172,6 +184,7 @@ from app.synchronization import (
     remote_request,
     remote_request_bytes,
     seed_catalog_batch,
+    SYNC_CATALOG_MANIFEST_PROTOCOL_VERSION,
     SYNC_JSON_RESPONSE_LIMIT,
 )
 from app.processing import VIDEO_EXTENSIONS
@@ -1560,9 +1573,11 @@ def _sync_conflict(
     if local is None:
         return None
     relation = compare_versions(local["version"], remote["version"])
-    if relation not in {"concurrent", "equal"} or content_digest(local) == content_digest(
-        remote
-    ):
+    same_content = (
+        content_digest(local) == content_digest(remote)
+        and local["deleted"] == remote["deleted"]
+    )
+    if relation not in {"concurrent", "equal"} or same_content:
         return None
     relative_path = entity_key.split(":", 1)[1]
     return SyncConflict(
@@ -1618,14 +1633,19 @@ def _sync_preview_response(sync_session: SyncSession) -> dict:
         total = local_seed["total"] + remote_seed["total"]
         phase = "seeding"
     elif state == "discovering":
-        processed = (
-            progress["incoming_processed"] + progress["outgoing_processed"]
-        )
-        total = (
-            sync_session.remote_sequence - progress["incoming_start"]
-            + sync_session.local_sequence - progress["outgoing_start"]
-        )
-        phase = "discovering"
+        if data.get("catalog_manifest_protocol") == SYNC_CATALOG_MANIFEST_PROTOCOL_VERSION:
+            processed = progress["manifest_processed"] + progress["local_manifest_processed"]
+            total = progress["manifest_total"] + progress["local_manifest_total"]
+            phase = "manifest"
+        else:
+            processed = (
+                progress["incoming_processed"] + progress["outgoing_processed"]
+            )
+            total = (
+                sync_session.remote_sequence - progress["incoming_start"]
+                + sync_session.local_sequence - progress["outgoing_start"]
+            )
+            phase = "discovering"
     elif state == "conflicts":
         processed = progress["conflict_processed"]
         total = counts["incoming_changes"]
@@ -1664,19 +1684,40 @@ def _sync_apply_progress_response(sync_session: SyncSession, data: dict) -> dict
 
 
 def _start_sync_asset_apply(db, sync_session: SyncSession, progress: dict) -> None:
-    node_identity(db)
-    sync_session.outgoing_through_sequence = db.get(SyncNode, 1).sequence
+    _, local_sequence = node_identity(db)
+    data = _sync_session_data(sync_session)
+    sync_session.outgoing_through_sequence = local_sequence
     progress["assets_apply_total"] = db.scalar(
         select(func.count()).select_from(SyncSessionChange).where(
             SyncSessionChange.session_id == sync_session.id,
             SyncSessionChange.direction == "assets",
         )
     ) or 0
-    progress["outgoing_apply_total"] = max(
-        (sync_session.outgoing_through_sequence or 0)
-        - progress["outgoing_apply_cursor"],
-        0,
-    )
+    if data.get("catalog_manifest_protocol") == SYNC_CATALOG_MANIFEST_PROTOCOL_VERSION:
+        progress["outgoing_apply_cursor"] = 0
+        progress["outgoing_merge_cursor"] = 0
+        progress["remote_expected_sequence"] = sync_session.remote_sequence
+        progress["merge_apply_total"] = db.scalar(
+            select(func.count()).select_from(SyncSessionChange).where(
+                SyncSessionChange.session_id == sync_session.id,
+                SyncSessionChange.direction == "merge",
+            )
+        ) or 0
+        progress["outgoing_apply_total"] = (
+            db.scalar(
+                select(func.count()).select_from(SyncSessionChange).where(
+                    SyncSessionChange.session_id == sync_session.id,
+                    SyncSessionChange.direction == "outgoing",
+                )
+            )
+            or 0
+        ) + progress["merge_apply_total"]
+    else:
+        progress["outgoing_apply_total"] = max(
+            (sync_session.outgoing_through_sequence or 0)
+            - progress["outgoing_apply_cursor"],
+            0,
+        )
     sync_session.state = "applying_assets"
 
 
@@ -1745,6 +1786,361 @@ def _store_sync_change_page(
             existing.payload = json.dumps(change, separators=(",", ":"))
 
 
+def _manifest_state_snapshot(db, entity_key: str) -> dict:
+    state = db.get(SyncEntityState, entity_key)
+    if state is None:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Catalog state changed during sync preview: {entity_key}",
+        )
+    origin = db.get(SyncChange, state.last_sequence)
+    if origin is None:
+        raise RuntimeError(f"Sync state has no journal origin: {entity_key}")
+    return SyncStateSnapshot(
+        entity_key=state.entity_key,
+        entity_type=state.entity_type,
+        payload=json.loads(state.payload) if state.payload else None,
+        version=json.loads(state.version),
+        deleted=state.deleted,
+        sequence=state.last_sequence,
+        origin_node_id=origin.origin_node_id,
+        origin_sequence=origin.origin_sequence,
+    ).model_dump(mode="json")
+
+
+def _store_manifest_entry(
+    db, sync_session: SyncSession, entry: SyncManifestEntry
+) -> None:
+    digest = entity_key_digest(entry.entity_key)
+    existing = db.scalar(
+        select(SyncSessionChange).where(
+            SyncSessionChange.session_id == sync_session.id,
+            SyncSessionChange.direction == "manifest",
+            SyncSessionChange.entity_key_digest == digest,
+        )
+    )
+    if existing is not None:
+        if existing.entity_key != entry.entity_key:
+            raise RuntimeError("Sync entity-key digest collision")
+        return
+    db.add(
+        SyncSessionChange(
+            session_id=sync_session.id,
+            direction="manifest",
+            entity_key=entry.entity_key,
+            entity_key_digest=digest,
+            sequence=entry.last_sequence,
+            payload=entry.model_dump_json(),
+        )
+    )
+
+
+def _store_manifest_merge(
+    db, sync_session: SyncSession, entity_key: str, sequence: int,
+    content_hash: str, deleted: bool, version: dict[str, int]
+) -> None:
+    digest = entity_key_digest(entity_key)
+    existing = db.scalar(
+        select(SyncSessionChange).where(
+            SyncSessionChange.session_id == sync_session.id,
+            SyncSessionChange.direction == "merge",
+            SyncSessionChange.entity_key_digest == digest,
+        )
+    )
+    payload = json.dumps(
+        {
+            "entity_key": entity_key,
+            "content_digest": content_hash,
+            "deleted": deleted,
+            "version": version,
+        },
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+    if existing is not None:
+        if existing.entity_key != entity_key:
+            raise RuntimeError("Sync entity-key digest collision")
+        existing.sequence = sequence
+        existing.payload = payload
+        return
+    db.add(
+        SyncSessionChange(
+            session_id=sync_session.id,
+            direction="merge",
+            entity_key=entity_key,
+            entity_key_digest=digest,
+            sequence=sequence,
+            payload=payload,
+        )
+    )
+
+
+def _stage_manifest_remote_states(
+    db,
+    sync_session: SyncSession,
+    token: str,
+    local_node_id: UUID,
+    keys: list[str],
+    conflicts: set[str],
+    local_by_key: dict[str, dict],
+    expected_entries: dict[str, SyncManifestEntry],
+    counts: dict[str, int],
+) -> None:
+    for start in range(0, len(keys), 25):
+        batch_keys = keys[start : start + 25]
+        try:
+            raw_response = remote_request(
+                sync_session.remote_url,
+                token,
+                "/api/sync/states",
+                method="POST",
+                requester_node_id=local_node_id,
+                body={
+                    "snapshot_sequence": sync_session.remote_sequence,
+                    "entity_keys": batch_keys,
+                },
+            )
+            response = SyncStateLookupResponse.model_validate(raw_response)
+        except Exception as error:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Could not fetch peer catalog states: {error}",
+            ) from error
+        if (
+            response.node_id != sync_session.peer_node_id
+            or response.sequence != sync_session.remote_sequence
+            or {state.entity_key for state in response.states} != set(batch_keys)
+            or len(response.states) != len(batch_keys)
+        ):
+            raise HTTPException(
+                status_code=502,
+                detail="Peer returned catalog states outside the manifest snapshot.",
+            )
+        for state in response.states:
+            entry = expected_entries[state.entity_key]
+            raw_state = state.model_dump(mode="json")
+            if (
+                state.entity_type != entry.entity_type
+                or state.deleted != entry.deleted
+                or state.version != entry.version
+                or state.sequence != entry.last_sequence
+                or content_digest(raw_state) != entry.content_digest
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Peer catalog state changed after its manifest page.",
+                )
+        incoming = [
+            state.model_dump(mode="json")
+            for state in response.states
+        ]
+        _store_sync_change_page(db, sync_session, "incoming", incoming, counts)
+        for remote in incoming:
+            if remote["entity_key"] not in conflicts:
+                continue
+            conflict = _sync_conflict(
+                remote["entity_key"],
+                local_by_key[remote["entity_key"]],
+                remote,
+            )
+            if conflict is None:
+                raise RuntimeError("Manifest conflict changed during preview")
+            db.add(
+                SyncSessionChange(
+                    session_id=sync_session.id,
+                    direction="conflict",
+                    entity_key=conflict.entity_key,
+                    entity_key_digest=entity_key_digest(conflict.entity_key),
+                    sequence=remote["sequence"],
+                    payload=conflict.model_dump_json(),
+                )
+            )
+            counts["conflicts_count"] += 1
+
+
+def _advance_manifest_preview_once(
+    db,
+    sync_session: SyncSession,
+    data: dict,
+    local_node_id: UUID,
+    token: str,
+) -> None:
+    progress = data["progress"]
+    counts = data["counts"]
+    db.scalar(select(SyncNode).where(SyncNode.id == 1).with_for_update())
+    _, current_sequence = node_identity(db)
+    if current_sequence != sync_session.local_sequence:
+        sync_session.state = "stale"
+        db.commit()
+        raise HTTPException(
+            status_code=409,
+            detail="The local catalog changed during preview; start a new preview.",
+        )
+
+    if not progress["manifest_complete"]:
+        body = {
+            "snapshot_sequence": sync_session.remote_sequence,
+            "after_key": progress["manifest_cursor"],
+            "limit": _SYNC_PREVIEW_BATCH_SIZE,
+        }
+        try:
+            raw_page = remote_request(
+                sync_session.remote_url,
+                token,
+                "/api/sync/manifest",
+                method="POST",
+                requester_node_id=local_node_id,
+                body=body,
+            )
+            page = SyncManifestPage.model_validate(raw_page)
+        except Exception as error:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Could not fetch peer catalog manifest: {error}",
+            ) from error
+        if (
+            page.node_id != sync_session.peer_node_id
+            or page.sequence != sync_session.remote_sequence
+            or (
+                progress["manifest_total"] not in {0, page.total_entities}
+                and progress["manifest_processed"] > 0
+            )
+        ):
+            raise HTTPException(
+                status_code=502,
+                detail="Peer returned a manifest outside the preview snapshot.",
+            )
+        progress["manifest_total"] = page.total_entities
+        previous_cursor = progress["manifest_cursor"]
+        if any(
+            (previous_cursor is not None and entry.entity_key <= previous_cursor)
+            or (
+                index > 0
+                and entry.entity_key <= page.entries[index - 1].entity_key
+            )
+            for index, entry in enumerate(page.entries)
+        ):
+            raise HTTPException(
+                status_code=502, detail="Peer returned an invalid manifest cursor."
+            )
+        if page.next_cursor is not None and (
+            not page.entries or page.next_cursor != page.entries[-1].entity_key
+        ):
+            raise HTTPException(
+                status_code=502, detail="Peer returned an invalid manifest cursor."
+            )
+
+        keys = [entry.entity_key for entry in page.entries]
+        local_states = (
+            db.scalars(
+                select(SyncEntityState).where(SyncEntityState.entity_key.in_(keys))
+            ).all()
+            if keys
+            else []
+        )
+        local_by_key = {
+            state.entity_key: current_change(db, state.entity_key)
+            for state in local_states
+        }
+        remote_fetch_keys: list[str] = []
+        remote_expected_entries: dict[str, SyncManifestEntry] = {}
+        conflicts: set[str] = set()
+        outgoing: list[dict] = []
+        for entry in page.entries:
+            _store_manifest_entry(db, sync_session, entry)
+            local = local_by_key.get(entry.entity_key)
+            if (
+                local is not None
+                and local["entity_type"] == entry.entity_type
+                and local["deleted"] == entry.deleted
+                and content_digest(local) == entry.content_digest
+            ):
+                merged = merge_version_vectors(local["version"], entry.version)
+                if merged != local["version"] or merged != entry.version:
+                    _store_manifest_merge(
+                        db,
+                        sync_session,
+                        entry.entity_key,
+                        local["sequence"],
+                        entry.content_digest,
+                        entry.deleted,
+                        merged,
+                    )
+                continue
+            relation = (
+                "remote"
+                if local is None
+                else compare_versions(local["version"], entry.version)
+            )
+            if relation in {"remote", "concurrent", "equal"}:
+                remote_fetch_keys.append(entry.entity_key)
+                remote_expected_entries[entry.entity_key] = entry
+                if relation in {"concurrent", "equal"} and local is not None:
+                    conflicts.add(entry.entity_key)
+            if relation in {"local", "concurrent", "equal"} and local is not None:
+                outgoing.append(_manifest_state_snapshot(db, entry.entity_key))
+
+        if outgoing:
+            _store_sync_change_page(
+                db, sync_session, "outgoing", outgoing, counts
+            )
+        if remote_fetch_keys:
+            _stage_manifest_remote_states(
+                db,
+                sync_session,
+                token,
+                local_node_id,
+                remote_fetch_keys,
+                conflicts,
+                local_by_key,
+                remote_expected_entries,
+                counts,
+            )
+        progress["manifest_processed"] += len(page.entries)
+        progress["manifest_cursor"] = page.next_cursor
+        progress["manifest_complete"] = page.next_cursor is None
+        _save_sync_session_data(sync_session, data)
+        db.commit()
+        return
+
+    local_cursor = progress["local_manifest_cursor"]
+    query = select(SyncEntityState).order_by(SyncEntityState.entity_key)
+    if local_cursor is not None:
+        query = query.where(SyncEntityState.entity_key > local_cursor)
+    local_states = db.scalars(query.limit(_SYNC_PREVIEW_BATCH_SIZE)).all()
+    local_keys = [state.entity_key for state in local_states]
+    digests = [entity_key_digest(key) for key in local_keys]
+    seen_rows = (
+        db.scalars(
+            select(SyncSessionChange).where(
+                SyncSessionChange.session_id == sync_session.id,
+                SyncSessionChange.direction == "manifest",
+                SyncSessionChange.entity_key_digest.in_(digests),
+            )
+        ).all()
+        if digests
+        else []
+    )
+    seen = {row.entity_key_digest: row.entity_key for row in seen_rows}
+    outgoing = []
+    for state in local_states:
+        digest = entity_key_digest(state.entity_key)
+        seen_key = seen.get(digest)
+        if seen_key is not None and seen_key != state.entity_key:
+            raise RuntimeError("Sync entity-key digest collision")
+        if seen_key is None:
+            outgoing.append(_manifest_state_snapshot(db, state.entity_key))
+    if outgoing:
+        _store_sync_change_page(db, sync_session, "outgoing", outgoing, counts)
+    progress["local_manifest_processed"] += len(local_states)
+    if local_states:
+        progress["local_manifest_cursor"] = local_states[-1].entity_key
+    if len(local_states) < _SYNC_PREVIEW_BATCH_SIZE:
+        sync_session.state = "ready"
+    _save_sync_session_data(sync_session, data)
+    db.commit()
+
+
 def _purge_old_sync_sessions(db) -> None:
     cutoff = utc_now() - _SYNC_SESSION_RETENTION
     expired_ids = db.scalars(
@@ -1792,6 +2188,13 @@ def _remote_sync_identity(base_url: str, token: str, local_node_id: UUID) -> dic
         value = result.get(field)
         if not isinstance(value, int) or isinstance(value, bool) or value < 0:
             raise RuntimeError("Peer returned an invalid sync identity")
+    protocol_version = result.get("catalog_manifest_protocol")
+    if protocol_version is not None and (
+        not isinstance(protocol_version, int)
+        or isinstance(protocol_version, bool)
+        or protocol_version < 0
+    ):
+        raise RuntimeError("Peer returned an invalid sync identity")
     return result
 
 
@@ -1821,6 +2224,7 @@ def sync_identity(
             "node_id": str(local_node_id),
             "sequence": sequence,
             "received_sequence": peer.received_sequence if peer else 0,
+            "catalog_manifest_protocol": SYNC_CATALOG_MANIFEST_PROTOCOL_VERSION,
         }
 
 
@@ -1866,16 +2270,372 @@ def sync_changes(
         return response
 
 
+@app.post("/api/sync/manifest")
+def sync_manifest(
+    request: SyncManifestRequest,
+    sync_catalog_protocol: int | None = Header(
+        default=None, alias="X-Sync-Catalog-Protocol"
+    ),
+    _token: str = Depends(_require_sync_token),
+) -> SyncManifestPage:
+    if sync_catalog_protocol != SYNC_CATALOG_MANIFEST_PROTOCOL_VERSION:
+        raise HTTPException(
+            status_code=409,
+            detail="Peer does not support catalog-manifest sync.",
+        )
+    with SessionLocal() as db:
+        db.scalar(select(SyncNode).where(SyncNode.id == 1).with_for_update())
+        local_node_id, sequence = node_identity(db)
+        if request.snapshot_sequence != sequence:
+            raise HTTPException(
+                status_code=409,
+                detail="The catalog changed after the manifest snapshot was taken.",
+            )
+        query = select(SyncEntityState).order_by(SyncEntityState.entity_key)
+        if request.after_key is not None:
+            query = query.where(SyncEntityState.entity_key > request.after_key)
+        states = db.scalars(query.limit(request.limit + 1)).all()
+        has_more = len(states) > request.limit
+        states = states[: request.limit]
+        entries = []
+        for state in states:
+            change = {
+                "entity_key": state.entity_key,
+                "entity_type": state.entity_type,
+                "payload": json.loads(state.payload) if state.payload else None,
+                "version": json.loads(state.version),
+                "deleted": state.deleted,
+            }
+            entries.append(
+                SyncManifestEntry(
+                    entity_key=state.entity_key,
+                    entity_type=state.entity_type,
+                    content_digest=content_digest(change),
+                    version=change["version"],
+                    deleted=state.deleted,
+                    last_sequence=state.last_sequence,
+                    sha256=(change["payload"] or {}).get("sha256"),
+                )
+            )
+        page = SyncManifestPage(
+            node_id=local_node_id,
+            sequence=sequence,
+            total_entities=db.scalar(
+                select(func.count()).select_from(SyncEntityState)
+            )
+            or 0,
+            entries=entries,
+            next_cursor=entries[-1].entity_key if has_more else None,
+        )
+        while (
+            len(
+                json.dumps(
+                    page.model_dump(mode="json"), separators=(",", ":")
+                ).encode("utf-8")
+            )
+            > SYNC_JSON_RESPONSE_LIMIT
+            and len(page.entries) > 1
+        ):
+            page.entries.pop()
+            page.next_cursor = page.entries[-1].entity_key
+        if (
+            len(
+                json.dumps(
+                    page.model_dump(mode="json"), separators=(",", ":")
+                ).encode("utf-8")
+            )
+            > SYNC_JSON_RESPONSE_LIMIT
+        ):
+            raise HTTPException(
+                status_code=413,
+                detail="A single sync manifest entry exceeds the 8 MiB response limit.",
+            )
+        db.commit()
+        return page
+
+
+@app.post("/api/sync/states")
+def sync_states(
+    request: SyncStateLookupRequest,
+    sync_catalog_protocol: int | None = Header(
+        default=None, alias="X-Sync-Catalog-Protocol"
+    ),
+    _token: str = Depends(_require_sync_token),
+) -> SyncStateLookupResponse:
+    if sync_catalog_protocol != SYNC_CATALOG_MANIFEST_PROTOCOL_VERSION:
+        raise HTTPException(
+            status_code=409,
+            detail="Peer does not support catalog-manifest sync.",
+        )
+    with SessionLocal() as db:
+        db.scalar(select(SyncNode).where(SyncNode.id == 1).with_for_update())
+        local_node_id, sequence = node_identity(db)
+        if request.snapshot_sequence != sequence:
+            raise HTTPException(
+                status_code=409,
+                detail="The catalog changed after the manifest snapshot was taken.",
+            )
+        states = db.scalars(
+            select(SyncEntityState).where(
+                SyncEntityState.entity_key.in_(request.entity_keys)
+            )
+        ).all()
+        state_by_key = {state.entity_key: state for state in states}
+        if len(state_by_key) != len(request.entity_keys):
+            raise HTTPException(
+                status_code=409,
+                detail="The requested catalog state changed after the manifest snapshot was taken.",
+            )
+        snapshots = []
+        for entity_key in request.entity_keys:
+            state = state_by_key[entity_key]
+            origin = db.get(SyncChange, state.last_sequence)
+            if origin is None:
+                raise RuntimeError(
+                    f"Sync state has no journal origin: {state.entity_key}"
+                )
+            snapshots.append(
+                SyncStateSnapshot(
+                    entity_key=state.entity_key,
+                    entity_type=state.entity_type,
+                    payload=json.loads(state.payload) if state.payload else None,
+                    version=json.loads(state.version),
+                    deleted=state.deleted,
+                    sequence=state.last_sequence,
+                    origin_node_id=origin.origin_node_id,
+                    origin_sequence=origin.origin_sequence,
+                )
+            )
+        response = SyncStateLookupResponse(
+            node_id=local_node_id,
+            sequence=sequence,
+            states=snapshots,
+        )
+        if len(
+            json.dumps(
+                response.model_dump(mode="json"), separators=(",", ":")
+            ).encode("utf-8")
+        ) > SYNC_JSON_RESPONSE_LIMIT:
+            raise HTTPException(
+                status_code=413,
+                detail="The requested sync states exceed the 8 MiB response limit.",
+            )
+        db.commit()
+        return response
+
+
+@app.post("/api/sync/reconcile/apply")
+def apply_sync_state_batch(
+    request: SyncStateApplyBatch,
+    sync_requester_node_id: UUID | None = Header(
+        default=None, alias="X-Sync-Node-ID"
+    ),
+    sync_catalog_protocol: int | None = Header(
+        default=None, alias="X-Sync-Catalog-Protocol"
+    ),
+    _token: str = Depends(_require_sync_token),
+) -> dict:
+    if sync_requester_node_id != request.sender_node_id:
+        raise HTTPException(status_code=401, detail="Sync sender identity does not match")
+    if sync_catalog_protocol != SYNC_CATALOG_MANIFEST_PROTOCOL_VERSION:
+        raise HTTPException(
+            status_code=409,
+            detail="Peer does not support catalog-manifest sync.",
+        )
+    with SessionLocal() as db:
+        db.scalar(select(SyncNode).where(SyncNode.id == 1).with_for_update())
+        receipt_scope = hashlib.sha256(
+            f"{request.sender_node_id}:{request.session_id}".encode()
+        ).hexdigest()
+        receipt_key = f"sync_reconcile_ack:{receipt_scope}"
+        request_fingerprint = hashlib.sha256(
+            json.dumps(
+                request.model_dump(mode="json"),
+                separators=(",", ":"),
+                sort_keys=True,
+            ).encode()
+        ).hexdigest()
+        receipt = db.get(AppSetting, receipt_key)
+        if receipt is not None:
+            saved_receipt = json.loads(receipt.value)
+            if saved_receipt.get("batch_id") == request.batch_id:
+                if saved_receipt.get("fingerprint") != request_fingerprint:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Sync batch ID was reused with different content.",
+                    )
+                return saved_receipt["result"]
+        local_node_id, local_sequence = node_identity(db)
+        if request.sender_node_id == local_node_id:
+            raise HTTPException(status_code=409, detail="Cannot sync an installation to itself")
+        if request.expected_sequence != local_sequence:
+            raise HTTPException(
+                status_code=409,
+                detail="Peer catalog changed during state reconciliation.",
+            )
+        force_keys = set(request.resolved_entity_keys)
+        db.info["catalog_sync_importing"] = True
+        try:
+            for snapshot in request.states:
+                change = change_from_dict(snapshot.model_dump(mode="json"))
+                local = current_change(db, change["entity_key"])
+                same_content = (
+                    local is not None
+                    and local["deleted"] == change["deleted"]
+                    and content_digest(local) == content_digest(change)
+                )
+                relation = compare_versions(
+                    local["version"] if local else {}, change["version"]
+                )
+                if change["entity_key"] in force_keys and not same_content:
+                    apply_domain_change(db, change)
+                    append_resolved_change(db, change, local, change)
+                elif relation == "remote" and not same_content:
+                    apply_domain_change(db, change)
+                    append_imported_change(db, change)
+                elif relation in {"concurrent", "equal"} and not same_content:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=(
+                            "Peer catalog changed after conflict resolution: "
+                            f"{change['entity_key']}"
+                        ),
+                    )
+                elif local is not None and relation in {
+                    "remote",
+                    "concurrent",
+                    "equal",
+                }:
+                    state = db.get(SyncEntityState, change["entity_key"])
+                    if state is not None:
+                        state.version = json.dumps(
+                            merge_version_vectors(local["version"], change["version"]),
+                            separators=(",", ":"),
+                            sort_keys=True,
+                        )
+
+            for merge in request.merges:
+                local = current_change(db, merge.entity_key)
+                if (
+                    local is None
+                    or local["deleted"] != merge.deleted
+                    or content_digest(local) != merge.content_digest
+                ):
+                    raise HTTPException(
+                        status_code=409,
+                        detail=(
+                            "Peer catalog changed during version reconciliation: "
+                            f"{merge.entity_key}"
+                        ),
+                    )
+                state = db.get(SyncEntityState, merge.entity_key)
+                if state is not None:
+                    state.version = json.dumps(
+                        merge_version_vectors(local["version"], merge.version),
+                        separators=(",", ":"),
+                        sort_keys=True,
+                    )
+            db.flush()
+            _, local_sequence = node_identity(db)
+            result = {
+                "node_sequence": local_sequence,
+                "applied_states": len(request.states),
+                "applied_merges": len(request.merges),
+            }
+            saved_receipt = {
+                "batch_id": request.batch_id,
+                "fingerprint": request_fingerprint,
+                "result": result,
+            }
+            if receipt is None:
+                db.add(
+                    AppSetting(
+                        key=receipt_key,
+                        value=json.dumps(saved_receipt, separators=(",", ":")),
+                    )
+                )
+            else:
+                receipt.value = json.dumps(saved_receipt, separators=(",", ":"))
+            db.commit()
+            return result
+        finally:
+            db.info.pop("catalog_sync_importing", None)
+
+
+@app.post("/api/sync/reconcile/complete")
+def complete_sync_reconciliation(
+    request: SyncBaselineCommitRequest,
+    sync_requester_node_id: UUID | None = Header(
+        default=None, alias="X-Sync-Node-ID"
+    ),
+    sync_catalog_protocol: int | None = Header(
+        default=None, alias="X-Sync-Catalog-Protocol"
+    ),
+    _token: str = Depends(_require_sync_token),
+) -> dict:
+    if sync_requester_node_id != request.sender_node_id:
+        raise HTTPException(status_code=401, detail="Sync sender identity does not match")
+    if sync_catalog_protocol != SYNC_CATALOG_MANIFEST_PROTOCOL_VERSION:
+        raise HTTPException(
+            status_code=409,
+            detail="Peer does not support catalog-manifest sync.",
+        )
+    with SessionLocal() as db:
+        db.scalar(
+            select(SyncNode)
+            .where(SyncNode.id == 1)
+            .with_for_update()
+        )
+        local_node_id, local_sequence = node_identity(db)
+        if request.sender_node_id == local_node_id:
+            raise HTTPException(status_code=409, detail="Cannot sync an installation to itself")
+        if request.expected_sequence != local_sequence:
+            raise HTTPException(
+                status_code=409,
+                detail="Peer catalog changed before reconciliation completed.",
+            )
+        peer = db.get(SyncPeerState, request.sender_node_id)
+        if peer is None:
+            peer = SyncPeerState(node_id=request.sender_node_id)
+            db.add(peer)
+        peer.received_sequence = max(
+            peer.received_sequence or 0, request.sender_sequence
+        )
+        peer.sent_sequence = max(peer.sent_sequence or 0, local_sequence)
+        receipt_scope = hashlib.sha256(
+            f"{request.sender_node_id}:{request.session_id}".encode()
+        ).hexdigest()
+        receipt = db.get(AppSetting, f"sync_reconcile_ack:{receipt_scope}")
+        if receipt is not None:
+            db.delete(receipt)
+        db.commit()
+        return {
+            "node_sequence": local_sequence,
+            "received_sequence": peer.received_sequence,
+        }
+
+
 @app.post("/api/sync/receive")
 def receive_sync_changes(
     request: SyncChangeBatch,
     sync_requester_node_id: UUID | None = Header(
         default=None, alias="X-Sync-Node-ID"
     ),
+    sync_catalog_protocol: int | None = Header(
+        default=None, alias="X-Sync-Catalog-Protocol"
+    ),
     _token: str = Depends(_require_sync_token),
 ) -> dict:
     if sync_requester_node_id != request.sender_node_id:
         raise HTTPException(status_code=401, detail="Sync sender identity does not match")
+    if sync_catalog_protocol != SYNC_CATALOG_MANIFEST_PROTOCOL_VERSION:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Peer does not support catalog-manifest sync; "
+                "update both installations before syncing."
+            ),
+        )
     with SessionLocal() as db:
         local_node_id, _ = node_identity(db)
         if request.sender_node_id == local_node_id:
@@ -2077,6 +2837,17 @@ def preview_catalog_sync(
             remote_identity = _remote_sync_identity(
                 remote_url, token, local_node_id
             )
+            if (
+                remote_identity.get("catalog_manifest_protocol")
+                != SYNC_CATALOG_MANIFEST_PROTOCOL_VERSION
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "The peer does not support catalog-manifest sync; "
+                        "update both installations before syncing."
+                    ),
+                )
             remote_node_id = UUID(remote_identity["node_id"])
             if remote_node_id == local_node_id:
                 raise HTTPException(
@@ -2123,6 +2894,21 @@ def preview_catalog_sync(
         local_peer = db.get(SyncPeerState, remote_node_id)
         for existing in active_sessions:
             existing_data = _sync_session_data(existing)
+            if (
+                existing_data.get("catalog_manifest_protocol")
+                != SYNC_CATALOG_MANIFEST_PROTOCOL_VERSION
+            ):
+                existing.state = "stale"
+                _coordinate_peer_lease(
+                    db,
+                    peer_config,
+                    remote_node_id,
+                    local_node_id,
+                    existing.id,
+                    "release",
+                )
+                db.commit()
+                continue
             if existing.state in {"seeding", "discovering"} and (
                 existing_data.get("conflict_policy_version")
                 != _SYNC_CONFLICT_POLICY_VERSION
@@ -2221,6 +3007,7 @@ def preview_catalog_sync(
                 "conflicts_count": 0,
             },
             "conflict_policy_version": _SYNC_CONFLICT_POLICY_VERSION,
+            "catalog_manifest_protocol": SYNC_CATALOG_MANIFEST_PROTOCOL_VERSION,
             "progress": {
                 "local_seed": {"processed": 0, "total": 0},
                 "remote_seed": {"processed": 0, "total": 0},
@@ -2241,6 +3028,18 @@ def preview_catalog_sync(
                 "assets_apply_total": 0,
                 "outgoing_apply_processed": 0,
                 "outgoing_apply_total": 0,
+                "manifest_cursor": None,
+                "manifest_total": 0,
+                "manifest_processed": 0,
+                "manifest_complete": False,
+                "local_manifest_cursor": None,
+                "local_manifest_total": 0,
+                "local_manifest_processed": 0,
+                "merge_apply_cursor": 0,
+                "merge_apply_processed": 0,
+                "merge_apply_total": 0,
+                "outgoing_merge_cursor": 0,
+                "remote_expected_sequence": 0,
             },
         }
         sync_session = SyncSession(
@@ -2341,6 +3140,17 @@ def _advance_catalog_sync_preview_once(
                         status_code=409,
                         detail="Peer identity changed while seeding the catalog.",
                     )
+                if (
+                    remote_identity.get("catalog_manifest_protocol")
+                    != SYNC_CATALOG_MANIFEST_PROTOCOL_VERSION
+                ):
+                    raise HTTPException(
+                        status_code=409,
+                        detail=(
+                            "The peer no longer supports catalog-manifest sync; "
+                            "update both installations before syncing."
+                        ),
+                    )
                 peer = db.get(SyncPeerState, sync_session.peer_node_id)
                 incoming_start = peer.received_sequence if peer else 0
                 sync_session.local_sequence = local_sequence
@@ -2354,11 +3164,26 @@ def _advance_catalog_sync_preview_once(
                     outgoing_start=sync_session.remote_received_local_sequence,
                     outgoing_cursor=sync_session.remote_received_local_sequence,
                     outgoing_apply_cursor=sync_session.remote_received_local_sequence,
+                    local_manifest_total=(
+                        db.scalar(
+                            select(func.count()).select_from(SyncEntityState)
+                        )
+                        or 0
+                    ),
+                    remote_expected_sequence=sync_session.remote_sequence,
                 )
                 sync_session.state = "discovering"
                 _save_sync_session_data(sync_session, data)
                 db.commit()
         elif sync_session.state == "discovering":
+            if (
+                data.get("catalog_manifest_protocol")
+                == SYNC_CATALOG_MANIFEST_PROTOCOL_VERSION
+            ):
+                _advance_manifest_preview_once(
+                    db, sync_session, data, local_node_id, token
+                )
+                return _sync_preview_response(sync_session)
             incoming_cursor = progress["incoming_cursor"]
             if incoming_cursor < sync_session.remote_sequence:
                 query = urlencode(
@@ -2696,6 +3521,468 @@ def save_sync_resolutions(
         }
 
 
+def _finish_manifest_sync(
+    db, sync_session: SyncSession, data: dict, local_node_id: UUID, token: str
+) -> dict:
+    progress = data["progress"]
+    _, local_sequence = node_identity(db)
+    if local_sequence != progress["local_expected_sequence"]:
+        raise HTTPException(
+            status_code=409,
+            detail="The local catalog changed during sync apply; preview sync again.",
+        )
+    try:
+        result = remote_request(
+            sync_session.remote_url,
+            token,
+            "/api/sync/reconcile/complete",
+            method="POST",
+            requester_node_id=local_node_id,
+            body={
+                "sender_node_id": str(local_node_id),
+                "session_id": str(sync_session.id),
+                "sender_sequence": local_sequence,
+                "expected_sequence": progress["remote_expected_sequence"],
+            },
+        )
+    except Exception as error:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Could not commit the peer sync baseline: {error}",
+        ) from error
+    remote_sequence = result.get("node_sequence") if isinstance(result, dict) else None
+    acknowledged_sequence = (
+        result.get("received_sequence") if isinstance(result, dict) else None
+    )
+    if (
+        not isinstance(remote_sequence, int)
+        or isinstance(remote_sequence, bool)
+        or remote_sequence != progress["remote_expected_sequence"]
+        or not isinstance(acknowledged_sequence, int)
+        or isinstance(acknowledged_sequence, bool)
+        or acknowledged_sequence < local_sequence
+    ):
+        raise HTTPException(
+            status_code=502,
+            detail="Peer did not acknowledge the completed sync baseline.",
+        )
+    peer = db.get(SyncPeerState, sync_session.peer_node_id)
+    if peer is None:
+        peer = SyncPeerState(node_id=sync_session.peer_node_id)
+        db.add(peer)
+    peer.received_sequence = max(peer.received_sequence or 0, remote_sequence)
+    peer.sent_sequence = max(peer.sent_sequence or 0, local_sequence)
+    sync_session.state = "complete"
+    data["completed_at"] = utc_now().isoformat()
+    _save_sync_session_data(sync_session, data)
+    db.commit()
+    return {
+        "status": "complete",
+        "phase": "complete",
+        "processed": data["counts"]["incoming_changes"],
+        "total": data["counts"]["incoming_changes"],
+        "message": "Catalog sync completed.",
+    }
+
+
+def _apply_manifest_catalog_sync_once(
+    db,
+    sync_session: SyncSession,
+    data: dict,
+    token: str,
+) -> dict:
+    progress = data["progress"]
+    db.scalar(select(SyncNode).where(SyncNode.id == 1).with_for_update())
+    local_node_id, local_sequence = node_identity(db)
+    if sync_session.state == "ready":
+        if local_sequence != sync_session.local_sequence:
+            raise HTTPException(
+                status_code=409,
+                detail="The local catalog changed after preview; preview sync again.",
+            )
+        peer = db.get(SyncPeerState, sync_session.peer_node_id)
+        if (peer.received_sequence if peer else 0) != progress["incoming_start"]:
+            raise HTTPException(
+                status_code=409,
+                detail="The local peer cursor changed after preview; preview sync again.",
+            )
+        remote_identity = _remote_sync_identity(
+            sync_session.remote_url, token, local_node_id
+        )
+        if (
+            UUID(remote_identity["node_id"]) != sync_session.peer_node_id
+            or int(remote_identity["sequence"]) != sync_session.remote_sequence
+            or int(remote_identity["received_sequence"])
+            != sync_session.remote_received_local_sequence
+            or remote_identity.get("catalog_manifest_protocol")
+            != SYNC_CATALOG_MANIFEST_PROTOCOL_VERSION
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="The peer changed after preview; preview sync again.",
+            )
+        resolution_count = db.scalar(
+            select(func.count()).select_from(SyncSessionChange).where(
+                SyncSessionChange.session_id == sync_session.id,
+                SyncSessionChange.direction == "resolution",
+            )
+        )
+        if data["counts"]["conflicts_count"] != (resolution_count or 0):
+            raise HTTPException(
+                status_code=422,
+                detail="Choose a local or peer version for every sync conflict.",
+            )
+        sync_session.state = "applying_incoming"
+        progress["incoming_apply_cursor"] = 0
+        progress["incoming_apply_processed"] = 0
+        progress["incoming_apply_total"] = data["counts"]["incoming_changes"]
+        progress["merge_apply_cursor"] = 0
+        progress["merge_apply_processed"] = 0
+        progress["local_expected_sequence"] = local_sequence
+        progress["remote_expected_sequence"] = sync_session.remote_sequence
+        _save_sync_session_data(sync_session, data)
+        db.commit()
+        return _sync_apply_progress_response(sync_session, data)
+
+    if local_sequence != progress["local_expected_sequence"]:
+        raise HTTPException(
+            status_code=409,
+            detail="The local catalog changed during sync apply; preview sync again.",
+        )
+
+    if sync_session.state == "applying_incoming":
+        incoming_rows = db.scalars(
+            select(SyncSessionChange)
+            .where(
+                SyncSessionChange.session_id == sync_session.id,
+                SyncSessionChange.direction == "incoming",
+                SyncSessionChange.id > progress["incoming_apply_cursor"],
+            )
+            .order_by(SyncSessionChange.id)
+            .limit(_SYNC_APPLY_BATCH_SIZE)
+        ).all()
+        if incoming_rows:
+            digests = [row.entity_key_digest for row in incoming_rows]
+            conflict_rows = db.scalars(
+                select(SyncSessionChange).where(
+                    SyncSessionChange.session_id == sync_session.id,
+                    SyncSessionChange.direction == "conflict",
+                    SyncSessionChange.entity_key_digest.in_(digests),
+                )
+            ).all()
+            resolution_rows = db.scalars(
+                select(SyncSessionChange).where(
+                    SyncSessionChange.session_id == sync_session.id,
+                    SyncSessionChange.direction == "resolution",
+                    SyncSessionChange.entity_key_digest.in_(digests),
+                )
+            ).all()
+            conflicts_by_digest = {
+                row.entity_key_digest: row for row in conflict_rows
+            }
+            choices_by_digest = {
+                row.entity_key_digest: json.loads(row.payload)["resolution"]
+                for row in resolution_rows
+            }
+            db.info["catalog_sync_importing"] = True
+            try:
+                for row in incoming_rows:
+                    change = change_from_dict(json.loads(row.payload))
+                    local = current_change(db, change["entity_key"])
+                    relation = compare_versions(
+                        local["version"] if local else {}, change["version"]
+                    )
+                    if row.entity_key_digest in conflicts_by_digest:
+                        choice = choices_by_digest.get(row.entity_key_digest)
+                        if choice is None or local is None:
+                            raise HTTPException(
+                                status_code=409,
+                                detail="A saved sync conflict resolution is missing.",
+                            )
+                        if choice == "remote":
+                            apply_domain_change(db, change)
+                            append_resolved_change(db, change, local, change)
+                            if change["entity_type"] == "photo" and not change["deleted"]:
+                                row.direction = "assets"
+                        else:
+                            append_resolved_change(db, local, local, change)
+                    elif relation == "remote":
+                        apply_domain_change(db, change)
+                        append_imported_change(db, change)
+                        if change["entity_type"] == "photo" and not change["deleted"]:
+                            row.direction = "assets"
+                    elif relation in {"concurrent", "equal"}:
+                        same_content = (
+                            local is not None
+                            and local["deleted"] == change["deleted"]
+                            and content_digest(local) == content_digest(change)
+                        )
+                        if not same_content:
+                            raise HTTPException(
+                                status_code=409,
+                                detail=(
+                                    "Catalog conflict was not included in preview: "
+                                    f"{change['entity_key']}"
+                                ),
+                            )
+                        state = db.get(SyncEntityState, change["entity_key"])
+                        if state is not None and local is not None:
+                            state.version = json.dumps(
+                                merge_version_vectors(local["version"], change["version"]),
+                                separators=(",", ":"),
+                                sort_keys=True,
+                            )
+                progress["incoming_apply_cursor"] = incoming_rows[-1].id
+                progress["incoming_apply_processed"] += len(incoming_rows)
+                _, progress["local_expected_sequence"] = node_identity(db)
+                _save_sync_session_data(sync_session, data)
+                db.commit()
+            finally:
+                db.info.pop("catalog_sync_importing", None)
+            return _sync_apply_progress_response(sync_session, data)
+
+        merge_rows = db.scalars(
+            select(SyncSessionChange)
+            .where(
+                SyncSessionChange.session_id == sync_session.id,
+                SyncSessionChange.direction == "merge",
+                SyncSessionChange.id > progress["merge_apply_cursor"],
+            )
+            .order_by(SyncSessionChange.id)
+            .limit(_SYNC_PREVIEW_BATCH_SIZE)
+        ).all()
+        for row in merge_rows:
+            merge = json.loads(row.payload)
+            local = current_change(db, merge["entity_key"])
+            if (
+                local is None
+                or local["deleted"] != merge["deleted"]
+                or content_digest(local) != merge["content_digest"]
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "Catalog state changed during version reconciliation: "
+                        f"{merge['entity_key']}"
+                    ),
+                )
+            state = db.get(SyncEntityState, merge["entity_key"])
+            if state is not None:
+                state.version = json.dumps(
+                    merge_version_vectors(local["version"], merge["version"]),
+                    separators=(",", ":"),
+                    sort_keys=True,
+                )
+        if merge_rows:
+            progress["merge_apply_cursor"] = merge_rows[-1].id
+            progress["merge_apply_processed"] += len(merge_rows)
+            _, progress["local_expected_sequence"] = node_identity(db)
+            _save_sync_session_data(sync_session, data)
+            db.commit()
+            return _sync_apply_progress_response(sync_session, data)
+        _start_sync_asset_apply(db, sync_session, progress)
+        _save_sync_session_data(sync_session, data)
+        db.commit()
+        return _sync_apply_progress_response(sync_session, data)
+
+    if sync_session.state == "applying_assets":
+        asset_rows = db.scalars(
+            select(SyncSessionChange)
+            .where(
+                SyncSessionChange.session_id == sync_session.id,
+                SyncSessionChange.direction == "assets",
+                SyncSessionChange.id > progress["assets_apply_cursor"],
+            )
+            .order_by(SyncSessionChange.id)
+            .limit(_SYNC_APPLY_BATCH_SIZE)
+        ).all()
+        entries = [
+            change
+            for row in asset_rows
+            if (change := json.loads(row.payload))["entity_type"] == "photo"
+            and not change["deleted"]
+        ]
+        if entries:
+            _transfer_incoming_previews(
+                sync_session.remote_url,
+                token,
+                _preview_mappings(entries),
+                local_node_id,
+            )
+        if asset_rows:
+            progress["assets_apply_cursor"] = asset_rows[-1].id
+            progress["assets_apply_processed"] += len(asset_rows)
+        if len(asset_rows) < _SYNC_APPLY_BATCH_SIZE:
+            sync_session.state = "applying_outgoing"
+        _save_sync_session_data(sync_session, data)
+        db.commit()
+        return _sync_apply_progress_response(sync_session, data)
+
+    if sync_session.state == "applying_outgoing":
+        outgoing_rows = db.scalars(
+            select(SyncSessionChange)
+            .where(
+                SyncSessionChange.session_id == sync_session.id,
+                SyncSessionChange.direction == "outgoing",
+                SyncSessionChange.id > progress["outgoing_apply_cursor"],
+            )
+            .order_by(SyncSessionChange.id)
+            .limit(_SYNC_APPLY_BATCH_SIZE)
+        ).all()
+        merge_rows = db.scalars(
+            select(SyncSessionChange)
+            .where(
+                SyncSessionChange.session_id == sync_session.id,
+                SyncSessionChange.direction == "merge",
+                SyncSessionChange.id > progress["outgoing_merge_cursor"],
+            )
+            .order_by(SyncSessionChange.id)
+            .limit(_SYNC_PREVIEW_BATCH_SIZE)
+        ).all()
+        states = [
+            SyncStateSnapshot.model_validate(
+                _manifest_state_snapshot(db, row.entity_key)
+            )
+            for row in outgoing_rows
+        ]
+        merges = []
+        for row in merge_rows:
+            merge = json.loads(row.payload)
+            current = current_change(db, merge["entity_key"])
+            if (
+                current is None
+                or current["deleted"] != merge["deleted"]
+                or content_digest(current) != merge["content_digest"]
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "Catalog state changed during version reconciliation: "
+                        f"{merge['entity_key']}"
+                    ),
+                )
+            merges.append(
+                SyncVersionMerge(
+                    entity_key=merge["entity_key"],
+                    content_digest=merge["content_digest"],
+                    deleted=merge["deleted"],
+                    version=merge_version_vectors(current["version"], merge["version"]),
+                )
+            )
+        if states or merges:
+            conflict_digests = [row.entity_key_digest for row in outgoing_rows]
+            if conflict_digests:
+                conflict_rows = db.scalars(
+                    select(SyncSessionChange).where(
+                        SyncSessionChange.session_id == sync_session.id,
+                        SyncSessionChange.direction == "conflict",
+                        SyncSessionChange.entity_key_digest.in_(conflict_digests),
+                    )
+                ).all()
+                resolution_rows = db.scalars(
+                    select(SyncSessionChange).where(
+                        SyncSessionChange.session_id == sync_session.id,
+                        SyncSessionChange.direction == "resolution",
+                        SyncSessionChange.entity_key_digest.in_(conflict_digests),
+                    )
+                ).all()
+            else:
+                conflict_rows = []
+                resolution_rows = []
+            conflicts_by_digest = {
+                row.entity_key_digest: row for row in conflict_rows
+            }
+            choices_by_digest = {
+                row.entity_key_digest: json.loads(row.payload)["resolution"]
+                for row in resolution_rows
+            }
+            resolved_keys = [
+                row.entity_key
+                for row in outgoing_rows
+                if row.entity_key_digest in conflicts_by_digest
+                and choices_by_digest.get(row.entity_key_digest) == "local"
+            ]
+            next_out_cursor = (
+                outgoing_rows[-1].id
+                if outgoing_rows
+                else progress["outgoing_apply_cursor"]
+            )
+            next_merge_cursor = (
+                merge_rows[-1].id
+                if merge_rows
+                else progress["outgoing_merge_cursor"]
+            )
+            batch_id = hashlib.sha256(
+                f"{next_out_cursor}:{next_merge_cursor}".encode()
+            ).hexdigest()[:32]
+            batch = SyncStateApplyBatch(
+                sender_node_id=local_node_id,
+                session_id=sync_session.id,
+                batch_id=batch_id,
+                expected_sequence=progress["remote_expected_sequence"],
+                states=states,
+                merges=merges,
+                resolved_entity_keys=resolved_keys,
+            )
+            try:
+                result = remote_request(
+                    sync_session.remote_url,
+                    token,
+                    "/api/sync/reconcile/apply",
+                    method="POST",
+                    requester_node_id=local_node_id,
+                    body=batch.model_dump(mode="json"),
+                )
+            except Exception as error:
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"Could not reconcile peer catalog state: {error}",
+                ) from error
+            remote_sequence = (
+                result.get("node_sequence") if isinstance(result, dict) else None
+            )
+            if (
+                not isinstance(remote_sequence, int)
+                or isinstance(remote_sequence, bool)
+                or remote_sequence < progress["remote_expected_sequence"]
+                or result.get("applied_states") != len(states)
+                or result.get("applied_merges") != len(merges)
+            ):
+                raise HTTPException(
+                    status_code=502,
+                    detail="Peer did not acknowledge the complete state batch.",
+                )
+            if states:
+                _send_outgoing_previews(
+                    sync_session.remote_url,
+                    token,
+                    [state.model_dump(mode="json") for state in states],
+                    local_node_id,
+                )
+            progress["remote_expected_sequence"] = remote_sequence
+            if outgoing_rows:
+                progress["outgoing_apply_cursor"] = outgoing_rows[-1].id
+            if merge_rows:
+                progress["outgoing_merge_cursor"] = merge_rows[-1].id
+            progress["outgoing_apply_processed"] += len(outgoing_rows) + len(merge_rows)
+            _save_sync_session_data(sync_session, data)
+            db.commit()
+            if (
+                len(outgoing_rows) >= _SYNC_APPLY_BATCH_SIZE
+                or len(merge_rows) >= _SYNC_PREVIEW_BATCH_SIZE
+            ):
+                return _sync_apply_progress_response(sync_session, data)
+
+        return _finish_manifest_sync(
+            db, sync_session, data, local_node_id, token
+        )
+
+    raise HTTPException(
+        status_code=409,
+        detail=f"Sync preview cannot advance from state {sync_session.state}.",
+    )
+
+
 def _apply_catalog_sync_once(
     session_id: UUID,
     request: SyncApplyRequest,
@@ -2729,6 +4016,13 @@ def _apply_catalog_sync_once(
         progress = data["progress"]
         try:
             local_node_id, local_sequence = node_identity(db)
+            if (
+                data.get("catalog_manifest_protocol")
+                == SYNC_CATALOG_MANIFEST_PROTOCOL_VERSION
+            ):
+                return _apply_manifest_catalog_sync_once(
+                    db, sync_session, data, token
+                )
             if sync_session.state == "ready":
                 if local_sequence != sync_session.local_sequence:
                     raise HTTPException(

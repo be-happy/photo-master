@@ -41,6 +41,7 @@ _SEED_SETTING = "catalog_sync_seeded_v1"
 _SYNC_TYPES = (Photo, PhotoFingerprint, UnsupportedFile)
 SYNC_JSON_REQUEST_LIMIT = 8 * 1024 * 1024
 SYNC_JSON_RESPONSE_LIMIT = 8 * 1024 * 1024
+SYNC_CATALOG_MANIFEST_PROTOCOL_VERSION = 1
 
 
 class SyncPathError(ValueError):
@@ -618,7 +619,12 @@ def remote_request(
             "Authorization": f"Bearer {token}",
             "Accept": "application/json",
             **(
-                {"X-Sync-Node-ID": str(requester_node_id)}
+                {
+                    "X-Sync-Node-ID": str(requester_node_id),
+                    "X-Sync-Catalog-Protocol": str(
+                        SYNC_CATALOG_MANIFEST_PROTOCOL_VERSION
+                    ),
+                }
                 if requester_node_id is not None
                 else {}
             ),
@@ -662,7 +668,12 @@ def remote_request_bytes(
             "Content-Type": content_type,
             "Accept": "application/json",
             **(
-                {"X-Sync-Node-ID": str(requester_node_id)}
+                {
+                    "X-Sync-Node-ID": str(requester_node_id),
+                    "X-Sync-Catalog-Protocol": str(
+                        SYNC_CATALOG_MANIFEST_PROTOCOL_VERSION
+                    ),
+                }
                 if requester_node_id is not None
                 else {}
             ),
