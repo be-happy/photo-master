@@ -1,4 +1,6 @@
 import json
+from datetime import datetime, timezone
+from uuid import uuid4
 
 from sqlalchemy import create_engine, inspect, select, text
 from sqlalchemy.orm import Session
@@ -9,11 +11,13 @@ from app.db import (
     ensure_visual_bucket_index,
     ensure_inbox_file_action_trash_path_column,
     ensure_photo_processing_error_column,
+    backfill_sync_verification_peer_ids,
     ensure_scan_pipeline_columns,
     ensure_scan_scope_column,
     ensure_scan_warning_column,
     ensure_sync_session_change_columns,
     ensure_sync_verification_column,
+    ensure_sync_verification_peer_column,
     ensure_visual_fingerprint_columns,
 )
 from app.models import (
@@ -23,6 +27,9 @@ from app.models import (
     PhotoVisualBucket,
     PhotoVisualRegionBucket,
     Source,
+    SyncSession,
+    SyncSessionChange,
+    SyncTrustedPeer,
 )
 from app.processing import (
     visual_full_frame_bands,
@@ -64,11 +71,13 @@ def test_startup_columns_are_added_to_existing_tables() -> None:
     ensure_scan_pipeline_columns(engine)
     ensure_scan_scope_column(engine)
     ensure_sync_verification_column(engine)
+    ensure_sync_verification_peer_column(engine)
     ensure_sync_session_change_columns(engine)
 
     photo_columns = {column["name"] for column in inspect(engine).get_columns("photos")}
     assert "processing_error" in photo_columns
     assert "sync_verification_pending" in photo_columns
+    assert "sync_verification_peer_id" in photo_columns
     scan_columns = {column["name"] for column in inspect(engine).get_columns("scans")}
     assert "warning" in scan_columns
     assert {
@@ -116,6 +125,112 @@ def test_startup_columns_are_added_to_existing_tables() -> None:
         column["name"] for column in inspect(engine).get_columns("inbox_file_actions")
     }
     assert "trash_relative_path" in action_columns
+    engine.dispose()
+
+
+def test_sync_peer_backfill_uses_latest_retained_applied_change() -> None:
+    engine = create_engine("sqlite://", poolclass=StaticPool)
+    Base.metadata.create_all(engine)
+    first_node_id = uuid4()
+    last_node_id = uuid4()
+    with Session(engine) as db:
+        source = Source(root_path="/photos")
+        db.add(source)
+        db.flush()
+        pending = Photo(
+            source_id=source.id,
+            file_path="/photos/album/pending.jpg",
+            file_name="pending.jpg",
+            sync_verification_pending=True,
+        )
+        unknown = Photo(
+            source_id=source.id,
+            file_path="/photos/album/unknown.jpg",
+            file_name="unknown.jpg",
+            sync_verification_pending=True,
+        )
+        verified = Photo(
+            source_id=source.id,
+            file_path="/photos/album/verified.jpg",
+            file_name="verified.jpg",
+            sync_verification_pending=False,
+        )
+        db.add_all([pending, unknown, verified])
+        db.add_all(
+            [
+                SyncTrustedPeer(
+                    peer_id="first-peer",
+                    remote_url="https://first.example",
+                    node_id=first_node_id,
+                ),
+                SyncTrustedPeer(
+                    peer_id="last-peer",
+                    remote_url="https://last.example",
+                    node_id=last_node_id,
+                ),
+            ]
+        )
+        old_session = SyncSession(
+            peer_node_id=first_node_id,
+            remote_url="https://first.example",
+            local_sequence=1,
+            remote_sequence=1,
+            created_at=datetime(2025, 1, 1, tzinfo=timezone.utc),
+            state="complete",
+        )
+        latest_session = SyncSession(
+            peer_node_id=last_node_id,
+            remote_url="https://last.example",
+            local_sequence=2,
+            remote_sequence=2,
+            created_at=datetime(2025, 1, 2, tzinfo=timezone.utc),
+            state="complete",
+        )
+        verified_session = SyncSession(
+            peer_node_id=first_node_id,
+            remote_url="https://first.example",
+            local_sequence=3,
+            remote_sequence=3,
+            created_at=datetime(2025, 1, 3, tzinfo=timezone.utc),
+            state="complete",
+        )
+        db.add_all([old_session, latest_session, verified_session])
+        db.flush()
+        db.add_all(
+            [
+                SyncSessionChange(
+                    session_id=old_session.id,
+                    direction="assets",
+                    entity_key="photo:album/pending.jpg",
+                    sequence=1,
+                    payload="{}",
+                ),
+                SyncSessionChange(
+                    session_id=latest_session.id,
+                    direction="assets",
+                    entity_key="photo:album/pending.jpg",
+                    sequence=1,
+                    payload="{}",
+                ),
+                SyncSessionChange(
+                    session_id=verified_session.id,
+                    direction="assets",
+                    entity_key="photo:album/verified.jpg",
+                    sequence=1,
+                    payload="{}",
+                ),
+            ]
+        )
+        db.commit()
+        pending_id = pending.id
+        unknown_id = unknown.id
+        verified_id = verified.id
+
+    backfill_sync_verification_peer_ids(engine)
+    with Session(engine) as db:
+        assert db.get(Photo, pending_id).sync_verification_peer_id == "last-peer"
+        assert db.get(Photo, unknown_id).sync_verification_peer_id is None
+        assert db.get(Photo, verified_id).sync_verification_peer_id is None
     engine.dispose()
 
 

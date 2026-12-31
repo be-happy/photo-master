@@ -187,6 +187,7 @@ class Photo(Base):
     modified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     availability: Mapped[str] = mapped_column(String(20), default="available", index=True)
     sync_verification_pending: Mapped[bool] = mapped_column(Boolean, default=False)
+    sync_verification_peer_id: Mapped[str | None] = mapped_column(String(64))
     processing_status: Mapped[str] = mapped_column(String(20), default="queued")
     processing_error: Mapped[str | None] = mapped_column(Text)
     thumbnail_path: Mapped[str | None] = mapped_column(String(4096))

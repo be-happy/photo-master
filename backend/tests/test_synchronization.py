@@ -1522,6 +1522,21 @@ def test_manifest_apply_imports_photos_before_fingerprints(
     session_factory = _session_factory(tmp_path, monkeypatch)
     local_node_id = uuid4()
     remote_node_id = uuid4()
+    _configure_sync_peer(session_factory, monkeypatch, remote_node_id)
+    class FakeRedis:
+        def __init__(self):
+            self.values = {}
+
+        def get(self, key):
+            return self.values.get(key)
+
+        def set(self, key, value, ex=None, nx=False):
+            if nx and key in self.values:
+                return False
+            self.values[key] = value
+            return True
+
+    monkeypatch.setattr(main, "control_redis", FakeRedis())
     photo_key = "photo:album/example.jpg"
     fingerprint_key = "fingerprint:album/example.jpg"
     photo_path = str(tmp_path / "album/example.jpg")
@@ -1638,6 +1653,7 @@ def test_manifest_apply_imports_photos_before_fingerprints(
         )
         photo = db.scalar(select(Photo).where(Photo.file_path == photo_path))
         assert photo is not None
+        assert photo.sync_verification_peer_id == "peer"
         assert db.get(PhotoFingerprint, photo.id) is None
         assert first["processed"] == 1
 
@@ -1783,6 +1799,8 @@ def test_sync_state_batches_are_idempotent_and_commit_peer_baselines(
     session_factory = _session_factory(tmp_path, monkeypatch)
     local_node_id = uuid4()
     sender_node_id = uuid4()
+    _configure_sync_peer(session_factory, monkeypatch, sender_node_id)
+    sync_token = main.settings.sync_peers[0].token.get_secret_value()
     shared_key = "photo:shared.jpg"
     shared_payload = {"file_name": "shared.jpg", "file_size": 10}
     shared_version = {str(local_node_id): 1}
@@ -1852,13 +1870,13 @@ def test_sync_state_batches_are_idempotent_and_commit_peer_baselines(
         batch,
         sender_node_id,
         sync_catalog_protocol=1,
-        _token="configured-token",
+        _token=sync_token,
     )
     replay = main.apply_sync_state_batch(
         batch,
         sender_node_id,
         sync_catalog_protocol=1,
-        _token="configured-token",
+        _token=sync_token,
     )
     assert first == replay
     assert first == {
@@ -2075,6 +2093,23 @@ def test_received_photo_import_is_idempotent_and_stays_unverified(
     session_factory = _session_factory(tmp_path, monkeypatch)
     monkeypatch.setattr(main, "SessionLocal", session_factory)
     sender_id = uuid4()
+    _configure_sync_peer(session_factory, monkeypatch, sender_id)
+    first_peer = main.settings.sync_peers[0]
+    first_token = first_peer.token.get_secret_value()
+
+    class FakeRedis:
+        values = {}
+
+        def get(self, key):
+            return self.values.get(key)
+
+        def set(self, key, value, ex=None, nx=False):
+            if nx and key in self.values:
+                return False
+            self.values[key] = value
+            return True
+
+    monkeypatch.setattr(main, "control_redis", FakeRedis())
     photo_id = uuid4()
     photo_change = {
         "sequence": 1,
@@ -2112,25 +2147,28 @@ def test_received_photo_import_is_idempotent_and_stays_unverified(
     )
     with pytest.raises(HTTPException) as mismatch:
         main.receive_sync_changes(
-            batch, sync_requester_node_id=uuid4(), _token="shared-secret"
+            batch, sync_requester_node_id=uuid4(), _token=first_token
         )
     assert mismatch.value.status_code == 401
     with pytest.raises(HTTPException) as legacy:
         main.receive_sync_changes(
-            batch, sync_requester_node_id=sender_id, _token="shared-secret"
+            batch, sync_requester_node_id=sender_id, _token=first_token
         )
     assert legacy.value.status_code == 409
     first_result = main.receive_sync_changes(
         batch,
         sync_requester_node_id=sender_id,
         sync_catalog_protocol=synchronization.SYNC_CATALOG_MANIFEST_PROTOCOL_VERSION,
-        _token="shared-secret",
+        _token=first_token,
+    )
+    assert "album" in main.get_source_inventory_stale_folders(
+        main.control_redis
     )
     repeated_result = main.receive_sync_changes(
         batch,
         sync_requester_node_id=sender_id,
         sync_catalog_protocol=synchronization.SYNC_CATALOG_MANIFEST_PROTOCOL_VERSION,
-        _token="shared-secret",
+        _token=first_token,
     )
 
     with session_factory() as db:
@@ -2145,26 +2183,81 @@ def test_received_photo_import_is_idempotent_and_stays_unverified(
         assert photo is not None
         assert photo.availability == "available"
         assert photo.sync_verification_pending is True
+        assert photo.sync_verification_peer_id == "peer"
         assert len(changes) == 1
         assert db.get(SyncEntityState, "photo:album/photo.jpg").deleted is False
 
-    tombstone = {
+    second_sender_id = uuid4()
+    second_peer = SyncPeerConfig(
+        id="peer-two",
+        name="Peer Two",
+        origin="https://peer-two.example",
+        token="q" * 32,
+    )
+    monkeypatch.setattr(
+        main.settings, "sync_peers", [first_peer, second_peer]
+    )
+    with session_factory() as db:
+        db.add(
+            SyncTrustedPeer(
+                peer_id=second_peer.id,
+                remote_url=second_peer.origin,
+                node_id=second_sender_id,
+            )
+        )
+        db.commit()
+    second_change = {
         **photo_change,
+        "sequence": 1,
+        "origin_node_id": str(second_sender_id),
+        "origin_sequence": 1,
+        "payload": {**photo_change["payload"], "camera_model": "Updated remotely"},
+        "version": {
+            str(sender_id): 1,
+            str(second_sender_id): 1,
+        },
+    }
+    main.receive_sync_changes(
+        SyncChangeBatch(
+            sender_node_id=second_sender_id,
+            through_sequence=1,
+            changes=[second_change],
+        ),
+        sync_requester_node_id=second_sender_id,
+        sync_catalog_protocol=synchronization.SYNC_CATALOG_MANIFEST_PROTOCOL_VERSION,
+        _token=second_peer.token.get_secret_value(),
+    )
+    with session_factory() as db:
+        photo = db.scalar(
+            select(Photo).where(
+                Photo.file_path == str(tmp_path / "album/photo.jpg")
+            )
+        )
+        assert photo is not None
+        assert photo.camera_model == "Updated remotely"
+        assert photo.sync_verification_peer_id == "peer-two"
+        assert photo.sync_verification_pending is True
+
+    tombstone = {
+        **second_change,
         "sequence": 2,
         "origin_sequence": 2,
         "payload": None,
-        "version": {str(sender_id): 2},
+        "version": {
+            str(sender_id): 1,
+            str(second_sender_id): 2,
+        },
         "deleted": True,
     }
     main.receive_sync_changes(
         SyncChangeBatch(
-            sender_node_id=sender_id,
+            sender_node_id=second_sender_id,
             through_sequence=2,
             changes=[tombstone],
         ),
-        sync_requester_node_id=sender_id,
+        sync_requester_node_id=second_sender_id,
         sync_catalog_protocol=synchronization.SYNC_CATALOG_MANIFEST_PROTOCOL_VERSION,
-        _token="shared-secret",
+        _token=second_peer.token.get_secret_value(),
     )
 
     with session_factory() as db:
@@ -2177,7 +2270,7 @@ def test_received_photo_import_is_idempotent_and_stays_unverified(
             is None
         )
         assert db.get(SyncEntityState, "photo:album/photo.jpg").deleted is True
-        assert len(db.scalars(select(SyncChange)).all()) == 2
+        assert len(db.scalars(select(SyncChange)).all()) == 3
 
 
 @pytest.mark.parametrize("resolved_file_size", [100, 200])

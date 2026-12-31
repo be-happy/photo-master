@@ -215,6 +215,7 @@ type LibrarySourceFile = {
   photo_id: string | null;
   availability: string | null;
   sync_verification_pending: boolean;
+  sync_verification_peer: string | null;
   processing_status: string | null;
   processing_error: string | null;
   captured_at: string | null;
@@ -4477,6 +4478,11 @@ function App() {
                                     ? "Unsupported file"
                                     : "New / unscanned"}
                               </span>
+                              {file.sync_verification_peer && (
+                                <span className="source-file-sync-mark">
+                                  Synced from {file.sync_verification_peer}
+                                </span>
+                              )}
                               {file.kind === "photo" && (
                                 <div
                                   className="source-status-icons"

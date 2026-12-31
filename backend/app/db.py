@@ -1,5 +1,6 @@
 import json
 import logging
+from pathlib import PurePosixPath
 
 from sqlalchemy import Engine, create_engine, delete, insert, inspect, select, text
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
@@ -42,7 +43,9 @@ def init_db() -> None:
     ensure_inbox_location_metadata_columns(engine)
     ensure_video_storyboard_fingerprint_columns(engine)
     ensure_sync_verification_column(engine)
+    ensure_sync_verification_peer_column(engine)
     ensure_sync_session_change_columns(engine)
+    backfill_sync_verification_peer_ids(engine)
     ensure_visual_bucket_index(engine)
     from app.synchronization import install_sync_tracking
 
@@ -394,6 +397,86 @@ def ensure_sync_verification_column(bind: Engine) -> None:
                     "sync_verification_pending BOOLEAN NOT NULL DEFAULT FALSE"
                 )
             )
+
+
+def ensure_sync_verification_peer_column(bind: Engine) -> None:
+    columns = {column["name"] for column in inspect(bind).get_columns("photos")}
+    if "sync_verification_peer_id" not in columns:
+        with bind.begin() as connection:
+            connection.execute(
+                text(
+                    "ALTER TABLE photos ADD COLUMN "
+                    "sync_verification_peer_id VARCHAR(64)"
+                )
+            )
+
+
+def backfill_sync_verification_peer_ids(bind: Engine) -> None:
+    from app.models import Photo, Source, SyncSession, SyncSessionChange, SyncTrustedPeer
+
+    with Session(bind) as db:
+        pending_photos = db.execute(
+            select(Photo, Source.root_path)
+            .join(Source, Source.id == Photo.source_id)
+            .where(
+                Photo.sync_verification_pending.is_(True),
+                Photo.sync_verification_peer_id.is_(None),
+            )
+        ).all()
+        entity_keys_by_photo: dict[Photo, str] = {}
+        for photo, root_path in pending_photos:
+            try:
+                relative_path = PurePosixPath(photo.file_path).relative_to(
+                    PurePosixPath(root_path)
+                )
+            except ValueError:
+                continue
+            if relative_path.parts and all(
+                part not in {"", ".", ".."} for part in relative_path.parts
+            ):
+                entity_keys_by_photo[photo] = f"photo:{relative_path.as_posix()}"
+
+        latest_peer_by_entity: dict[str, str] = {}
+        entity_keys = list(entity_keys_by_photo.values())
+        for start in range(0, len(entity_keys), 400):
+            batch = entity_keys[start : start + 400]
+            applied_changes = db.execute(
+                select(
+                    SyncSessionChange.entity_key,
+                    SyncTrustedPeer.peer_id,
+                )
+                .join(
+                    SyncSession,
+                    SyncSession.id == SyncSessionChange.session_id,
+                )
+                .join(
+                    SyncTrustedPeer,
+                    SyncTrustedPeer.node_id == SyncSession.peer_node_id,
+                )
+                .where(
+                    SyncSessionChange.direction == "assets",
+                    SyncSessionChange.entity_key.in_(batch),
+                )
+                .order_by(
+                    SyncSession.created_at.desc(),
+                    SyncSessionChange.id.desc(),
+                )
+            ).all()
+            for entity_key, peer_id in applied_changes:
+                latest_peer_by_entity.setdefault(entity_key, peer_id)
+
+        updated = False
+        for photo, entity_key in entity_keys_by_photo.items():
+            peer_id = latest_peer_by_entity.get(entity_key)
+            if (
+                peer_id is not None
+                and photo.sync_verification_pending
+                and photo.sync_verification_peer_id is None
+            ):
+                photo.sync_verification_peer_id = peer_id
+                updated = True
+        if updated:
+            db.commit()
 
 
 def ensure_sync_session_change_columns(bind: Engine) -> None:

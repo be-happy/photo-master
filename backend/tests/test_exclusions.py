@@ -847,6 +847,48 @@ def test_library_source_inventory_lists_folders_and_saved_file_details(
     assert photo_result["visual_fingerprint_available"] is True
 
 
+def test_source_shows_synced_catalog_entries_without_local_original(
+    exclusion_app, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, test_session, photo_root = exclusion_app
+    monkeypatch.setattr(
+        main.settings,
+        "sync_peers",
+        [SimpleNamespace(id="peer", name="Remote instance")],
+    )
+    with test_session() as db:
+        source = Source(root_path=str(photo_root), status="online")
+        db.add(source)
+        db.flush()
+        db.add(
+            Photo(
+                source_id=source.id,
+                file_path=str(photo_root / "remote-folder" / "photo.jpg"),
+                file_name="photo.jpg",
+                file_size=1024,
+                availability="available",
+                processing_status="complete",
+                sync_verification_pending=True,
+                sync_verification_peer_id="peer",
+            )
+        )
+        db.commit()
+
+    calculate_source_counts(client)
+    folders = client.get("/api/library/source").json()["folders"]
+    assert any(folder["relative_path"] == "remote-folder" for folder in folders)
+
+    response = client.get("/api/library/source?folder=remote-folder")
+    assert response.status_code == 200
+    result = response.json()
+    assert result["folder_available"] is False
+    assert result["total"] == 1
+    photo = result["files"][0]
+    assert photo["relative_path"] == "remote-folder/photo.jpg"
+    assert photo["sync_verification_pending"] is True
+    assert photo["sync_verification_peer"] == "Remote instance"
+
+
 def test_source_browsing_does_not_schedule_automatic_count_refresh(
     exclusion_app, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2278,6 +2320,8 @@ def test_folder_scan_reprocesses_video_with_stale_storyboard_format(
             thumbnail_path=str(thumbnail),
             is_video=True,
             video_frame_count=3,
+            sync_verification_pending=True,
+            sync_verification_peer_id="peer",
         )
         scan = Scan(source_id=source.id, status="scanning", items_total=1)
         db.add_all([photo, scan])
@@ -2315,7 +2359,10 @@ def test_folder_scan_reprocesses_video_with_stale_storyboard_format(
 
     with test_session() as db:
         assert db.query(PhotoJob).filter_by(photo_id=photo_id).count() == 1
-        assert db.get(Photo, photo_id).processing_status == "queued"
+        photo = db.get(Photo, photo_id)
+        assert photo.processing_status == "queued"
+        assert photo.sync_verification_pending is False
+        assert photo.sync_verification_peer_id is None
         assert db.get(ScanItem, item_id).status == "complete"
     assert len(enqueued) == 1
 

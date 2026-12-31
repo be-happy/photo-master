@@ -475,6 +475,7 @@ class LibrarySourceFile(BaseModel):
     photo_id: UUID | None = None
     availability: str | None = None
     sync_verification_pending: bool = False
+    sync_verification_peer: str | None = None
     processing_status: str | None = None
     processing_error: str | None = None
     captured_at: datetime | None = None

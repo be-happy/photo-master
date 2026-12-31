@@ -967,6 +967,15 @@ def _configured_peer(peer_id: str) -> SyncPeerConfig:
     raise HTTPException(status_code=404, detail="Sync peer is not configured")
 
 
+def _sync_peer_display_name(peer_id: str | None) -> str | None:
+    if peer_id is None:
+        return None
+    return next(
+        (peer.name for peer in settings.sync_peers if peer.id == peer_id),
+        peer_id,
+    )
+
+
 def _sync_peer_for_session(db, sync_session: SyncSession) -> SyncPeerConfig:
     for peer in settings.sync_peers:
         if peer.origin == sync_session.remote_url:
@@ -977,6 +986,14 @@ def _sync_peer_for_session(db, sync_session: SyncSession) -> SyncPeerConfig:
         status_code=409,
         detail="The sync peer is no longer configured or trusted.",
     )
+
+
+def _apply_synced_domain_change(
+    db, change: dict, peer_id: str | None, affected_photo_paths: set[str]
+) -> None:
+    apply_domain_change(db, change, peer_id)
+    if change["entity_type"] == "photo":
+        affected_photo_paths.add(change["entity_key"][len("photo:") :])
 
 
 def _change_sync_session_lease(
@@ -2482,6 +2499,8 @@ def apply_sync_state_batch(
                 detail="Peer catalog changed during state reconciliation.",
             )
         force_keys = set(request.resolved_entity_keys)
+        sync_peer_id: str | None = None
+        affected_photo_paths: set[str] = set()
         db.info["catalog_sync_importing"] = True
         try:
             for snapshot in request.states:
@@ -2496,10 +2515,18 @@ def apply_sync_state_batch(
                     local["version"] if local else {}, change["version"]
                 )
                 if change["entity_key"] in force_keys and not same_content:
-                    apply_domain_change(db, change)
+                    if change["entity_type"] == "photo" and not change["deleted"]:
+                        sync_peer_id = sync_peer_id or _peer_for_token(_token).id
+                    _apply_synced_domain_change(
+                        db, change, sync_peer_id, affected_photo_paths
+                    )
                     append_resolved_change(db, change, local, change)
                 elif relation == "remote" and not same_content:
-                    apply_domain_change(db, change)
+                    if change["entity_type"] == "photo" and not change["deleted"]:
+                        sync_peer_id = sync_peer_id or _peer_for_token(_token).id
+                    _apply_synced_domain_change(
+                        db, change, sync_peer_id, affected_photo_paths
+                    )
                     append_imported_change(db, change)
                 elif relation in {"concurrent", "equal"} and not same_content:
                     raise HTTPException(
@@ -2565,6 +2592,10 @@ def apply_sync_state_batch(
             else:
                 receipt.value = json.dumps(saved_receipt, separators=(",", ":"))
             db.commit()
+            if affected_photo_paths:
+                mark_source_inventory_stale(
+                    control_redis, affected_photo_paths
+                )
             return result
         finally:
             db.info.pop("catalog_sync_importing", None)
@@ -2690,6 +2721,8 @@ def receive_sync_changes(
                 status_code=422,
                 detail="A resolved sync state is not part of this change batch.",
             )
+        sync_peer_id: str | None = None
+        affected_photo_paths: set[str] = set()
         db.info["catalog_sync_importing"] = True
         try:
             for resolved in resolved_states:
@@ -2730,7 +2763,16 @@ def receive_sync_changes(
                     ):
                         selected = local
                     else:
-                        apply_domain_change(db, resolved)
+                        if (
+                            resolved["entity_type"] == "photo"
+                            and not resolved["deleted"]
+                        ):
+                            sync_peer_id = (
+                                sync_peer_id or _peer_for_token(_token).id
+                            )
+                        _apply_synced_domain_change(
+                            db, resolved, sync_peer_id, affected_photo_paths
+                        )
                         selected = resolved
                 else:
                     selected = local
@@ -2765,7 +2807,11 @@ def receive_sync_changes(
                         db, selected, local, {**change, "version": apply_version}
                     )
                     continue
-                apply_domain_change(db, change)
+                if change["entity_type"] == "photo" and not change["deleted"]:
+                    sync_peer_id = sync_peer_id or _peer_for_token(_token).id
+                _apply_synced_domain_change(
+                    db, change, sync_peer_id, affected_photo_paths
+                )
                 append_imported_change(db, change)
             db.flush()
             if peer is None:
@@ -2780,6 +2826,10 @@ def receive_sync_changes(
                     peer.received_sequence, request.through_sequence
                 )
             db.commit()
+            if affected_photo_paths:
+                mark_source_inventory_stale(
+                    control_redis, affected_photo_paths
+                )
         finally:
             db.info.pop("catalog_sync_importing", None)
         _, local_sequence = node_identity(db)
@@ -3715,6 +3765,8 @@ def _apply_manifest_catalog_sync_once(
                 row.entity_key_digest: json.loads(row.payload)["resolution"]
                 for row in resolution_rows
             }
+            sync_peer_id: str | None = None
+            affected_photo_paths: set[str] = set()
             db.info["catalog_sync_importing"] = True
             try:
                 for row in incoming_rows:
@@ -3731,14 +3783,34 @@ def _apply_manifest_catalog_sync_once(
                                 detail="A saved sync conflict resolution is missing.",
                             )
                         if choice == "remote":
-                            apply_domain_change(db, change)
+                            if (
+                                change["entity_type"] == "photo"
+                                and not change["deleted"]
+                            ):
+                                sync_peer_id = (
+                                    sync_peer_id
+                                    or _sync_peer_for_session(db, sync_session).id
+                                )
+                            _apply_synced_domain_change(
+                                db, change, sync_peer_id, affected_photo_paths
+                            )
                             append_resolved_change(db, change, local, change)
                             if change["entity_type"] == "photo" and not change["deleted"]:
                                 row.direction = "assets"
                         else:
                             append_resolved_change(db, local, local, change)
                     elif relation == "remote":
-                        apply_domain_change(db, change)
+                        if (
+                            change["entity_type"] == "photo"
+                            and not change["deleted"]
+                        ):
+                            sync_peer_id = (
+                                sync_peer_id
+                                or _sync_peer_for_session(db, sync_session).id
+                            )
+                        _apply_synced_domain_change(
+                            db, change, sync_peer_id, affected_photo_paths
+                        )
                         append_imported_change(db, change)
                         if change["entity_type"] == "photo" and not change["deleted"]:
                             row.direction = "assets"
@@ -3771,6 +3843,10 @@ def _apply_manifest_catalog_sync_once(
                 _, progress["local_expected_sequence"] = node_identity(db)
                 _save_sync_session_data(sync_session, data)
                 db.commit()
+                if affected_photo_paths:
+                    mark_source_inventory_stale(
+                        control_redis, affected_photo_paths
+                    )
             finally:
                 db.info.pop("catalog_sync_importing", None)
             return _sync_apply_progress_response(sync_session, data)
@@ -4190,6 +4266,8 @@ def _apply_catalog_sync_once(
                         row.entity_key_digest: json.loads(row.payload)["resolution"]
                         for row in resolution_rows
                     }
+                    sync_peer_id: str | None = None
+                    affected_photo_paths: set[str] = set()
                     db.info["catalog_sync_importing"] = True
                     try:
                         for row in incoming_rows:
@@ -4221,7 +4299,22 @@ def _apply_catalog_sync_once(
                                         ),
                                     )
                                 if choice == "remote":
-                                    apply_domain_change(db, change)
+                                    if (
+                                        change["entity_type"] == "photo"
+                                        and not change["deleted"]
+                                    ):
+                                        sync_peer_id = (
+                                            sync_peer_id
+                                            or _sync_peer_for_session(
+                                                db, sync_session
+                                            ).id
+                                        )
+                                    _apply_synced_domain_change(
+                                        db,
+                                        change,
+                                        sync_peer_id,
+                                        affected_photo_paths,
+                                    )
                                     row.direction = "assets"
                                 elif (
                                     change["entity_type"] == "photo"
@@ -4233,7 +4326,22 @@ def _apply_catalog_sync_once(
                                     db, selected, local, change
                                 )
                             elif relation == "remote":
-                                apply_domain_change(db, change)
+                                if (
+                                    change["entity_type"] == "photo"
+                                    and not change["deleted"]
+                                ):
+                                    sync_peer_id = (
+                                        sync_peer_id
+                                        or _sync_peer_for_session(
+                                            db, sync_session
+                                        ).id
+                                    )
+                                _apply_synced_domain_change(
+                                    db,
+                                    change,
+                                    sync_peer_id,
+                                    affected_photo_paths,
+                                )
                                 append_imported_change(db, change)
                                 if (
                                     change["entity_type"] == "photo"
@@ -4250,6 +4358,10 @@ def _apply_catalog_sync_once(
                             _start_sync_asset_apply(db, sync_session, progress)
                         _save_sync_session_data(sync_session, data)
                         db.commit()
+                        if affected_photo_paths:
+                            mark_source_inventory_stale(
+                                control_redis, affected_photo_paths
+                            )
                     finally:
                         db.info.pop("catalog_sync_importing", None)
             elif sync_session.state == "applying_assets":
@@ -5499,6 +5611,9 @@ def library_source_inventory(
                         photo_id=photo.id,
                         availability=photo.availability,
                         sync_verification_pending=photo.sync_verification_pending,
+                        sync_verification_peer=_sync_peer_display_name(
+                            photo.sync_verification_peer_id
+                        ),
                         processing_status=photo.processing_status,
                         processing_error=photo.processing_error,
                         captured_at=photo.captured_at,
@@ -8439,6 +8554,7 @@ def rescan_photo(photo_id: UUID) -> ScanResult:
         db.add(job)
         photo.availability = "available"
         photo.sync_verification_pending = False
+        photo.sync_verification_peer_id = None
         photo.processing_status = "queued"
         photo.processing_error = None
         db.add(

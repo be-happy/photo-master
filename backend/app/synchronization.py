@@ -991,7 +991,9 @@ def _photo_for_relative_path(db: Session, relative_path: str) -> Photo | None:
     )
 
 
-def _apply_photo(db: Session, change: dict[str, Any]) -> None:
+def _apply_photo(
+    db: Session, change: dict[str, Any], sync_peer_id: str | None
+) -> None:
     settings = get_settings()
     relative_path = _validated_relative_path(change["entity_key"][6:])
     photo = _photo_for_relative_path(db, relative_path)
@@ -1066,6 +1068,7 @@ def _apply_photo(db: Session, change: dict[str, Any]) -> None:
             availability="available",
             processing_status="complete",
             sync_verification_pending=True,
+            sync_verification_peer_id=sync_peer_id,
         )
         db.add(photo)
     try:
@@ -1085,6 +1088,9 @@ def _apply_photo(db: Session, change: dict[str, Any]) -> None:
         photo.latitude = payload.get("latitude")
         photo.longitude = payload.get("longitude")
         photo.thumbnail_path = str(library_preview_path(settings.preview_root, photo.id))
+        photo.sync_verification_pending = True
+        if sync_peer_id is not None:
+            photo.sync_verification_peer_id = sync_peer_id
         payload["photo_id"] = str(photo.id)
     except (KeyError, TypeError, ValueError) as error:
         raise ValueError(f"Invalid photo payload for {relative_path}: {error}") from error
@@ -1179,10 +1185,12 @@ def _apply_unsupported(db: Session, change: dict[str, Any]) -> None:
         existing.last_seen_scan_id = uuid4()
 
 
-def apply_domain_change(db: Session, change: dict[str, Any]) -> None:
+def apply_domain_change(
+    db: Session, change: dict[str, Any], sync_peer_id: str | None = None
+) -> None:
     change = change_from_dict(change)
     if change["entity_type"] == "photo":
-        _apply_photo(db, change)
+        _apply_photo(db, change, sync_peer_id)
     elif change["entity_type"] == "fingerprint":
         _apply_fingerprint(db, change)
     else:

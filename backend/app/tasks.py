@@ -3135,6 +3135,7 @@ def process_library_item(self, item_id: str, scan_id: str) -> None:
                 photo.is_video = is_video
                 photo.availability = "available"
                 photo.sync_verification_pending = False
+                photo.sync_verification_peer_id = None
                 photo.last_seen_scan_id = scan_id
                 if changed:
                     photo.processing_error = None
@@ -3938,6 +3939,7 @@ def process_photo(self, job_id: str) -> None:
         photo.modified_at = datetime.fromtimestamp(final_stat.st_mtime, timezone.utc)
         photo.availability = "available"
         photo.sync_verification_pending = False
+        photo.sync_verification_peer_id = None
         fingerprint = db.get(PhotoFingerprint, photo_id)
         if fingerprint is None:
             fingerprint = PhotoFingerprint(

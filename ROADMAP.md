@@ -563,6 +563,13 @@ This document tracks completed and planned work. Checked items are complete. See
   - Keep errors and interrupted-scan recovery actions visible and usable; preserve existing ordering, refresh behavior, and history limits.
   - Verify the compact layout at desktop and narrow viewport widths, and run web tests and the production build.
   - Validation: all 22 web tests pass and the production web build succeeds. Responsive CSS keeps the four history panels in two columns on desktop and one column at narrow widths; per-file rows stack their path below status and time.
+- [x] Show sync provenance in Library Source until locally verified:
+  - Include catalog entries and folders received through sync in Source even when their originals are not present in the local filesystem; identify them as catalog-only and show local original availability separately.
+  - Mark a sync-imported entry with the most recent trusted peer whose change was applied on this installation. Keep this provenance local to the receiving installation and do not include peer credentials or URLs in the UI.
+  - Keep the peer mark until a local scan finds and processes the same catalog record; then clear the mark while retaining the catalog entry and its normal local availability/processing state. If a later sync applies another change to that record, update the peer mark and require local verification again.
+  - Do not infer peer attribution for older records unless it can be established reliably from retained sync state. Do not transfer, move, or modify original files, and do not mark originals available solely because a peer has them.
+  - Add backend and UI regression coverage for catalog-only folder visibility, peer attribution updates, local-scan clearing, later re-import/update behavior, and unchanged originals. Update README and run focused backend/web tests and production builds.
+  - Validation: 103 tests across `test_db.py`, `test_synchronization.py`, and `test_exclusions.py` pass; all 23 web tests pass; the production web image builds successfully. Startup backfill selects the latest retained trusted peer for still-unverified records when the sync history supports attribution.
 - [ ] Refine scan progress, search and preview details, error reporting, and responsive layout based on use.
 
 ## Before regular use
