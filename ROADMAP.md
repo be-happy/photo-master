@@ -570,6 +570,12 @@ This document tracks completed and planned work. Checked items are complete. See
   - Do not infer peer attribution for older records unless it can be established reliably from retained sync state. Do not transfer, move, or modify original files, and do not mark originals available solely because a peer has them.
   - Add backend and UI regression coverage for catalog-only folder visibility, peer attribution updates, local-scan clearing, later re-import/update behavior, and unchanged originals. Update README and run focused backend/web tests and production builds.
   - Validation: 103 tests across `test_db.py`, `test_synchronization.py`, and `test_exclusions.py` pass; all 23 web tests pass; the production web image builds successfully. Startup backfill selects the latest retained trusted peer for still-unverified records when the sync history supports attribution.
+- [x] Add a local-only cleanup for selected Library folders:
+  - Provide a dry-run-first maintenance command for the current instance that accepts one exact top-level folder name per invocation and targets only that case-sensitive Library-relative prefix, including photos and unsupported-file inventory. Preserve all other folder names and similarly prefixed paths.
+  - Remove matching catalog records and their managed previews and derived indexes without moving, deleting, or modifying originals or physical directories. Refuse to apply while affected scans or processing jobs are active; make repeated application safe.
+  - Do not create sync tombstones or alter peer catalogs. Report clearly that a later sync can re-import records still present on a peer and a later scan can re-catalog the directory if it remains on disk; invalidate Source summaries after cleanup.
+  - Test dry-run targeting, lowercase preservation, dependent catalog cleanup, active-work refusal, idempotence, absence of sync tombstones, and unchanged originals. Document the one-time command and run focused backend tests.
+  - Validation: all 50 tests in `test_case_variant_cleanup.py` and `test_scan_api.py` pass, and the production API image builds successfully. The dry run defaults to no changes; applying the cleanup removes only entries under the exact requested folder name without changing originals or creating sync tombstones.
 - [ ] Refine scan progress, search and preview details, error reporting, and responsive layout based on use.
 
 ## Before regular use
