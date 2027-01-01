@@ -2087,6 +2087,68 @@ def test_old_sync_session_cleanup_keeps_completed_result(
     assert inactive.value.status_code == 409
 
 
+def test_active_sync_session_remains_visible_and_cancelable_after_url_change(
+    tmp_path: Path, monkeypatch
+) -> None:
+    session_factory = _session_factory(tmp_path, monkeypatch)
+    remote_node_id = UUID(int=(1 << 128) - 1)
+    session_id = uuid4()
+    monkeypatch.setattr(main, "SessionLocal", session_factory)
+    monkeypatch.setattr(
+        main,
+        "_remote_sync_identity",
+        lambda *_args: {"node_id": str(remote_node_id)},
+    )
+    monkeypatch.setattr(main, "init_db", lambda: None)
+    monkeypatch.setattr(main, "migrate_flat_previews", lambda *_args: None)
+    monkeypatch.setattr(main.settings, "api_role", "sync")
+    _configure_sync_peer(session_factory, monkeypatch, remote_node_id)
+    monkeypatch.setattr(
+        main, "_coordinate_peer_lease", lambda *_args: {"acquired": True}
+    )
+    headers = {"Authorization": f"Bearer {'c' * 32}"}
+
+    with session_factory() as db:
+        db.add(
+            SyncSession(
+                id=session_id,
+                peer_node_id=remote_node_id,
+                remote_url="http://peer.example:8000",
+                local_sequence=1,
+                remote_sequence=1,
+                state="ready",
+                summary=json.dumps(
+                    {
+                        "counts": {
+                            "incoming_changes": 0,
+                            "outgoing_changes": 2,
+                        },
+                        "progress": {},
+                    }
+                ),
+            )
+        )
+        db.commit()
+
+    with TestClient(main.app) as client:
+        status_response = client.get(
+            "/api/sync/peers/peer/status",
+            headers=headers,
+        )
+        assert status_response.status_code == 200
+        assert status_response.json()["active_session"]["id"] == str(session_id)
+
+        cancel_response = client.post(
+            f"/api/sync/{session_id}/cancel",
+            headers=headers,
+        )
+        assert cancel_response.status_code == 200
+        assert cancel_response.json() == {"status": "cancelled"}
+
+    with session_factory() as db:
+        assert db.get(SyncSession, session_id).state == "cancelled"
+
+
 def test_received_photo_import_is_idempotent_and_stays_unverified(
     tmp_path: Path, monkeypatch
 ) -> None:

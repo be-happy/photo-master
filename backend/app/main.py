@@ -23,6 +23,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from redis import Redis
 from sqlalchemy import and_, case, delete, func, literal, not_, or_, select, union_all, update
 
+from app.catalog_removal import remove_photo_catalog_record
 from app.config import SyncPeerConfig, get_settings
 from app.db import SessionLocal, init_db
 from app.errors import truncate_error_message
@@ -36,8 +37,6 @@ from app.models import (
     Photo,
     PhotoFingerprint,
     PhotoJob,
-    PhotoVisualBucket,
-    PhotoVisualRegionBucket,
     Scan,
     ScanExclusion,
     ScanExternalPath,
@@ -180,7 +179,6 @@ from app.synchronization import (
     merge_version_vectors,
     node_identity,
     read_change_page,
-    record_fingerprint_tombstone,
     remote_request,
     remote_request_bytes,
     seed_catalog_batch,
@@ -978,10 +976,9 @@ def _sync_peer_display_name(peer_id: str | None) -> str | None:
 
 def _sync_peer_for_session(db, sync_session: SyncSession) -> SyncPeerConfig:
     for peer in settings.sync_peers:
-        if peer.origin == sync_session.remote_url:
-            trusted_node_id = _trusted_peer_node_id(db, peer)
-            if trusted_node_id == sync_session.peer_node_id:
-                return peer
+        trusted_node_id = _trusted_peer_node_id(db, peer)
+        if trusted_node_id == sync_session.peer_node_id:
+            return peer
     raise HTTPException(
         status_code=409,
         detail="The sync peer is no longer configured or trusted.",
@@ -1304,10 +1301,12 @@ def sync_peer_status(
 
     with SessionLocal() as db:
         session_node_id = trusted_node_id or remote_node_id
-        session_query = select(SyncSession).where(
-            SyncSession.remote_url == peer.origin,
-        )
-        if session_node_id is not None:
+        session_query = select(SyncSession)
+        if session_node_id is None:
+            session_query = session_query.where(
+                SyncSession.remote_url == peer.origin
+            )
+        else:
             session_query = session_query.where(
                 SyncSession.peer_node_id == session_node_id
             )
@@ -8402,91 +8401,18 @@ def remove_photo_from_library(photo_id: UUID) -> PhotoRemovalResult:
                 detail="Wait for the active Library scan covering this photo to finish before removing it.",
             )
 
-        preview_paths = {
-            library_preview_path(settings.preview_root, photo.id),
-            *(
-                storyboard_preview_path(settings.preview_root, photo.id, frame_index)
-                for frame_index in range(1, max(photo.video_frame_count, VIDEO_FRAME_COUNT))
-            ),
-        }
-        for preview_path in preview_paths:
-            try:
-                preview_path.unlink(missing_ok=True)
-            except OSError as error:
-                raise HTTPException(
-                    status_code=503,
-                    detail=f"Could not remove managed preview for {photo.file_name}: {error}",
-                ) from error
-
-        matched_item_ids = list(
-            db.scalars(
-                select(InboxMatch.inbox_item_id).where(
-                    InboxMatch.photo_id == photo.id
-                )
-            ).all()
-        )
-        db.execute(delete(InboxMatch).where(InboxMatch.photo_id == photo.id))
-        affected_scan_ids: set[UUID] = set()
-        for inbox_item_id in matched_item_ids:
-            inbox_item = db.get(InboxItem, inbox_item_id)
-            if inbox_item is None:
-                continue
-            remaining_match_types = set(
-                db.scalars(
-                    select(InboxMatch.match_type).where(
-                        InboxMatch.inbox_item_id == inbox_item.id
-                    )
-                ).all()
+        try:
+            remove_photo_catalog_record(
+                db,
+                photo,
+                settings.preview_root,
+                VIDEO_FRAME_COUNT,
             )
-            inbox_item.status = (
-                "exact_duplicate"
-                if "exact" in remaining_match_types
-                else "possible_match"
-                if remaining_match_types
-                else "unmatched"
-            )
-            affected_scan_ids.add(inbox_item.scan_id)
-
-        for inbox_scan_id in affected_scan_ids:
-            status_counts = dict(
-                db.execute(
-                    select(InboxItem.status, func.count())
-                    .where(InboxItem.scan_id == inbox_scan_id)
-                    .group_by(InboxItem.status)
-                ).all()
-            )
-            inbox_scan = db.get(InboxScan, inbox_scan_id)
-            if inbox_scan is not None:
-                inbox_scan.total_items = sum(status_counts.values())
-                inbox_scan.exact_matches = status_counts.get("exact_duplicate", 0)
-                inbox_scan.possible_matches = status_counts.get("possible_match", 0)
-                inbox_scan.unmatched = status_counts.get("unmatched", 0)
-                inbox_scan.damaged = status_counts.get("damaged", 0)
-
-        db.execute(delete(PhotoJob).where(PhotoJob.photo_id == photo.id))
-        db.execute(
-            update(ScanItem)
-            .where(
-                ScanItem.scan_type == "library",
-                ScanItem.photo_id == photo.id,
-            )
-            .values(photo_id=None)
-        )
-        db.execute(
-            delete(PhotoVisualBucket).where(PhotoVisualBucket.photo_id == photo.id)
-        )
-        db.execute(
-            delete(PhotoVisualRegionBucket).where(
-                PhotoVisualRegionBucket.photo_id == photo.id
-            )
-        )
-        fingerprint = db.get(PhotoFingerprint, photo.id)
-        if fingerprint is not None:
-            record_fingerprint_tombstone(db, fingerprint)
-        db.execute(
-            delete(PhotoFingerprint).where(PhotoFingerprint.photo_id == photo.id)
-        )
-        db.delete(photo)
+        except OSError as error:
+            raise HTTPException(
+                status_code=503,
+                detail=f"Could not remove managed preview for {photo.file_name}: {error}",
+            ) from error
         db.commit()
 
     mark_source_inventory_stale(
