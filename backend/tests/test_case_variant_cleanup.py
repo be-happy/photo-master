@@ -43,27 +43,27 @@ def test_cleanup_plan_matches_only_exact_case_sensitive_folder_names(
         source = Source(root_path=str(source_root))
         db.add(source)
         db.flush()
-        family = Photo(
+        target_case_photo = Photo(
             source_id=source.id,
-            file_path=str(source_root / "Family" / "photo.jpg"),
+            file_path=str(source_root / "ExampleFolder" / "photo.jpg"),
             file_name="photo.jpg",
         )
         lowercase = Photo(
             source_id=source.id,
-            file_path=str(source_root / "family" / "photo.jpg"),
+            file_path=str(source_root / "examplefolder" / "photo.jpg"),
             file_name="photo.jpg",
         )
         prefix = Photo(
             source_id=source.id,
-            file_path=str(source_root / "Family-old" / "photo.jpg"),
+            file_path=str(source_root / "ExampleFolder-old" / "photo.jpg"),
             file_name="photo.jpg",
         )
-        db.add_all([family, lowercase, prefix])
+        db.add_all([target_case_photo, lowercase, prefix])
         db.add_all(
             [
                 UnsupportedFile(
                     location="library",
-                    relative_path="Family/readme.txt",
+                    relative_path="ExampleFolder/readme.txt",
                     extension=".txt",
                     file_size=1,
                     modified_ns=1,
@@ -71,7 +71,7 @@ def test_cleanup_plan_matches_only_exact_case_sensitive_folder_names(
                 ),
                 UnsupportedFile(
                     location="library",
-                    relative_path="Friends/readme.txt",
+                    relative_path="OtherFolder/readme.txt",
                     extension=".txt",
                     file_size=1,
                     modified_ns=1,
@@ -79,7 +79,7 @@ def test_cleanup_plan_matches_only_exact_case_sensitive_folder_names(
                 ),
                 UnsupportedFile(
                     location="library",
-                    relative_path="friends/readme.txt",
+                    relative_path="examplefolder/readme.txt",
                     extension=".txt",
                     file_size=1,
                     modified_ns=1,
@@ -87,7 +87,7 @@ def test_cleanup_plan_matches_only_exact_case_sensitive_folder_names(
                 ),
                 UnsupportedFile(
                     location="inbox",
-                    relative_path="Family/inbox.txt",
+                    relative_path="ExampleFolder/inbox.txt",
                     extension=".txt",
                     file_size=1,
                     modified_ns=1,
@@ -96,20 +96,22 @@ def test_cleanup_plan_matches_only_exact_case_sensitive_folder_names(
             ]
         )
         db.commit()
-        family_id = family.id
+        target_case_photo_id = target_case_photo.id
         lowercase_id = lowercase.id
         prefix_id = prefix.id
 
-        plan = create_cleanup_plan(db, source_root, "Family")
-        friends_plan = create_cleanup_plan(db, source_root, "Friends")
+        plan = create_cleanup_plan(db, source_root, "ExampleFolder")
+        other_plan = create_cleanup_plan(db, source_root, "OtherFolder")
 
-    assert [entry.id for entry in plan.photos] == [family_id]
-    assert [entry.relative_path for entry in plan.photos] == ["Family/photo.jpg"]
-    assert [entry.relative_path for entry in plan.unsupported_files] == [
-        "Family/readme.txt"
+    assert [entry.id for entry in plan.photos] == [target_case_photo_id]
+    assert [entry.relative_path for entry in plan.photos] == [
+        "ExampleFolder/photo.jpg"
     ]
-    assert [entry.relative_path for entry in friends_plan.unsupported_files] == [
-        "Friends/readme.txt"
+    assert [entry.relative_path for entry in plan.unsupported_files] == [
+        "ExampleFolder/readme.txt"
+    ]
+    assert [entry.relative_path for entry in other_plan.unsupported_files] == [
+        "OtherFolder/readme.txt"
     ]
     with Session(engine) as db:
         assert db.get(Photo, lowercase_id) is not None
@@ -123,8 +125,8 @@ def test_cleanup_removes_only_local_catalog_entries_without_sync_tombstones(
     engine, session_factory = _session_factory()
     source_root = tmp_path / "photos"
     preview_root = tmp_path / "previews"
-    target_original = source_root / "Family" / "target.jpg"
-    lowercase_original = source_root / "family" / "keep.jpg"
+    target_original = source_root / "ExampleFolder" / "target.jpg"
+    lowercase_original = source_root / "examplefolder" / "keep.jpg"
     target_original.parent.mkdir(parents=True)
     lowercase_original.parent.mkdir(parents=True)
     target_original.write_bytes(b"target-original")
@@ -148,7 +150,7 @@ def test_cleanup_removes_only_local_catalog_entries_without_sync_tombstones(
         db.add(
             UnsupportedFile(
                 location="library",
-                relative_path="Family/notes.txt",
+                relative_path="ExampleFolder/notes.txt",
                 extension=".txt",
                 file_size=1,
                 modified_ns=1,
@@ -159,7 +161,7 @@ def test_cleanup_removes_only_local_catalog_entries_without_sync_tombstones(
             [
                 UnsupportedFile(
                     location="library",
-                    relative_path="Friends/notes.txt",
+                    relative_path="OtherFolder/notes.txt",
                     extension=".txt",
                     file_size=1,
                     modified_ns=1,
@@ -167,7 +169,7 @@ def test_cleanup_removes_only_local_catalog_entries_without_sync_tombstones(
                 ),
                 UnsupportedFile(
                     location="library",
-                    relative_path="friends/keep.txt",
+                    relative_path="examplefolder/keep.txt",
                     extension=".txt",
                     file_size=1,
                     modified_ns=1,
@@ -185,7 +187,7 @@ def test_cleanup_removes_only_local_catalog_entries_without_sync_tombstones(
             scan_type="library",
             scan_id=scan.id,
             item_kind="photo",
-            relative_path="Family/target.jpg",
+            relative_path="ExampleFolder/target.jpg",
             file_path=str(target_original),
             photo_id=target_photo_id,
             status="complete",
@@ -194,7 +196,7 @@ def test_cleanup_removes_only_local_catalog_entries_without_sync_tombstones(
             scan_type="library",
             scan_id=scan.id,
             item_kind="photo",
-            relative_path="family/keep.jpg",
+            relative_path="examplefolder/keep.jpg",
             file_path=str(lowercase_original),
             photo_id=lowercase_photo_id,
             status="complete",
@@ -220,7 +222,7 @@ def test_cleanup_removes_only_local_catalog_entries_without_sync_tombstones(
             ]
         )
         db.commit()
-        plan = create_cleanup_plan(db, source_root, "Family")
+        plan = create_cleanup_plan(db, source_root, "ExampleFolder")
 
         thumbnail = library_preview_path(preview_root, target_photo_id)
         thumbnail.parent.mkdir(parents=True)
@@ -228,7 +230,10 @@ def test_cleanup_removes_only_local_catalog_entries_without_sync_tombstones(
         install_sync_tracking()
         removed_paths = apply_cleanup(db, plan, preview_root, video_frame_count=3)
 
-    assert removed_paths == ["Family/notes.txt", "Family/target.jpg"]
+    assert removed_paths == [
+        "ExampleFolder/notes.txt",
+        "ExampleFolder/target.jpg",
+    ]
     assert target_original.read_bytes() == b"target-original"
     assert lowercase_original.read_bytes() == b"lowercase-original"
     assert not thumbnail.exists()
@@ -242,19 +247,19 @@ def test_cleanup_removes_only_local_catalog_entries_without_sync_tombstones(
         assert db.scalar(
             select(UnsupportedFile.id).where(
                 UnsupportedFile.location == "library",
-                UnsupportedFile.relative_path == "Family/notes.txt",
+                UnsupportedFile.relative_path == "ExampleFolder/notes.txt",
             )
         ) is None
         assert db.scalar(
             select(UnsupportedFile.id).where(
                 UnsupportedFile.location == "library",
-                UnsupportedFile.relative_path == "Friends/notes.txt",
+                UnsupportedFile.relative_path == "OtherFolder/notes.txt",
             )
         ) is not None
         assert db.scalar(
             select(UnsupportedFile.id).where(
                 UnsupportedFile.location == "library",
-                UnsupportedFile.relative_path == "friends/keep.txt",
+                UnsupportedFile.relative_path == "examplefolder/keep.txt",
             )
         ) is not None
         assert db.get(PhotoFingerprint, target_photo_id) is None
@@ -262,7 +267,7 @@ def test_cleanup_removes_only_local_catalog_entries_without_sync_tombstones(
         assert db.scalar(
             select(SyncChange.sequence).where(SyncChange.deleted.is_(True))
         ) is None
-        repeated_plan = create_cleanup_plan(db, source_root, "Family")
+        repeated_plan = create_cleanup_plan(db, source_root, "ExampleFolder")
         assert repeated_plan.photos == ()
         assert repeated_plan.unsupported_files == ()
         assert not active_work_issues(db, repeated_plan)
@@ -278,13 +283,13 @@ def test_cleanup_refuses_active_target_processing_or_scan(tmp_path: Path) -> Non
         db.flush()
         photo = Photo(
             source_id=source.id,
-            file_path=str(source_root / "Family" / "photo.jpg"),
+            file_path=str(source_root / "ExampleFolder" / "photo.jpg"),
             file_name="photo.jpg",
         )
         scan = Scan(
             source_id=source.id,
             status="scanning",
-            scope_path="Family",
+            scope_path="ExampleFolder",
         )
         db.add_all(
             [
@@ -303,11 +308,11 @@ def test_cleanup_refuses_active_target_processing_or_scan(tmp_path: Path) -> Non
         db.add(PhotoJob(scan_id=scan.id, photo_id=photo.id, status="queued"))
         db.commit()
 
-        plan = create_cleanup_plan(db, source_root, "Family")
+        plan = create_cleanup_plan(db, source_root, "ExampleFolder")
         issues = active_work_issues(db, plan)
 
     assert "target photos have queued or processing photo jobs" in issues
-    assert "a Library scan overlaps Family/" in issues
+    assert "a Library scan overlaps ExampleFolder/" in issues
     assert "a peer sync session is active" in issues
     engine.dispose()
 
@@ -326,7 +331,7 @@ def test_cleanup_command_defaults_to_a_non_mutating_dry_run(
         db.flush()
         photo = Photo(
             source_id=source.id,
-            file_path=str(source_root / "Family" / "photo.jpg"),
+            file_path=str(source_root / "ExampleFolder" / "photo.jpg"),
             file_name="photo.jpg",
         )
         db.add(photo)
@@ -343,12 +348,16 @@ def test_cleanup_command_defaults_to_a_non_mutating_dry_run(
             preview_root=tmp_path / "previews",
         ),
     )
-    monkeypatch.setattr(sys, "argv", ["app.case_variant_cleanup", "Family"])
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["app.case_variant_cleanup", "ExampleFolder"],
+    )
 
     assert cleanup_main() == 0
     output = capsys.readouterr().out
-    assert "Target folder (exact case): Family/" in output
-    assert "Family/photo.jpg" in output
+    assert "Target folder (exact case): ExampleFolder/" in output
+    assert "ExampleFolder/photo.jpg" in output
     assert "Dry run only" in output
     with session_factory() as db:
         assert db.get(Photo, photo_id) is not None
@@ -359,7 +368,7 @@ def test_cleanup_command_rejects_a_nested_folder_argument(capsys, monkeypatch) -
     from app.case_variant_cleanup import main as cleanup_main
 
     monkeypatch.setattr(
-        sys, "argv", ["app.case_variant_cleanup", "Family/Child"]
+        sys, "argv", ["app.case_variant_cleanup", "ExampleFolder/Child"]
     )
 
     try:

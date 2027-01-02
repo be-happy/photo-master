@@ -8,7 +8,10 @@ import { defaultSourceStatusFilters } from "../src/sourceFolders.ts";
 
 test("source inventory cache keys separate folder, page, and photo filters", () => {
   const first = sourceInventoryCacheKey("", 0, defaultSourceStatusFilters);
-  assert.notEqual(sourceInventoryCacheKey("Family", 0, defaultSourceStatusFilters), first);
+  assert.notEqual(
+    sourceInventoryCacheKey("ExampleFolder", 0, defaultSourceStatusFilters),
+    first,
+  );
   assert.notEqual(sourceInventoryCacheKey("", 100, defaultSourceStatusFilters), first);
   assert.notEqual(
     sourceInventoryCacheKey("", 0, { ...defaultSourceStatusFilters, preview_unavailable: "missing" }),
