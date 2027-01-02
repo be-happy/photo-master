@@ -419,18 +419,6 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
 .report-bucket-button { width: 100%; border: 0; text-align: left; cursor: pointer; }
 .report-bucket-button:hover { background: #252721; }
 .report-bucket-button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.preview-issues-card { display: grid; gap: 12px; margin-bottom: 13px; }
-.preview-issues-heading, .preview-issues-pagination, .preview-issues-pagination > div { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-.preview-issues-heading h3 { margin-bottom: 4px; }
-.preview-issues-heading p, .preview-issues-pagination { margin: 0; color: var(--muted); font-size: 10px; }
-.preview-issues-list { display: grid; gap: 6px; }
-.preview-issue-row { display: grid; grid-template-columns: minmax(0, 2fr) minmax(110px, .7fr); gap: 5px 14px; padding: 9px; border-radius: 4px; background: #191a17; font-size: 10px; }
-.preview-issue-file, .preview-issue-status { display: grid; min-width: 0; gap: 4px; }
-.preview-issue-file strong, .preview-issue-file span, .preview-issue-status strong, .preview-issue-status span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.preview-issue-file strong, .preview-issue-status strong { color: #d1d4c9; font-weight: 500; }
-.preview-issue-file span, .preview-issue-status span { color: var(--muted); }
-.preview-issue-error { grid-column: 1 / -1; margin: 0; color: #f0aa91; line-height: 1.4; overflow-wrap: anywhere; }
-.preview-issues-pagination > div { justify-content: flex-end; }
 .unsupported-inventory { display: grid; gap: 12px; margin-top: 20px; }
 .unsupported-inventory > .catalog-header { margin-bottom: 0; }
 .unsupported-inventory .catalog-header h2 { margin-bottom: 4px; }
@@ -584,10 +572,6 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
   .report-row.with-share { grid-template-columns: minmax(0, 1fr) auto; }
   .report-row:not(.with-share) > span:last-child, .report-row.with-share > span:nth-child(3) { display: none; }
   .report-row .report-share { display: grid; grid-column: 1 / -1; }
-  .preview-issues-heading { align-items: flex-start; flex-direction: column; }
-  .preview-issues-pagination { align-items: flex-start; flex-direction: column; }
-  .preview-issue-row { grid-template-columns: minmax(0, 1fr); }
-  .preview-issue-error { grid-column: auto; }
   .unsupported-file-path { grid-template-columns: minmax(0, 1fr) auto; }
   .unsupported-file-path time { grid-column: 1 / -1; }
   .unsupported-file-pagination { align-items: flex-start; flex-direction: column; }

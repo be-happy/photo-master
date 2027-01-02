@@ -91,13 +91,7 @@ class Settings(BaseSettings):
     trash_root: Path = Path("./data/trash")
     preview_root: Path = Path("./data/cache/previews")
     sync_peers: list[SyncPeerConfig] = Field(default_factory=list)
-    sync_control_token: SecretStr | None = None
     api_role: Literal["standard", "sync"] = "standard"
-
-    @field_validator("sync_control_token", mode="before")
-    @classmethod
-    def empty_control_token_is_unconfigured(cls, value: object) -> object:
-        return None if value == "" else value
 
     @model_validator(mode="after")
     def validate_sync_credentials(self) -> "Settings":
@@ -110,12 +104,6 @@ class Settings(BaseSettings):
             raise ValueError("Configured sync peer origins must be unique")
         if len(tokens) != len(set(tokens)):
             raise ValueError("Each configured peer must use a distinct token")
-        if self.sync_control_token is not None:
-            control_token = self.sync_control_token.get_secret_value()
-            if len(control_token) < 32:
-                raise ValueError("SYNC_CONTROL_TOKEN must be at least 32 characters")
-            if control_token in tokens:
-                raise ValueError("SYNC_CONTROL_TOKEN must differ from peer tokens")
         return self
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")

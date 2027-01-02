@@ -10,7 +10,7 @@ from zipfile import ZIP_STORED, ZipFile
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
-from pydantic import SecretStr, ValidationError
+from pydantic import ValidationError
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -75,9 +75,6 @@ def _configure_sync_peer(
         token="p" * 32,
     )
     monkeypatch.setattr(main.settings, "sync_peers", [peer])
-    monkeypatch.setattr(
-        main.settings, "sync_control_token", SecretStr("c" * 32)
-    )
     if trusted:
         with session_factory() as db:
             db.add(
@@ -91,9 +88,6 @@ def _configure_sync_peer(
 
 
 def test_sync_peer_configuration_validates_credentials() -> None:
-    settings = Settings(_env_file=None, sync_control_token="")
-    assert settings.sync_control_token is None
-
     peer = {
         "id": "peer",
         "name": "Peer",
@@ -563,24 +557,15 @@ def test_preview_advances_through_bounded_change_pages(
     monkeypatch.setattr(
         main, "_coordinate_peer_lease", lambda *_args: {"acquired": True}
     )
-    headers = {"Authorization": f"Bearer {'c' * 32}"}
-
     with TestClient(main.app) as client:
         config_response = client.get("/api/sync/config")
         assert config_response.status_code == 200
         assert "p" * 32 not in config_response.text
         assert config_response.json()["peers"][0]["id"] == "peer"
-
-        unauthorized = client.post(
-            "/api/sync/preview",
-            headers={"Authorization": f"Bearer {'p' * 32}"},
-            json={"peer_id": "peer"},
-        )
-        assert unauthorized.status_code == 401
+        assert "control_available" not in config_response.json()
 
         response = client.post(
             "/api/sync/preview",
-            headers=headers,
             json={"peer_id": "peer"},
         )
         assert response.status_code == 200
@@ -590,7 +575,6 @@ def test_preview_advances_through_bounded_change_pages(
         assert "conflicts" not in preview
         premature_apply = client.post(
             f"/api/sync/{preview['id']}/apply",
-            headers=headers,
             json={"confirmed": True},
         )
         assert premature_apply.status_code == 409
@@ -601,7 +585,6 @@ def test_preview_advances_through_bounded_change_pages(
             preview_step_calls.append(preview["id"])
             response = client.post(
                 f"/api/sync/{preview['id']}/preview-step",
-                headers=headers,
             )
             assert response.status_code == 200
             assert len(response.content) < 2_000
@@ -613,7 +596,6 @@ def test_preview_advances_through_bounded_change_pages(
         assert preview_step_calls
         conflict_page = client.get(
             f"/api/sync/{preview['id']}/conflicts",
-            headers=headers,
         )
         assert conflict_page.status_code == 200
         assert conflict_page.json() == {
@@ -677,7 +659,6 @@ def test_preview_restarts_when_conflict_policy_changes(
     with TestClient(main.app) as client:
         response = client.post(
             "/api/sync/preview",
-            headers={"Authorization": f"Bearer {'c' * 32}"},
             json={"peer_id": "peer"},
         )
 
@@ -713,12 +694,9 @@ def test_preview_rejects_peer_with_legacy_catalog_protocol(
     monkeypatch.setattr(main, "migrate_flat_previews", lambda *_args: None)
     monkeypatch.setattr(main.settings, "api_role", "sync")
     _configure_sync_peer(session_factory, monkeypatch, remote_node_id)
-    headers = {"Authorization": f"Bearer {'c' * 32}"}
-
     with TestClient(main.app) as client:
         response = client.post(
             "/api/sync/preview",
-            headers=headers,
             json={"peer_id": "peer"},
         )
 
@@ -765,19 +743,15 @@ def test_preview_rejects_malformed_peer_change_pages(
     monkeypatch.setattr(
         main, "_coordinate_peer_lease", lambda *_args: {"acquired": True}
     )
-    headers = {"Authorization": f"Bearer {'c' * 32}"}
-
     with TestClient(main.app) as client:
         response = client.post(
             "/api/sync/preview",
-            headers=headers,
             json={"peer_id": "peer"},
         )
         assert response.status_code == 200
         session_id = response.json()["id"]
         response = client.post(
             f"/api/sync/{session_id}/preview-step",
-            headers=headers,
         )
 
     assert response.status_code == 502
@@ -841,9 +815,7 @@ def test_conflict_review_is_paged_and_choices_are_persisted(
         )
         db.commit()
 
-    first_page = main.sync_conflict_page(
-        session_id, after=0, limit=50, _token="shared-secret"
-    )
+    first_page = main.sync_conflict_page(session_id, after=0, limit=50)
     assert len(first_page.conflicts) == 50
     assert first_page.total == 51
     assert first_page.next_cursor is not None
@@ -851,7 +823,6 @@ def test_conflict_review_is_paged_and_choices_are_persisted(
         session_id,
         after=first_page.next_cursor,
         limit=50,
-        _token="shared-secret",
     )
     assert len(second_page.conflicts) == 1
     assert second_page.next_cursor is None
@@ -870,12 +841,9 @@ def test_conflict_review_is_paged_and_choices_are_persisted(
                 ),
             ]
         ),
-        _token="shared-secret",
     )
     assert saved == {"resolved_count": 2, "conflicts_count": 51}
-    refreshed_page = main.sync_conflict_page(
-        session_id, after=0, limit=50, _token="shared-secret"
-    )
+    refreshed_page = main.sync_conflict_page(session_id, after=0, limit=50)
     assert [item.resolution for item in refreshed_page.conflicts[:2]] == [
         "local",
         "remote",
@@ -1478,12 +1446,10 @@ def test_manifest_reconciliation_merges_shared_state_and_sends_only_additions(
     monkeypatch.setattr(main, "migrate_flat_previews", lambda *_args: None)
     monkeypatch.setattr(main.settings, "api_role", "sync")
     _configure_sync_peer(session_factory, monkeypatch, remote_node_id)
-    headers = {"Authorization": f"Bearer {'c' * 32}"}
 
     with TestClient(main.app) as client:
         preview = client.post(
             "/api/sync/preview",
-            headers=headers,
             json={"peer_id": "peer"},
         ).json()
         for _ in range(10):
@@ -1491,7 +1457,6 @@ def test_manifest_reconciliation_merges_shared_state_and_sends_only_additions(
                 break
             response = client.post(
                 f"/api/sync/{preview['id']}/preview-step",
-                headers=headers,
             )
             assert response.status_code == 200
             preview = response.json()
@@ -1502,7 +1467,6 @@ def test_manifest_reconciliation_merges_shared_state_and_sends_only_additions(
 
         response = client.post(
             f"/api/sync/{preview['id']}/apply",
-            headers=headers,
             json={"confirmed": True},
         )
         assert response.status_code == 200, response.text
@@ -1512,7 +1476,6 @@ def test_manifest_reconciliation_merges_shared_state_and_sends_only_additions(
                 break
             response = client.post(
                 f"/api/sync/{preview['id']}/apply",
-                headers=headers,
                 json={"confirmed": True},
             )
         assert response.status_code == 200
@@ -1520,7 +1483,6 @@ def test_manifest_reconciliation_merges_shared_state_and_sends_only_additions(
 
         second_preview = client.post(
             "/api/sync/preview",
-            headers=headers,
             json={"peer_id": "peer"},
         ).json()
         for _ in range(10):
@@ -1528,7 +1490,6 @@ def test_manifest_reconciliation_merges_shared_state_and_sends_only_additions(
                 break
             response = client.post(
                 f"/api/sync/{second_preview['id']}/preview-step",
-                headers=headers,
             )
             assert response.status_code == 200
             second_preview = response.json()
@@ -2001,7 +1962,6 @@ def test_peer_trust_requires_a_matching_authenticated_sender_identity(
 
 def test_api_roles_isolate_sync_routes(monkeypatch) -> None:
     monkeypatch.setattr(main.settings, "sync_peers", [])
-    monkeypatch.setattr(main.settings, "sync_control_token", None)
     with monkeypatch.context() as patch:
         patch.setattr(main.settings, "api_role", "standard")
         patch.setattr(main, "init_db", lambda: None)
@@ -2140,7 +2100,6 @@ def test_active_sync_session_remains_visible_and_cancelable_after_url_change(
     monkeypatch.setattr(
         main, "_coordinate_peer_lease", lambda *_args: {"acquired": True}
     )
-    headers = {"Authorization": f"Bearer {'c' * 32}"}
 
     with session_factory() as db:
         db.add(
@@ -2167,14 +2126,12 @@ def test_active_sync_session_remains_visible_and_cancelable_after_url_change(
     with TestClient(main.app) as client:
         status_response = client.get(
             "/api/sync/peers/peer/status",
-            headers=headers,
         )
         assert status_response.status_code == 200
         assert status_response.json()["active_session"]["id"] == str(session_id)
 
         cancel_response = client.post(
             f"/api/sync/{session_id}/cancel",
-            headers=headers,
         )
         assert cancel_response.status_code == 200
         assert cancel_response.json() == {"status": "cancelled"}

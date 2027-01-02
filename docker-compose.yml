@@ -79,7 +79,6 @@ services:
       PHOTO_ROOT: /photos
       PREVIEW_ROOT: /app-data/previews
       SYNC_PEERS: ${SYNC_PEERS:-[]}
-      SYNC_CONTROL_TOKEN: ${SYNC_CONTROL_TOKEN:-}
     volumes:
       - ${PHOTO_CACHE_PATH:-./data/cache}:/app-data
     depends_on:

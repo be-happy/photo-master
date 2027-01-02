@@ -93,6 +93,14 @@ This document tracks completed and planned work. Checked items are complete. See
   - Preserve the manual Preview → conflict review → explicit Confirm and apply flow; do not sync automatically. Show active progress and the latest completed result after reload. Keep per-peer status and errors distinct.
   - Cover peer configuration and validation, local control-token authorization, reachability and stale status, first-contact trust and identity binding, token isolation, simultaneous preview/apply attempts, lease cancellation/expiry/recovery, resumable apply, and persisted per-peer results. Update Compose and setup documentation; run focused backend/web tests and production builds.
   - Validation: synchronization backend tests and the web test suite pass; the TypeScript/Vite production build succeeds. Lease exclusivity and expiry, authenticated peer identity, trust pinning, and sender-header verification have focused regression coverage.
+  - The local controls-token gate is scheduled for removal in the following item; peer-to-peer token authentication remains.
+- [x] Remove the local Sync controls token requirement:
+  - Remove `SYNC_CONTROL_TOKEN` configuration, Compose wiring, documentation, the browser prompt, and backend authorization checks for local Sync operations.
+  - Keep `SYNC_PEERS` credentials, peer authentication and trust pinning, pair leases, explicit trust, conflict review, and explicit apply confirmation unchanged.
+  - Rely on deployment-level web access restrictions for local controls. The web UI remains loopback-bound by default; document that any client allowed to reach an exposed web UI can operate local Sync controls because the app has no user login.
+  - Acceptance: local Sync status/trust/preview/review/cancel/apply works without a browser-supplied control token; peer requests still require their configured peer token and trusted identity; no local-control-token setting or prompt remains.
+  - Add focused backend and web regression coverage, update `.env.example` and README, and run sync tests plus web tests/build.
+  - Validation: 99 focused synchronization and scan API tests pass; all 23 web tests pass; API, sync-API, and web production images build successfully.
 - [x] Allow sync peers over HTTP on private LAN IPs:
   - Keep HTTPS origins valid for any host, and permit HTTP only when the origin uses a literal private-network IP address; continue rejecting HTTP public IPs, hostnames, credentials, paths, queries, and fragments.
   - Support configuring a peer such as `http://192.168.18.5:8080` without changing the existing peer trust, token, or manual sync workflow.
@@ -383,6 +391,14 @@ This document tracks completed and planned work. Checked items are complete. See
   - Provide an explicit bulk retry action that queues only eligible photos whose originals are currently present and accessible; skip missing originals, queued jobs, and processing jobs still reported active, while superseding stale processing records.
   - Preserve originals, surface retry/enqueue errors, and show retry progress/results so failures are not presented as successful previews.
   - Cover report totals/listing, eligibility, retries, and error cases with backend tests; type-check and production-build the UI.
+  - This dedicated page and bulk-retry workflow are scheduled for removal in the following item; processing errors remain available elsewhere.
+- [x] Remove the dedicated Preview issues feature:
+  - Remove its navigation entry and count badge, page, pagination and bulk-retry UI, report polling/state, and dedicated list/retry API endpoints and schemas.
+  - Keep persisted processing status/errors visible in Activity and photo details, and preserve the existing per-photo **Reprocess photo** action.
+  - Keep job recovery in Activity; when originals are unavailable, report that outcome there instead of navigating to Preview issues. Replace error text that directs users to the removed page.
+  - Acceptance: no Preview issues page, navigation, bulk retry, or dedicated endpoints remain; report loading no longer depends on the issue-list endpoint; recovery and per-photo error/reprocess behavior remain clear and functional.
+  - Add focused regression coverage, update README, and run backend scan tests, web tests, and the production web build.
+  - Validation: removed endpoints return 404; recovery retains its failure explanation and per-photo reprocessing guidance; all 99 focused backend tests, 23 web tests, and API/sync-API/web production image builds pass.
 - [x] Link Library report results to prefiltered Library results:
   - Make each photo-report bucket navigable to the Library view with that bucket's filter applied.
   - Extend Library search and its API to filter by top-level folder, capture year/year-month, camera, GPS presence, and file type, while preserving the existing free-text, date-range, and missing-photo filters.

@@ -354,31 +354,6 @@ type LibrarySourceInventory = {
   files: LibrarySourceFile[];
 };
 
-type PreviewIssue = {
-  id: string;
-  file_name: string;
-  file_path: string;
-  processing_status: string;
-  processing_error: string | null;
-  retry_state: "ready" | "unavailable" | "queued" | "processing";
-};
-
-type PreviewIssueReport = {
-  total: number;
-  retryable: number;
-  offset: number;
-  limit: number;
-  items: PreviewIssue[];
-};
-
-type PreviewRetryResult = {
-  queued: number;
-  skipped_unavailable: number;
-  skipped_active: number;
-  scan_ids: string[];
-  enqueue_errors: string[];
-};
-
 type PhotoJobRecoveryResult = {
   stale_jobs_found: number;
   reused: number;
@@ -395,7 +370,7 @@ function photoJobRecoverySummary(result: PhotoJobRecoveryResult): string {
     `Reused ${result.reused.toLocaleString()} verified results.`,
     `Queued ${result.queued.toLocaleString()} photos for recovery.`,
     result.skipped_unavailable
-      ? `${result.skipped_unavailable.toLocaleString()} jobs with unavailable originals were moved to Preview issues.`
+      ? `${result.skipped_unavailable.toLocaleString()} jobs with unavailable originals were marked failed; restore source access before reprocessing them.`
       : "",
     result.skipped_active
       ? `Skipped ${result.skipped_active.toLocaleString()} jobs with queued, active, or reserved work.`
@@ -700,7 +675,6 @@ type SyncPeerStatus = {
 
 type SyncConfiguration = {
   peers: SyncPeer[];
-  control_available: boolean;
 };
 
 type CatalogSyncConflictPage = {
@@ -1124,7 +1098,7 @@ function App() {
   const [trashOffset, setTrashOffset] = useState(0);
   const [trashTotal, setTrashTotal] = useState(0);
   const [activeView, setActiveView] = useState<
-    "library" | "source" | "inbox" | "trash" | "activity" | "report" | "preview-issues" | "sync"
+    "library" | "source" | "inbox" | "trash" | "activity" | "report" | "sync"
   >("library");
   const [scans, setScans] = useState<Scan[]>([]);
   const [inboxScans, setInboxScans] = useState<InboxScan[]>([]);
@@ -1186,8 +1160,6 @@ function App() {
   if (!sourceInventoryCacheRef.current) {
     sourceInventoryCacheRef.current = new SourceInventoryCache<LibrarySourceInventory>(12);
   }
-  const [previewIssues, setPreviewIssues] = useState<PreviewIssueReport | null>(null);
-  const [previewIssueOffset, setPreviewIssueOffset] = useState(0);
   const [unsupportedInventory, setUnsupportedInventory] = useState<UnsupportedFileInventory | null>(null);
   const [unsupportedSelection, setUnsupportedSelection] = useState<{
     location: "library" | "inbox";
@@ -1226,7 +1198,6 @@ function App() {
   const notifiedScanErrors = useRef(new Set<string>());
   notificationsOpenRef.current = notificationsOpen;
   const [busy, setBusy] = useState(false);
-  const [retryingPreviewIssues, setRetryingPreviewIssues] = useState(false);
   const [recoveringPhotoJobs, setRecoveringPhotoJobs] = useState(false);
   const [skipTrashConfirmation, setSkipTrashConfirmation] = useState(false);
   const [skipPhotoRemovalConfirmation, setSkipPhotoRemovalConfirmation] = useState(false);
@@ -1237,8 +1208,6 @@ function App() {
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [syncPeers, setSyncPeers] = useState<SyncPeer[]>([]);
   const [syncPeerId, setSyncPeerId] = useState("");
-  const [syncControlAvailable, setSyncControlAvailable] = useState(false);
-  const [syncControlToken, setSyncControlToken] = useState("");
   const [syncPeerStatus, setSyncPeerStatus] = useState<SyncPeerStatus | null>(null);
   const [syncStatusLoading, setSyncStatusLoading] = useState(false);
   const [syncPreview, setSyncPreview] = useState<CatalogSyncPreview | null>(null);
@@ -1253,7 +1222,7 @@ function App() {
   const selectedSyncPeer = syncPeers.find((peer) => peer.id === syncPeerId);
   const unreadNotifications = unreadNotificationCount(notifications);
   const moreNavigationActive =
-    ["trash", "report", "preview-issues", "sync"].includes(activeView) ||
+    ["trash", "report", "sync"].includes(activeView) ||
     exclusionsOpen;
   useEffect(() => {
     if (!moreMenuOpen) return;
@@ -1534,7 +1503,6 @@ function App() {
       .then((configuration) => {
         if (cancelled) return;
         setSyncPeers(configuration.peers);
-        setSyncControlAvailable(configuration.control_available);
         setSyncPeerId((current) => current || configuration.peers[0]?.id || "");
         if (configuration.peers.length === 0) {
           setActiveView((current) => (current === "sync" ? "library" : current));
@@ -1555,13 +1523,12 @@ function App() {
   }, []);
 
   useEffect(() => {
-    if (activeView !== "sync" || !syncPeerId || !syncControlToken) return;
-    void loadSyncPeerStatus(syncPeerId, syncControlToken);
-  }, [activeView, syncPeerId, syncControlToken]);
+    if (activeView !== "sync" || !syncPeerId) return;
+    void loadSyncPeerStatus(syncPeerId);
+  }, [activeView, syncPeerId]);
 
   useEffect(() => {
     if (
-      !syncControlToken ||
       !syncPreview ||
       ["complete", "cancelled", "stale"].includes(syncPreview.state)
     ) {
@@ -1570,7 +1537,6 @@ function App() {
     const timer = window.setInterval(() => {
       void api<{ renewed: boolean }>(`/sync/${syncPreview.id}/lease-renew`, {
         method: "POST",
-        headers: { Authorization: `Bearer ${syncControlToken}` },
       }).catch((error: unknown) => {
         setSyncError(
           error instanceof Error ? error.message : "Could not renew the sync lease.",
@@ -1578,23 +1544,19 @@ function App() {
       });
     }, 30_000);
     return () => window.clearInterval(timer);
-  }, [syncControlToken, syncPreview?.id, syncPreview?.state]);
+  }, [syncPreview?.id, syncPreview?.state]);
 
   useEffect(() => {
-    if (activeView !== "report" && activeView !== "preview-issues") return;
+    if (activeView !== "report") return;
     let cancelled = false;
     async function loadReport() {
       try {
-        const [result, unsupportedResult, issuesResult] = await Promise.all([
+        const [result, unsupportedResult] = await Promise.all([
           api<LibraryReport>("/reports/library"),
           api<UnsupportedFileInventory>("/unsupported-files"),
-          api<PreviewIssueReport>(
-            `/reports/library/preview-issues?limit=100&offset=${previewIssueOffset}`,
-          ),
         ]);
         if (!cancelled) {
           setReport(result);
-          setPreviewIssues(issuesResult);
           setUnsupportedInventory((current) =>
             current
               ? { ...current, buckets: unsupportedResult.buckets }
@@ -1614,7 +1576,7 @@ function App() {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [activeView, previewIssueOffset]);
+  }, [activeView]);
 
   useEffect(() => {
     if (activeView !== "source") return;
@@ -1731,11 +1693,9 @@ function App() {
   async function loadSyncConflictPage(
     sessionId: string,
     after: number,
-    token: string,
   ) {
     const page = await api<CatalogSyncConflictPage>(
       `/sync/${sessionId}/conflicts?after=${after}&limit=50`,
-      { headers: { Authorization: `Bearer ${token}` } },
     );
     setSyncConflictPage(page);
     setSyncResolutions(
@@ -1749,19 +1709,16 @@ function App() {
     );
   }
 
-  async function loadSyncPeerStatus(peerId: string, token = syncControlToken) {
-    if (!token) return;
+  async function loadSyncPeerStatus(peerId: string) {
     setSyncStatusLoading(true);
     setSyncError(null);
     try {
-      const status = await api<SyncPeerStatus>(`/sync/peers/${peerId}/status`, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
+      const status = await api<SyncPeerStatus>(`/sync/peers/${peerId}/status`);
       setSyncPeerStatus(status);
       if (status.active_session) {
         setSyncPreview(status.active_session);
         if (status.active_session.state === "ready") {
-          await loadSyncConflictPage(status.active_session.id, 0, token);
+          await loadSyncConflictPage(status.active_session.id, 0);
         } else {
           setSyncConflictPage(null);
           setSyncResolutions({});
@@ -1781,7 +1738,7 @@ function App() {
   }
 
   async function trustSyncPeer() {
-    if (!syncPeerStatus?.remote_node_id || !syncPeerId || !syncControlToken) return;
+    if (!syncPeerStatus?.remote_node_id || !syncPeerId) return;
     const identityChanged = syncPeerStatus.status === "identity_changed";
     if (
       !window.confirm(
@@ -1795,10 +1752,9 @@ function App() {
     try {
       await api(`/sync/peers/${syncPeerId}/trust`, {
         method: "POST",
-        headers: { Authorization: `Bearer ${syncControlToken}` },
         body: JSON.stringify({ node_id: syncPeerStatus.remote_node_id }),
       });
-      await loadSyncPeerStatus(syncPeerId, syncControlToken);
+      await loadSyncPeerStatus(syncPeerId);
     } catch (error) {
       setSyncError(
         error instanceof Error ? error.message : "Could not trust sync peer.",
@@ -1809,13 +1765,12 @@ function App() {
   }
 
   async function previewCatalogSync() {
-    if (!syncPeerId || !syncControlToken) return;
+    if (!syncPeerId) return;
     setSyncBusy(true);
     setSyncError(null);
     try {
       let preview = await api<CatalogSyncPreview>("/sync/preview", {
         method: "POST",
-        headers: { Authorization: `Bearer ${syncControlToken}` },
         body: JSON.stringify({ peer_id: syncPeerId }),
       });
       setSyncPreview(preview);
@@ -1828,17 +1783,14 @@ function App() {
         );
         preview = await api<CatalogSyncPreview>(
           `/sync/${preview.id}/preview-step`,
-          {
-            method: "POST",
-            headers: { Authorization: `Bearer ${syncControlToken}` },
-          },
+          { method: "POST" },
         );
         setSyncPreview(preview);
       }
       if (preview.state === "ready") {
-        await loadSyncConflictPage(preview.id, 0, syncControlToken);
+        await loadSyncConflictPage(preview.id, 0);
       }
-      await loadSyncPeerStatus(syncPeerId, syncControlToken);
+      await loadSyncPeerStatus(syncPeerId);
     } catch (error) {
       setSyncError(
         error instanceof Error ? error.message : "Could not preview catalog sync.",
@@ -1849,18 +1801,17 @@ function App() {
   }
 
   async function cancelCatalogSync() {
-    if (!syncPreview || !syncControlToken) return;
+    if (!syncPreview) return;
     setSyncBusy(true);
     setSyncError(null);
     try {
       await api(`/sync/${syncPreview.id}/cancel`, {
         method: "POST",
-        headers: { Authorization: `Bearer ${syncControlToken}` },
       });
       setSyncPreview(null);
       setSyncConflictPage(null);
       setSyncResolutions({});
-      await loadSyncPeerStatus(syncPeerId, syncControlToken);
+      await loadSyncPeerStatus(syncPeerId);
     } catch (error) {
       setSyncError(
         error instanceof Error ? error.message : "Could not cancel sync.",
@@ -1895,7 +1846,6 @@ function App() {
         `/sync/${syncPreview.id}/apply`,
         {
           method: "POST",
-          headers: { Authorization: `Bearer ${syncControlToken}` },
           body: JSON.stringify({ confirmed: true }),
         },
       );
@@ -1918,7 +1868,6 @@ function App() {
           `/sync/${syncPreview.id}/apply`,
           {
             method: "POST",
-            headers: { Authorization: `Bearer ${syncControlToken}` },
             body: JSON.stringify({ confirmed: true }),
           },
         );
@@ -1927,7 +1876,7 @@ function App() {
       setSyncConflictPage(null);
       setSyncResolutions({});
       notify(result.message);
-      await loadSyncPeerStatus(syncPeerId, syncControlToken);
+      await loadSyncPeerStatus(syncPeerId);
       setSourceReload((current) => current + 1);
       await refresh(true);
     } catch (error) {
@@ -1951,7 +1900,6 @@ function App() {
         `/sync/${syncPreview.id}/resolutions`,
         {
           method: "PUT",
-          headers: { Authorization: `Bearer ${syncControlToken}` },
           body: JSON.stringify({ resolutions }),
         },
       );
@@ -1996,7 +1944,7 @@ function App() {
     setSyncBusy(true);
     setSyncError(null);
     try {
-      await loadSyncConflictPage(syncPreview.id, after, syncControlToken);
+      await loadSyncConflictPage(syncPreview.id, after);
       setSyncConflictCursors(cursors);
     } catch (error) {
       setSyncError(
@@ -2349,50 +2297,6 @@ function App() {
     }
   }
 
-  async function retryPreviewIssues() {
-    if (!previewIssues?.retryable || retryingPreviewIssues) return;
-    const confirmed = window.confirm(
-      `Queue retries for ${previewIssues.retryable.toLocaleString()} photos whose originals are currently accessible?`,
-    );
-    if (!confirmed) return;
-
-    setRetryingPreviewIssues(true);
-    try {
-      const result = await api<PreviewRetryResult>(
-        "/reports/library/preview-issues/retry",
-        { method: "POST" },
-      );
-      await refresh(false);
-      const refreshedIssues = await api<PreviewIssueReport>(
-        `/reports/library/preview-issues?limit=100&offset=${previewIssueOffset}`,
-      );
-      setPreviewIssues(refreshedIssues);
-      const summary = [
-        `Queued ${result.queued} preview ${result.queued === 1 ? "retry" : "retries"}.`,
-        result.skipped_unavailable
-          ? `Skipped ${result.skipped_unavailable} unavailable originals.`
-          : "",
-        result.skipped_active
-          ? `Skipped ${result.skipped_active} already queued or active jobs.`
-          : "",
-        result.enqueue_errors.length
-          ? `${result.enqueue_errors.length} retries could not be queued: ${result.enqueue_errors
-              .slice(0, 3)
-              .join("; ")}`
-          : "",
-      ].filter(Boolean).join(" ");
-      setNotice(
-        result.scan_ids.length
-          ? `${summary} Follow retry progress in Activity.`
-          : summary || "No preview retries needed to be queued.",
-      );
-    } catch (error) {
-      setNotice(error instanceof Error ? error.message : "Could not retry preview processing.");
-    } finally {
-      setRetryingPreviewIssues(false);
-    }
-  }
-
   async function recoverProcessingJobs() {
     if (
       !workers.orphaned_processing_jobs ||
@@ -2412,10 +2316,6 @@ function App() {
       await refresh(false);
       setOrphanedJobsRefreshKey((current) => current + 1);
       setNotice(photoJobRecoverySummary(result));
-      if (result.skipped_unavailable) {
-        setPreviewIssueOffset(0);
-        setActiveView("preview-issues");
-      }
     } catch (error) {
       setNotice(error instanceof Error ? error.message : "Could not recover photo jobs.");
     } finally {
@@ -2445,10 +2345,6 @@ function App() {
       setSelectedOrphanedJobIds(new Set());
       setOrphanedJobsRefreshKey((current) => current + 1);
       setNotice(photoJobRecoverySummary(result));
-      if (result.skipped_unavailable) {
-        setPreviewIssueOffset(0);
-        setActiveView("preview-issues");
-      }
     } catch (error) {
       setNotice(
         error instanceof Error
@@ -3142,20 +3038,6 @@ function App() {
                     Report
                   </button>
                   <button
-                    className={`button quiet more-menu-item ${activeView === "preview-issues" ? "active" : ""}`}
-                    type="button"
-                    onClick={() => {
-                      setActiveView("preview-issues");
-                      setExclusionsOpen(false);
-                      setMoreMenuOpen(false);
-                    }}
-                  >
-                    Preview issues
-                    {previewIssues?.total ? (
-                      <span className="nav-count">{previewIssues.total}</span>
-                    ) : null}
-                  </button>
-                  <button
                     className={`button quiet more-menu-item ${exclusionsOpen ? "active" : ""}`}
                     type="button"
                     onClick={() => {
@@ -3312,11 +3194,9 @@ function App() {
                   ? "LIBRARY SOURCE"
                   : activeView === "activity"
                     ? "PROCESSING ACTIVITY"
-                    : activeView === "preview-issues"
-                      ? "PREVIEW STATUS"
-                      : activeView === "sync"
-                        ? "LIBRARY SYNC"
-                        : "LIBRARY INSIGHTS"}
+                    : activeView === "sync"
+                      ? "LIBRARY SYNC"
+                      : "LIBRARY INSIGHTS"}
           </p>
           <h1>
             {activeView === "inbox"
@@ -3327,26 +3207,22 @@ function App() {
                   ? "Inspect what’s on disk."
                   : activeView === "activity"
                     ? "See what’s happening."
-                    : activeView === "preview-issues"
-                      ? "Fix missing previews."
-                      : activeView === "sync"
-                        ? "Sync your catalogs."
-                        : "Understand your collection."}
+                    : activeView === "sync"
+                      ? "Sync your catalogs."
+                      : "Understand your collection."}
           </h1>
           <p className="subtitle">
             {activeView === "inbox"
               ? "Compare incoming files with originals before deciding what to do."
               : activeView === "trash"
-                  ? "Restore an Inbox file to its original path."
+                ? "Restore an Inbox file to its original path."
                 : activeView === "source"
                   ? "Browse the configured source and inspect saved catalog details."
-              : activeView === "activity"
-                ? "Worker health, queue state, and recent scan and processing activity."
-                : activeView === "preview-issues"
-                  ? "Review failed or incomplete previews and retry eligible originals."
-                  : activeView === "sync"
-                    ? "Review changes between installations before applying a manual sync."
-                    : "Explore catalog size and metadata at a glance."}
+                  : activeView === "activity"
+                    ? "Worker health, queue state, and recent scan and processing activity."
+                    : activeView === "sync"
+                      ? "Review changes between installations before applying a manual sync."
+                      : "Explore catalog size and metadata at a glance."}
           </p>
         </div>
         {(activeView === "inbox" || activeView === "trash") && (
@@ -3414,32 +3290,7 @@ function App() {
               this page is active and expires if a session is abandoned.
             </p>
           </div>
-          {!syncControlAvailable && (
-            <p className="sync-error" role="alert">
-              Sync controls are disabled. Configure <code>SYNC_CONTROL_TOKEN</code> on
-              this installation.
-            </p>
-          )}
           <div className="sync-form">
-            <label className="field-label" htmlFor="sync-control-token">
-              Local sync controls token
-            </label>
-            <input
-              id="sync-control-token"
-              className="text-input"
-              type="password"
-              autoComplete="off"
-              value={syncControlToken}
-              onChange={(event) => {
-                setSyncControlToken(event.target.value);
-                setSyncError(null);
-              }}
-              aria-describedby="sync-control-token-help"
-            />
-            <span id="sync-control-token-help">
-              This token is held in memory for this tab only; peer credentials never enter
-              the browser.
-            </span>
             {syncPeers.length > 1 && (
               <>
                 <label className="field-label" htmlFor="sync-peer">
@@ -3473,7 +3324,7 @@ function App() {
               <button
                 className="button quiet"
                 type="button"
-                disabled={syncStatusLoading || !syncControlToken || !syncPeerId}
+                disabled={syncStatusLoading || !syncPeerId}
                 onClick={() => void loadSyncPeerStatus(syncPeerId)}
               >
                 {syncStatusLoading ? "Checking…" : "Refresh status"}
@@ -3483,7 +3334,6 @@ function App() {
                 type="button"
                 disabled={
                   syncBusy ||
-                  !syncControlToken ||
                   syncPeerStatus?.status !== "online" ||
                   !syncPeerStatus.trusted_node_id ||
                   Boolean(
@@ -5098,106 +4948,6 @@ function App() {
                   </>
                 )}
               </section>
-            )}
-          </section>
-        </section>
-      ) : activeView === "preview-issues" ? (
-        <section className="catalog-page">
-          <div className="catalog-header">
-            <div>
-              <h2>Failed and incomplete previews</h2>
-              <p>
-                Jobs interrupted while their originals were unavailable are listed here.
-                Restore access to the original before retrying; originals are only read
-                when you explicitly retry preview processing.
-              </p>
-            </div>
-          </div>
-          <section className="report-card preview-issues-card">
-            <div className="preview-issues-heading">
-              <div>
-                <h3>Preview status</h3>
-                <p>
-                  {previewIssues
-                    ? `${previewIssues.total.toLocaleString()} need attention · ${previewIssues.retryable.toLocaleString()} eligible to retry`
-                    : "Checking preview status…"}
-                </p>
-              </div>
-              <button
-                className="button quiet"
-                type="button"
-                disabled={retryingPreviewIssues || !previewIssues?.retryable}
-                aria-busy={retryingPreviewIssues}
-                onClick={() => void retryPreviewIssues()}
-              >
-                {retryingPreviewIssues ? "Queueing retries…" : "Retry all eligible"}
-              </button>
-            </div>
-            {!previewIssues ? (
-              <p className="muted-panel">Loading preview issues…</p>
-            ) : previewIssues.total === 0 ? (
-              <p className="muted-panel">All catalog photos have generated previews.</p>
-            ) : (
-              <>
-                <div className="preview-issues-list">
-                  {previewIssues.items.map((issue) => (
-                    <article className="preview-issue-row" key={issue.id}>
-                      <div className="preview-issue-file">
-                        <strong title={issue.file_name}>{issue.file_name}</strong>
-                        <span title={issue.file_path}>{issue.file_path}</span>
-                      </div>
-                      <div className="preview-issue-status">
-                        <strong>{issue.processing_status.replaceAll("_", " ")}</strong>
-                        <span>
-                          {issue.retry_state === "ready"
-                            ? "Ready to retry"
-                            : issue.retry_state === "unavailable"
-                              ? "Original unavailable"
-                              : issue.retry_state === "queued"
-                                ? "Retry queued"
-                                : "Processing"}
-                        </span>
-                      </div>
-                      {issue.processing_error && (
-                        <p className="preview-issue-error" title={issue.processing_error}>
-                          {issue.processing_error}
-                        </p>
-                      )}
-                    </article>
-                  ))}
-                </div>
-                <div className="preview-issues-pagination">
-                  <span>
-                    Showing {previewIssues.offset + 1}–
-                    {Math.min(
-                      previewIssues.offset + previewIssues.items.length,
-                      previewIssues.total,
-                    )}
-                    {" of "}{previewIssues.total.toLocaleString()}
-                  </span>
-                  <div>
-                    <button
-                      className="button quiet"
-                      type="button"
-                      disabled={busy || previewIssues.offset === 0}
-                      onClick={() => setPreviewIssueOffset(
-                        Math.max(0, previewIssues.offset - previewIssues.limit),
-                      )}
-                    >Previous</button>
-                    <button
-                      className="button quiet"
-                      type="button"
-                      disabled={
-                        busy ||
-                        previewIssues.offset + previewIssues.items.length >= previewIssues.total
-                      }
-                      onClick={() => setPreviewIssueOffset(
-                        previewIssues.offset + previewIssues.limit,
-                      )}
-                    >Next</button>
-                  </div>
-                </div>
-              </>
             )}
           </section>
         </section>

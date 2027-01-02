@@ -21,7 +21,7 @@ from uuid import UUID, uuid4
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from redis import Redis
-from sqlalchemy import and_, case, delete, func, literal, not_, or_, select, union_all, update
+from sqlalchemy import and_, case, delete, func, literal, not_, or_, select, union_all
 
 from app.catalog_removal import remove_photo_catalog_record
 from app.config import SyncPeerConfig, get_settings
@@ -99,9 +99,6 @@ from app.schemas import (
     PhotoJobRecoveryResult,
     PhotoRemovalResult,
     PhotoResult,
-    PreviewIssue,
-    PreviewIssueReport,
-    PreviewRetryResult,
     RecentJob,
     RecentInboxTask,
     ReportBucket,
@@ -1052,21 +1049,6 @@ def _trusted_peer_node_id(db, peer: SyncPeerConfig) -> UUID | None:
     return trusted.node_id
 
 
-def _require_sync_control_token(
-    authorization: str | None = Header(default=None),
-) -> str:
-    if settings.sync_control_token is None:
-        raise HTTPException(
-            status_code=503,
-            detail="Local sync controls are disabled; configure SYNC_CONTROL_TOKEN.",
-        )
-    scheme, _, supplied = (authorization or "").partition(" ")
-    expected = settings.sync_control_token.get_secret_value()
-    if scheme.lower() != "bearer" or not hmac.compare_digest(supplied, expected):
-        raise HTTPException(status_code=401, detail="Invalid local sync controls token")
-    return supplied
-
-
 def _require_sync_token(
     request: Request,
     authorization: str | None = Header(default=None),
@@ -1244,16 +1226,12 @@ def sync_config() -> dict:
                     "trusted_node_id": _trusted_peer_node_id(db, peer),
                 }
             )
-    return {
-        "peers": peers,
-        "control_available": settings.sync_control_token is not None,
-    }
+    return {"peers": peers}
 
 
 @app.get("/api/sync/peers/{peer_id}/status")
 def sync_peer_status(
     peer_id: str,
-    _token: str = Depends(_require_sync_control_token),
 ) -> dict:
     peer = _configured_peer(peer_id)
     checked_at = utc_now()
@@ -1365,7 +1343,6 @@ def sync_peer_status(
 def trust_sync_peer(
     peer_id: str,
     request: SyncPeerTrustRequest,
-    _token: str = Depends(_require_sync_control_token),
 ) -> dict:
     peer = _configured_peer(peer_id)
     with SessionLocal() as db:
@@ -2885,7 +2862,6 @@ async def import_sync_previews(
 @app.post("/api/sync/preview", response_model=SyncPreviewProgress)
 def preview_catalog_sync(
     request: SyncPreviewRequest,
-    _token: str = Depends(_require_sync_control_token),
 ) -> SyncPreviewProgress:
     peer_config = _configured_peer(request.peer_id)
     token = peer_config.token.get_secret_value()
@@ -3422,7 +3398,6 @@ def _advance_catalog_sync_preview_once(
 )
 def advance_catalog_sync_preview(
     session_id: UUID,
-    _token: str = Depends(_require_sync_control_token),
 ) -> SyncPreviewProgress:
     with SessionLocal() as db:
         sync_session = db.get(SyncSession, session_id)
@@ -3449,7 +3424,6 @@ def sync_conflict_page(
     session_id: UUID,
     after: int = Query(default=0, ge=0),
     limit: int = Query(default=_SYNC_CONFLICT_PAGE_SIZE, ge=1, le=50),
-    _token: str = Depends(_require_sync_control_token),
 ) -> SyncConflictPage:
     _require_sync_session_lease(session_id)
     with SessionLocal() as db:
@@ -3513,7 +3487,6 @@ def sync_conflict_page(
 def save_sync_resolutions(
     session_id: UUID,
     request: SyncResolutionBatch,
-    _token: str = Depends(_require_sync_control_token),
 ) -> dict:
     if len({item.entity_key for item in request.resolutions}) != len(
         request.resolutions
@@ -4587,7 +4560,6 @@ def _run_catalog_sync_apply(
 def apply_catalog_sync(
     session_id: UUID,
     request: SyncApplyRequest,
-    _token: str = Depends(_require_sync_control_token),
 ) -> dict:
     with SessionLocal() as db:
         sync_session = db.get(SyncSession, session_id)
@@ -4600,7 +4572,6 @@ def apply_catalog_sync(
 @app.post("/api/sync/{session_id}/lease-renew")
 def renew_sync_session_lease(
     session_id: UUID,
-    _token: str = Depends(_require_sync_control_token),
 ) -> dict:
     _require_sync_session_lease(session_id)
     return {"renewed": True}
@@ -4609,7 +4580,6 @@ def renew_sync_session_lease(
 @app.post("/api/sync/{session_id}/cancel")
 def cancel_catalog_sync(
     session_id: UUID,
-    _token: str = Depends(_require_sync_control_token),
 ) -> dict:
     with SessionLocal() as db:
         sync_session = db.get(SyncSession, session_id)
@@ -7564,192 +7534,6 @@ def library_report() -> LibraryReport:
     )
 
 
-def _preview_issue_rows(db, active_task_ids: set[str]) -> list[PreviewIssue]:
-    active_jobs: dict[UUID, list[tuple[UUID, str]]] = defaultdict(list)
-    for job_id, photo_id, status in db.execute(
-        select(PhotoJob.id, PhotoJob.photo_id, PhotoJob.status).where(
-            PhotoJob.status.in_(("queued", "processing"))
-        )
-    ):
-        active_jobs[photo_id].append((job_id, status))
-
-    issues: list[PreviewIssue] = []
-    photos = db.execute(
-        select(
-            Photo.id,
-            Photo.file_name,
-            Photo.file_path,
-            Photo.processing_status,
-            Photo.processing_error,
-        ).order_by(Photo.file_path, Photo.id)
-    ).yield_per(2000)
-    for photo_id, file_name, file_path, processing_status, processing_error in photos:
-        preview_path = library_preview_path(settings.preview_root, photo_id)
-        if processing_status == "complete" and preview_path.is_file():
-            continue
-
-        jobs = active_jobs.get(photo_id, [])
-        if any(status == "queued" for _, status in jobs):
-            retry_state = "queued"
-        elif any(str(job_id) in active_task_ids for job_id, _ in jobs):
-            retry_state = "processing"
-        else:
-            original_path = Path(file_path)
-            retry_state = (
-                "ready"
-                if original_path.is_file() and os.access(original_path, os.R_OK)
-                else "unavailable"
-            )
-        issues.append(
-            PreviewIssue(
-                id=photo_id,
-                file_name=file_name,
-                file_path=file_path,
-                processing_status=processing_status,
-                processing_error=processing_error,
-                retry_state=retry_state,
-            )
-        )
-    return issues
-
-
-@app.get("/api/reports/library/preview-issues", response_model=PreviewIssueReport)
-def library_preview_issues(
-    limit: int = Query(default=100, ge=1, le=500),
-    offset: int = Query(default=0, ge=0),
-) -> PreviewIssueReport:
-    try:
-        active_task_ids = _live_photo_task_ids()
-    except Exception as error:
-        raise HTTPException(
-            status_code=503, detail=f"Could not inspect active photo jobs: {error}"
-        ) from error
-    with SessionLocal() as db:
-        issues = _preview_issue_rows(db, active_task_ids)
-        return PreviewIssueReport(
-            total=len(issues),
-            retryable=sum(issue.retry_state == "ready" for issue in issues),
-            offset=offset,
-            limit=limit,
-            items=issues[offset : offset + limit],
-        )
-
-
-@app.post(
-    "/api/reports/library/preview-issues/retry",
-    response_model=PreviewRetryResult,
-)
-def retry_library_preview_issues() -> PreviewRetryResult:
-    try:
-        active_task_ids = _live_photo_task_ids()
-    except Exception as error:
-        raise HTTPException(
-            status_code=503, detail=f"Could not inspect active photo jobs: {error}"
-        ) from error
-
-    enqueue: list[tuple[PhotoJob, Photo, Scan]] = []
-    skipped_unavailable = 0
-    skipped_active = 0
-    enqueue_errors: list[str] = []
-    queued = 0
-    scans_by_source: dict[UUID, Scan] = {}
-    with SessionLocal() as db:
-        issues = _preview_issue_rows(db, active_task_ids)
-        sources = {
-            source.id: source
-            for source in db.scalars(select(Source)).all()
-        }
-        for issue in issues:
-            if issue.retry_state in {"queued", "processing"}:
-                skipped_active += 1
-                continue
-            if issue.retry_state == "unavailable":
-                skipped_unavailable += 1
-                continue
-            photo = db.get(Photo, issue.id)
-            if photo is None:
-                skipped_unavailable += 1
-                continue
-            source = sources.get(photo.source_id)
-            if source is None:
-                skipped_unavailable += 1
-                continue
-            scan = scans_by_source.get(source.id)
-            if scan is None:
-                scan = Scan(source_id=source.id, status="queued")
-                scans_by_source[source.id] = scan
-                db.add(scan)
-                db.flush()
-            old_processing_jobs = db.scalars(
-                select(PhotoJob).where(
-                    PhotoJob.photo_id == photo.id,
-                    PhotoJob.status == "processing",
-                )
-            ).all()
-            for old_job in old_processing_jobs:
-                if str(old_job.id) not in active_task_ids:
-                    old_job.status = "failed"
-                    old_job.error = (
-                        "Superseded by retry after its worker task was no longer active."
-                    )
-            job = PhotoJob(scan_id=scan.id, photo_id=photo.id)
-            db.add(job)
-            scan.jobs_total += 1
-            photo.processing_status = "queued"
-            enqueue.append((job, photo, scan))
-
-        db.commit()
-        scan_ids = [scan.id for scan in scans_by_source.values()]
-        for job, photo, scan in enqueue:
-            try:
-                enqueue_photo_job(job, photo)
-            except Exception as error:
-                job.status = "failed"
-                job.error = str(error)
-                photo.processing_status = "failed"
-                photo.processing_error = f"Could not enqueue preview retry: {error}"
-                scan_error = f"Could not enqueue {photo.file_name}: {error}"
-                db.execute(
-                    update(Scan)
-                    .where(Scan.id == scan.id)
-                    .values(
-                        jobs_finished=Scan.jobs_finished + 1,
-                        error=func.coalesce(Scan.error, scan_error),
-                        status=case(
-                            (Scan.jobs_finished + 1 >= Scan.jobs_total, "failed"),
-                            else_=Scan.status,
-                        ),
-                        finished_at=case(
-                            (Scan.jobs_finished + 1 >= Scan.jobs_total, utc_now()),
-                            else_=Scan.finished_at,
-                        ),
-                    ),
-                    execution_options={"synchronize_session": False},
-                )
-                enqueue_errors.append(f"{photo.file_path}: {error}")
-                db.commit()
-                continue
-            queued += 1
-
-    if enqueue:
-        relative_paths = [
-            _relative_catalog_path(photo.file_path, settings.photo_root.resolve())
-            for _, photo, _ in enqueue
-        ]
-        mark_source_inventory_stale(
-            control_redis,
-            None if any(path is None for path in relative_paths) else relative_paths,
-        )
-
-    return PreviewRetryResult(
-        queued=queued,
-        skipped_unavailable=skipped_unavailable,
-        skipped_active=skipped_active,
-        scan_ids=scan_ids,
-        enqueue_errors=enqueue_errors,
-    )
-
-
 @app.post(
     "/api/library/videos/reprocess-fingerprints",
     response_model=VideoFingerprintReprocessResult,
@@ -8190,7 +7974,7 @@ def _recover_processing_photo_jobs(
             except OSError:
                 error_message = (
                     "Original unavailable during interrupted-job recovery. "
-                    "Make the source available, then retry from Preview issues."
+                    "Make the source available, then reprocess the photo from its details."
                 )
                 for job in jobs:
                     job.status = "failed"
@@ -8222,7 +8006,7 @@ def _recover_processing_photo_jobs(
             if source is None:
                 error_message = (
                     "Photo source is unavailable during interrupted-job recovery. "
-                    "Restore the source, then retry from Preview issues."
+                    "Restore the source, then reprocess the photo from its details."
                 )
                 for job in jobs:
                     job.status = "failed"
