@@ -576,6 +576,14 @@ This document tracks completed and planned work. Checked items are complete. See
   - Do not create sync tombstones or alter peer catalogs. Report clearly that a later sync can re-import records still present on a peer and a later scan can re-catalog the directory if it remains on disk; invalidate Source summaries after cleanup.
   - Test dry-run targeting, lowercase preservation, dependent catalog cleanup, active-work refusal, idempotence, absence of sync tombstones, and unchanged originals. Document the one-time command and run focused backend tests.
   - Validation: all 50 tests in `test_case_variant_cleanup.py` and `test_scan_api.py` pass, and the production API image builds successfully. The dry run defaults to no changes; applying the cleanup removes only entries under the exact requested folder name without changing originals or creating sync tombstones.
+- [x] Make orphaned Library photo jobs visible and recoverable by selection in Activity:
+  - Clearly separate live queued jobs, active/reserved worker tasks, and database photo jobs still marked `processing` without a matching live task. Show orphaned-job totals and a paginated list with file path, owning scan/folder, age, and relevant scan/error status.
+  - Support filtering by scan or folder and recovering only explicitly selected orphaned job IDs. Never select all implicitly; revalidate each selection at submission so a job that became active or queued is not duplicated.
+  - Reuse the existing recovery rules for selected jobs: complete only when the preview and source-matching fingerprint verify the result; otherwise queue accessible originals and report unavailable originals or enqueue errors. Keep recovery explicit and originals read-only.
+  - Keep any global recovery action separate, state its full scope before confirmation, and do not trigger recovery automatically. Make orphaned jobs and their cleanup blockers visible even when live queues and workers are idle.
+  - Acceptance: with orphaned jobs across multiple folders and scans, Activity shows database and live-worker states separately, filters to matching jobs, and selected recovery changes/enqueues only explicitly selected IDs; unselected jobs and originals remain unchanged. Cover pagination/filtering, worker races, duplicate/invalid selections, verified-result reuse, requeue and unavailable paths, and unchanged originals.
+  - Update README, run focused backend/web tests, and build the production API and web images.
+  - Validation: all 47 tests in `test_scan_api.py` and all 23 web tests pass; production API and web image builds succeed.
 - [ ] Refine scan progress, search and preview details, error reporting, and responsive layout based on use.
 
 ## Before regular use

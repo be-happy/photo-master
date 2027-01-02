@@ -27,6 +27,8 @@ import {
 } from "./notifications";
 
 const SYNC_BATCH_COOLDOWN_MS = 250;
+const ORPHANED_JOBS_PAGE_SIZE = 50;
+const MAX_SELECTED_ORPHANED_JOBS = 100;
 
 type Photo = {
   id: string;
@@ -99,6 +101,7 @@ type WorkerState = {
   paused: boolean;
   pending_jobs: number;
   processing_jobs: number;
+  live_processing_jobs: number;
   queued_scan_items: number;
   processing_scan_items: number;
   library_scan_items_queued: number;
@@ -381,9 +384,55 @@ type PhotoJobRecoveryResult = {
   reused: number;
   queued: number;
   skipped_active: number;
+  skipped_not_orphaned: number;
   skipped_unavailable: number;
   scan_ids: string[];
   enqueue_errors: string[];
+};
+
+function photoJobRecoverySummary(result: PhotoJobRecoveryResult): string {
+  const summary = [
+    `Reused ${result.reused.toLocaleString()} verified results.`,
+    `Queued ${result.queued.toLocaleString()} photos for recovery.`,
+    result.skipped_unavailable
+      ? `${result.skipped_unavailable.toLocaleString()} jobs with unavailable originals were moved to Preview issues.`
+      : "",
+    result.skipped_active
+      ? `Skipped ${result.skipped_active.toLocaleString()} jobs with queued, active, or reserved work.`
+      : "",
+    result.skipped_not_orphaned
+      ? `Skipped ${result.skipped_not_orphaned.toLocaleString()} jobs no longer marked processing.`
+      : "",
+    result.enqueue_errors.length
+      ? `${result.enqueue_errors.length} recovery jobs could not be queued: ${result.enqueue_errors
+          .slice(0, 3)
+          .join("; ")}`
+      : "",
+  ].filter(Boolean).join(" ");
+  return result.scan_ids.length
+    ? `${summary} Follow recovery progress in Activity.`
+    : summary;
+}
+
+type OrphanedPhotoJob = {
+  id: string;
+  scan_id: string;
+  photo_id: string;
+  file_path: string;
+  folder: string | null;
+  scan_scope_path: string | null;
+  scan_status: string;
+  scan_error: string | null;
+  status: string;
+  error: string | null;
+  created_at: string;
+};
+
+type OrphanedPhotoJobPage = {
+  items: OrphanedPhotoJob[];
+  total: number;
+  offset: number;
+  limit: number;
 };
 
 type LibraryFilters = {
@@ -1103,6 +1152,7 @@ function App() {
     paused: false,
     pending_jobs: 0,
     processing_jobs: 0,
+    live_processing_jobs: 0,
     queued_scan_items: 0,
     processing_scan_items: 0,
     library_scan_items_queued: 0,
@@ -1117,6 +1167,21 @@ function App() {
     recent_inbox_processing: [],
     recent_inbox_matching: [],
   });
+  const [orphanedJobsPage, setOrphanedJobsPage] =
+    useState<OrphanedPhotoJobPage | null>(null);
+  const [orphanedJobsOffset, setOrphanedJobsOffset] = useState(0);
+  const [orphanedJobFilters, setOrphanedJobFilters] = useState({
+    folder: "",
+    scanScope: "",
+  });
+  const [orphanedJobFilterDraft, setOrphanedJobFilterDraft] =
+    useState(orphanedJobFilters);
+  const [selectedOrphanedJobIds, setSelectedOrphanedJobIds] =
+    useState<Set<string>>(() => new Set());
+  const [loadingOrphanedJobs, setLoadingOrphanedJobs] = useState(false);
+  const [recoveringSelectedJobs, setRecoveringSelectedJobs] = useState(false);
+  const [orphanedJobsError, setOrphanedJobsError] = useState<string | null>(null);
+  const [orphanedJobsRefreshKey, setOrphanedJobsRefreshKey] = useState(0);
   const [queueInventory, setQueueInventory] = useState<WorkerQueueInventory>({
     paused: false,
     active_or_reserved_tasks: 0,
@@ -1352,6 +1417,68 @@ function App() {
     const timer = window.setInterval(() => void refresh(false), 5000);
     return () => window.clearInterval(timer);
   }, [refresh]);
+
+  useEffect(() => {
+    if (activeView !== "activity") return;
+    let cancelled = false;
+    let requestInFlight = false;
+    const loadOrphanedJobs = async () => {
+      if (requestInFlight) return;
+      requestInFlight = true;
+      setLoadingOrphanedJobs(true);
+      const params = new URLSearchParams({
+        limit: String(ORPHANED_JOBS_PAGE_SIZE),
+        offset: String(orphanedJobsOffset),
+      });
+      if (orphanedJobFilters.folder.trim()) {
+        params.set("folder", orphanedJobFilters.folder.trim());
+      }
+      if (orphanedJobFilters.scanScope.trim()) {
+        params.set("scan_scope", orphanedJobFilters.scanScope.trim());
+      }
+      try {
+        const result = await api<OrphanedPhotoJobPage>(
+          `/jobs/orphaned-processing?${params.toString()}`,
+        );
+        if (cancelled) return;
+        setOrphanedJobsPage(result);
+        setOrphanedJobsError(null);
+        if (
+          (result.total === 0 && orphanedJobsOffset > 0) ||
+          (result.total > 0 && orphanedJobsOffset >= result.total)
+        ) {
+          setOrphanedJobsOffset(
+            result.total > 0
+              ? Math.floor((result.total - 1) / ORPHANED_JOBS_PAGE_SIZE) *
+                  ORPHANED_JOBS_PAGE_SIZE
+              : 0,
+          );
+        }
+      } catch (error) {
+        if (!cancelled) {
+          setOrphanedJobsError(
+            error instanceof Error
+              ? error.message
+              : "Could not load orphaned photo jobs.",
+          );
+        }
+      } finally {
+        requestInFlight = false;
+        if (!cancelled) setLoadingOrphanedJobs(false);
+      }
+    };
+    void loadOrphanedJobs();
+    const timer = window.setInterval(() => void loadOrphanedJobs(), 15000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [
+    activeView,
+    orphanedJobFilters,
+    orphanedJobsOffset,
+    orphanedJobsRefreshKey,
+  ]);
 
   useEffect(() => {
     for (const scan of scans) {
@@ -2286,9 +2413,13 @@ function App() {
   }
 
   async function recoverProcessingJobs() {
-    if (!workers.orphaned_processing_jobs || recoveringPhotoJobs) return;
+    if (
+      !workers.orphaned_processing_jobs ||
+      recoveringPhotoJobs ||
+      recoveringSelectedJobs
+    ) return;
     const confirmed = window.confirm(
-      `Recover ${workers.orphaned_processing_jobs.toLocaleString()} photo jobs with no active worker? Verified results will be reused; other accessible originals will be reprocessed.`,
+      `Recover all ${workers.orphaned_processing_jobs.toLocaleString()} orphaned photo jobs? This global action may reprocess accessible originals; verified results will be reused.`,
     );
     if (!confirmed) return;
 
@@ -2298,26 +2429,8 @@ function App() {
         method: "POST",
       });
       await refresh(false);
-      const summary = [
-        `Reused ${result.reused.toLocaleString()} verified results.`,
-        `Queued ${result.queued.toLocaleString()} photos for recovery.`,
-        result.skipped_unavailable
-          ? `${result.skipped_unavailable.toLocaleString()} jobs with unavailable originals were moved to Preview issues.`
-          : "",
-        result.skipped_active
-          ? `Skipped ${result.skipped_active.toLocaleString()} jobs with queued or active work.`
-          : "",
-        result.enqueue_errors.length
-          ? `${result.enqueue_errors.length} recovery jobs could not be queued: ${result.enqueue_errors
-              .slice(0, 3)
-              .join("; ")}`
-          : "",
-      ].filter(Boolean).join(" ");
-      setNotice(
-        result.scan_ids.length
-          ? `${summary} Follow recovery progress in Activity.`
-          : summary,
-      );
+      setOrphanedJobsRefreshKey((current) => current + 1);
+      setNotice(photoJobRecoverySummary(result));
       if (result.skipped_unavailable) {
         setPreviewIssueOffset(0);
         setActiveView("preview-issues");
@@ -2326,6 +2439,43 @@ function App() {
       setNotice(error instanceof Error ? error.message : "Could not recover photo jobs.");
     } finally {
       setRecoveringPhotoJobs(false);
+    }
+  }
+
+  async function recoverSelectedProcessingJobs() {
+    const selectedIds = [...selectedOrphanedJobIds];
+    if (
+      !selectedIds.length ||
+      recoveringSelectedJobs ||
+      recoveringPhotoJobs
+    ) return;
+    const confirmed = window.confirm(
+      `Recover only the ${selectedIds.length.toLocaleString()} selected orphaned photo jobs? Verified results will be reused; other accessible originals may be reprocessed.`,
+    );
+    if (!confirmed) return;
+
+    setRecoveringSelectedJobs(true);
+    try {
+      const result = await api<PhotoJobRecoveryResult>("/jobs/recover-selected", {
+        method: "POST",
+        body: JSON.stringify({ job_ids: selectedIds }),
+      });
+      await refresh(false);
+      setSelectedOrphanedJobIds(new Set());
+      setOrphanedJobsRefreshKey((current) => current + 1);
+      setNotice(photoJobRecoverySummary(result));
+      if (result.skipped_unavailable) {
+        setPreviewIssueOffset(0);
+        setActiveView("preview-issues");
+      }
+    } catch (error) {
+      setNotice(
+        error instanceof Error
+          ? error.message
+          : "Could not recover the selected photo jobs.",
+      );
+    } finally {
+      setRecoveringSelectedJobs(false);
     }
   }
 
@@ -3620,11 +3770,15 @@ function App() {
               <button
                 className="button quiet"
                 type="button"
-                disabled={recoveringPhotoJobs || workers.orphaned_processing_jobs === 0}
-                aria-busy={recoveringPhotoJobs}
+                disabled={
+                  recoveringPhotoJobs ||
+                  recoveringSelectedJobs ||
+                  workers.orphaned_processing_jobs === 0
+                }
+                aria-busy={recoveringPhotoJobs || recoveringSelectedJobs}
                 onClick={() => void recoverProcessingJobs()}
               >
-                {recoveringPhotoJobs ? "Recovering…" : "Recover photo jobs"}
+                {recoveringPhotoJobs ? "Recovering…" : "Recover all orphaned jobs"}
                 {workers.orphaned_processing_jobs > 0 &&
                   ` (${workers.orphaned_processing_jobs.toLocaleString()})`}
               </button>
@@ -3844,6 +3998,198 @@ function App() {
                 </article>
               ))}
               </div>
+            )}
+          </section>
+          <section className="activity-card activity-orphaned-panel">
+            <div className="orphaned-jobs-heading">
+              <div>
+                <h3>Orphaned processing jobs</h3>
+                <p>
+                  Database: {workers.pending_jobs.toLocaleString()} queued ·{" "}
+                  {workers.processing_jobs.toLocaleString()} marked processing ·{" "}
+                  {workers.live_processing_jobs.toLocaleString()} associated with active/reserved
+                  photo tasks · {workers.orphaned_processing_jobs.toLocaleString()} orphaned.
+                </p>
+              </div>
+              <div className="orphaned-jobs-actions">
+                <button
+                  className="button quiet"
+                  type="button"
+                  disabled={loadingOrphanedJobs}
+                  onClick={() => setOrphanedJobsRefreshKey((current) => current + 1)}
+                >
+                  {loadingOrphanedJobs ? "Refreshing…" : "Refresh list"}
+                </button>
+                <button
+                  className="button quiet"
+                  type="button"
+                  disabled={
+                    selectedOrphanedJobIds.size === 0 ||
+                    recoveringSelectedJobs ||
+                    recoveringPhotoJobs
+                  }
+                  aria-busy={recoveringSelectedJobs}
+                  onClick={() => void recoverSelectedProcessingJobs()}
+                >
+                  {recoveringSelectedJobs
+                    ? "Recovering selected…"
+                    : `Recover selected (${selectedOrphanedJobIds.size})`}
+                </button>
+                {selectedOrphanedJobIds.size > 0 && (
+                  <button
+                    className="button quiet"
+                    type="button"
+                    disabled={recoveringSelectedJobs}
+                    onClick={() => setSelectedOrphanedJobIds(new Set())}
+                  >
+                    Clear selection
+                  </button>
+                )}
+              </div>
+            </div>
+            <form
+              className="orphaned-job-filters"
+              onSubmit={(event: FormEvent<HTMLFormElement>) => {
+                event.preventDefault();
+                setOrphanedJobFilters({
+                  folder: orphanedJobFilterDraft.folder.trim(),
+                  scanScope: orphanedJobFilterDraft.scanScope.trim(),
+                });
+                setOrphanedJobsOffset(0);
+                setSelectedOrphanedJobIds(new Set());
+              }}
+            >
+              <label>
+                Top-level folder
+                <input
+                  value={orphanedJobFilterDraft.folder}
+                  onChange={(event) => setOrphanedJobFilterDraft((current) => ({
+                    ...current,
+                    folder: event.target.value,
+                  }))}
+                  placeholder="e.g. archive"
+                />
+              </label>
+              <label>
+                Scan scope or ID
+                <input
+                  value={orphanedJobFilterDraft.scanScope}
+                  onChange={(event) => setOrphanedJobFilterDraft((current) => ({
+                    ...current,
+                    scanScope: event.target.value,
+                  }))}
+                  placeholder="e.g. 2020/Album"
+                />
+              </label>
+              <button className="button quiet" type="submit">
+                Apply filters
+              </button>
+              <button
+                className="button quiet"
+                type="button"
+                onClick={() => {
+                  const emptyFilters = { folder: "", scanScope: "" };
+                  setOrphanedJobFilterDraft(emptyFilters);
+                  setOrphanedJobFilters(emptyFilters);
+                  setOrphanedJobsOffset(0);
+                  setSelectedOrphanedJobIds(new Set());
+                }}
+              >
+                Clear filters
+              </button>
+            </form>
+            <p>
+              Select up to {MAX_SELECTED_ORPHANED_JOBS} jobs per recovery. Selection persists
+              across pages; changing filters clears it.
+            </p>
+            {orphanedJobsError && (
+              <p className="scan-activity-error" role="alert">{orphanedJobsError}</p>
+            )}
+            {orphanedJobsPage && orphanedJobsPage.items.length > 0 ? (
+              <>
+                <div className="job-list orphaned-job-list">
+                  {orphanedJobsPage.items.map((job) => {
+                    const selected = selectedOrphanedJobIds.has(job.id);
+                    return (
+                      <article className="job-row orphaned-job-row" key={job.id}>
+                        <div className="orphaned-job-row-heading">
+                          <label>
+                            <input
+                              type="checkbox"
+                              checked={selected}
+                              disabled={
+                                recoveringSelectedJobs ||
+                                (!selected &&
+                                  selectedOrphanedJobIds.size >=
+                                    MAX_SELECTED_ORPHANED_JOBS)
+                              }
+                              aria-label={`Select orphaned job for ${job.file_path}`}
+                              onChange={(event) => setSelectedOrphanedJobIds((current) => {
+                                const next = new Set(current);
+                                if (event.target.checked) next.add(job.id);
+                                else next.delete(job.id);
+                                return next;
+                              })}
+                            />
+                            <span>Orphaned · processing</span>
+                          </label>
+                          <time title={new Date(job.created_at).toLocaleString()}>
+                            {formatElapsed(job.created_at)} old
+                          </time>
+                        </div>
+                        <p>
+                          Folder: {job.folder ?? "root"} · Scan: {job.scan_scope_path || "root"}
+                          {" · "}{job.scan_status.replaceAll("_", " ")} · ID: {job.scan_id}
+                        </p>
+                        <code>{job.file_path}</code>
+                        {job.error && <p className="scan-activity-error">Job: {job.error}</p>}
+                        {job.scan_error && <p className="scan-activity-error">Scan: {job.scan_error}</p>}
+                      </article>
+                    );
+                  })}
+                </div>
+                <div className="orphaned-job-pagination">
+                  <button
+                    className="button quiet"
+                    type="button"
+                    disabled={loadingOrphanedJobs || orphanedJobsOffset === 0}
+                    onClick={() => setOrphanedJobsOffset((offset) =>
+                      Math.max(offset - ORPHANED_JOBS_PAGE_SIZE, 0),
+                    )}
+                  >
+                    Previous
+                  </button>
+                  <span>
+                    Showing {orphanedJobsOffset + 1}–
+                    {Math.min(
+                      orphanedJobsOffset + orphanedJobsPage.items.length,
+                      orphanedJobsPage.total,
+                    )} of {orphanedJobsPage.total.toLocaleString()}
+                  </span>
+                  <button
+                    className="button quiet"
+                    type="button"
+                    disabled={
+                      loadingOrphanedJobs ||
+                      orphanedJobsOffset + ORPHANED_JOBS_PAGE_SIZE >=
+                        orphanedJobsPage.total
+                    }
+                    onClick={() => setOrphanedJobsOffset((offset) =>
+                      offset + ORPHANED_JOBS_PAGE_SIZE,
+                    )}
+                  >
+                    Next
+                  </button>
+                </div>
+              </>
+            ) : (
+              <p className="muted-panel">
+                {loadingOrphanedJobs
+                  ? "Loading orphaned photo jobs…"
+                  : orphanedJobsPage?.total
+                    ? "No orphaned jobs match these filters."
+                    : "No orphaned photo jobs are currently recorded."}
+              </p>
             )}
           </section>
           <div className="activity-recent-grid">

@@ -318,12 +318,13 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
 .queue-status-heading > span { color: var(--muted); font-size: 9px; white-space: nowrap; }
 .activity-card p { margin: 8px 0; color: var(--muted); font-size: 10px; line-height: 1.5; }
 .activity-card .button { margin-top: 8px; }
-.activity-page { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-areas: "header header" "queue queue" "summary summary" "workers workers" "recent recent"; align-items: start; gap: 12px; }
+.activity-page { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-areas: "header header" "queue queue" "summary summary" "workers workers" "orphaned orphaned" "recent recent"; align-items: start; gap: 12px; }
 .activity-page > .catalog-header { grid-area: header; }
 .activity-header-actions { display: flex; flex: 0 0 auto; align-items: center; gap: 8px; }
 .activity-page > .activity-queue-card { grid-area: queue; width: 100%; }
 .activity-page > .activity-summary-panel { grid-area: summary; width: 100%; }
 .activity-page > .activity-workers-panel { grid-area: workers; min-width: 0; }
+.activity-page > .activity-orphaned-panel { grid-area: orphaned; min-width: 0; }
 .activity-page > .activity-recent-grid { grid-area: recent; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: 12px; min-width: 0; }
 .activity-page .activity-compact-panel { min-width: 0; padding: 12px; }
 .activity-page .activity-compact-panel h3 { margin-bottom: 8px; }
@@ -378,6 +379,24 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
 .job-heading time { margin-left: auto; color: var(--muted); }
 .job-row p { grid-column: 1 / -1; margin: 0; color: #f0aa91; line-height: 1.5; overflow-wrap: anywhere; }
 .job-error-detail { padding: 9px; border-left: 2px solid #c9775c; background: #30231f; color: #f0aa91 !important; }
+.orphaned-jobs-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.orphaned-jobs-heading h3 { margin-bottom: 5px; }
+.orphaned-jobs-heading p { margin: 0 0 8px; }
+.orphaned-jobs-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
+.orphaned-jobs-actions .button { margin-top: 0; }
+.orphaned-job-filters { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; margin: 8px 0; }
+.orphaned-job-filters label { display: grid; gap: 4px; min-width: min(100%, 220px); color: var(--muted); font-size: 9px; }
+.orphaned-job-filters input { min-width: 0; padding: 6px 8px; border: 1px solid var(--line); border-radius: 4px; background: #191a17; color: var(--text); font: inherit; }
+.orphaned-job-filters .button { margin-top: 0; }
+.orphaned-job-list { max-height: 520px; overflow: auto; }
+.orphaned-job-row { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+.orphaned-job-row > p { grid-column: 1 / -1; }
+.orphaned-job-row-heading, .orphaned-job-row-heading label { display: flex; align-items: center; gap: 7px; }
+.orphaned-job-row-heading label { min-width: 0; }
+.orphaned-job-row-heading input { flex: 0 0 auto; accent-color: var(--accent); }
+.orphaned-job-row-heading time { margin-left: auto; color: var(--muted); white-space: nowrap; }
+.orphaned-job-pagination { display: flex; align-items: center; justify-content: center; gap: 10px; margin-top: 8px; color: var(--muted); font-size: 9px; }
+.orphaned-job-pagination .button { margin-top: 0; }
 .report-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 13px; }
 .report-table { display: grid; gap: 5px; }
 .report-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 12px; padding: 7px 8px; border-radius: 4px; background: #191a17; color: #aeb1a5; font-size: 9px; }
@@ -540,8 +559,13 @@ h1 { margin-bottom: 7px; font: 600 35px Manrope, sans-serif; letter-spacing: -.0
 }
 
 @media (max-width: 640px) {
-  .activity-page { grid-template-columns: minmax(0, 1fr); grid-template-areas: "header" "queue" "summary" "workers" "recent"; }
+  .activity-page { grid-template-columns: minmax(0, 1fr); grid-template-areas: "header" "queue" "summary" "workers" "orphaned" "recent"; }
   .activity-header-actions { width: 100%; flex-wrap: wrap; }
+  .orphaned-jobs-heading { flex-direction: column; }
+  .orphaned-jobs-actions { justify-content: flex-start; }
+  .orphaned-job-filters { align-items: stretch; }
+  .orphaned-job-filters label { flex: 1 1 100%; }
+  .orphaned-job-pagination { flex-wrap: wrap; }
   .activity-page > .activity-recent-grid { grid-template-columns: minmax(0, 1fr); }
   .inbox-compare-content { padding: 19px 12px; }
   .catalog-header { align-items: flex-start; flex-direction: column; }

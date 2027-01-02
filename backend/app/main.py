@@ -93,6 +93,9 @@ from app.schemas import (
     LibrarySourceFile,
     LibrarySourceFolder,
     LibrarySourceInventory,
+    OrphanedPhotoJob,
+    OrphanedPhotoJobPage,
+    PhotoJobRecoveryRequest,
     PhotoJobRecoveryResult,
     PhotoRemovalResult,
     PhotoResult,
@@ -446,18 +449,18 @@ def _inbox_scan_result(db, scan: InboxScan) -> InboxScanResult:
     )
 
 
-def _active_photo_task_ids() -> set[str]:
-    active_ids: set[str] = set()
+def _live_photo_task_ids() -> set[str]:
+    task_ids: set[str] = set()
     live_hosts = _live_worker_hostnames()
-    for key in control_redis.scan_iter("workers:active:*"):
-        parts = key.split(":")
-        hostname = parts[2] if len(parts) > 2 else ""
-        if hostname not in live_hosts:
-            continue
-        task = control_redis.hgetall(key)
-        if task.get("task_name") == "app.process_photo" and task.get("task_id"):
-            active_ids.add(task["task_id"])
-    return active_ids
+    for hostname in live_hosts:
+        keys = {f"workers:active:{hostname}"}
+        for state in ("active", "reserved"):
+            keys.update(control_redis.scan_iter(f"workers:{state}:{hostname}:*"))
+        for key in keys:
+            task = control_redis.hgetall(key)
+            if task.get("task_name") == "app.process_photo" and task.get("task_id"):
+                task_ids.add(task["task_id"])
+    return task_ids
 
 
 def _scan_result(scan: Scan, *, message: str | None = None) -> ScanResult:
@@ -6579,6 +6582,7 @@ def worker_state() -> WorkerState:
                 ):
                     active_tasks.append(active)
             worker_rows.append((hostname, heartbeat_at, active_tasks))
+        live_photo_task_ids = _live_photo_task_ids()
     except Exception as error:
         raise HTTPException(status_code=503, detail=f"Worker control unavailable: {error}") from error
     with SessionLocal() as db:
@@ -6809,17 +6813,40 @@ def worker_state() -> WorkerState:
                     except (KeyError, ValueError):
                         continue
 
-        active_processing_jobs = (
-            db.scalar(
+        live_photo_job_ids: set[UUID] = set()
+        for task_id in live_photo_task_ids:
+            try:
+                live_photo_job_ids.add(UUID(task_id))
+            except ValueError:
+                continue
+        live_photo_ids = (
+            set(
+                db.scalars(
+                    select(PhotoJob.photo_id).where(
+                        PhotoJob.id.in_(live_photo_job_ids)
+                    )
+                )
+            )
+            if live_photo_job_ids
+            else set()
+        )
+        active_processing_conditions = []
+        if live_photo_job_ids:
+            active_processing_conditions.append(
+                PhotoJob.id.in_(live_photo_job_ids)
+            )
+        if live_photo_ids:
+            active_processing_conditions.append(PhotoJob.photo_id.in_(live_photo_ids))
+        active_processing_jobs = 0
+        if active_processing_conditions:
+            active_processing_jobs = db.scalar(
                 select(func.count())
                 .select_from(PhotoJob)
                 .where(
                     PhotoJob.status == "processing",
-                    PhotoJob.id.in_(active_job_ids),
+                    or_(*active_processing_conditions),
                 )
-            )
-            or 0
-        )
+            ) or 0
         active_job_details = {
             str(job_id): (file_path, finished, total, status)
             for job_id, file_path, finished, total, status in db.execute(
@@ -6935,6 +6962,7 @@ def worker_state() -> WorkerState:
         paused=paused,
         pending_jobs=pending or 0,
         processing_jobs=processing or 0,
+        live_processing_jobs=active_processing_jobs,
         queued_scan_items=queued_scan_items,
         processing_scan_items=processing_scan_items,
         **scan_item_counts,
@@ -7591,7 +7619,7 @@ def library_preview_issues(
     offset: int = Query(default=0, ge=0),
 ) -> PreviewIssueReport:
     try:
-        active_task_ids = _active_photo_task_ids()
+        active_task_ids = _live_photo_task_ids()
     except Exception as error:
         raise HTTPException(
             status_code=503, detail=f"Could not inspect active photo jobs: {error}"
@@ -7613,7 +7641,7 @@ def library_preview_issues(
 )
 def retry_library_preview_issues() -> PreviewRetryResult:
     try:
-        active_task_ids = _active_photo_task_ids()
+        active_task_ids = _live_photo_task_ids()
     except Exception as error:
         raise HTTPException(
             status_code=503, detail=f"Could not inspect active photo jobs: {error}"
@@ -7885,39 +7913,200 @@ def reprocess_library_video_fingerprints() -> VideoFingerprintReprocessResult:
     )
 
 
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+@app.get(
+    "/api/jobs/orphaned-processing",
+    response_model=OrphanedPhotoJobPage,
+)
+def orphaned_processing_photo_jobs(
+    limit: int = Query(50, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    folder: str | None = Query(None, min_length=1, max_length=255),
+    scan_scope: str | None = Query(None, max_length=1024),
+    scan_id: UUID | None = Query(None),
+) -> OrphanedPhotoJobPage:
+    if folder is not None and (
+        folder in {".", ".."} or "/" in folder or "\\" in folder
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail="Folder filter must be one top-level folder name",
+        )
+    try:
+        live_task_ids = _live_photo_task_ids()
+    except Exception as error:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Could not inspect live photo jobs: {error}",
+        ) from error
+    live_job_ids: set[UUID] = set()
+    for task_id in live_task_ids:
+        try:
+            live_job_ids.add(UUID(task_id))
+        except ValueError:
+            continue
+
+    with SessionLocal() as db:
+        live_photo_ids = (
+            set(
+                db.scalars(
+                    select(PhotoJob.photo_id).where(PhotoJob.id.in_(live_job_ids))
+                )
+            )
+            if live_job_ids
+            else set()
+        )
+        filters = [PhotoJob.status == "processing"]
+        if live_job_ids:
+            filters.append(PhotoJob.id.not_in(live_job_ids))
+        if live_photo_ids:
+            filters.append(PhotoJob.photo_id.not_in(live_photo_ids))
+        if scan_id is not None:
+            filters.append(PhotoJob.scan_id == scan_id)
+        if scan_scope:
+            try:
+                filters.append(Scan.id == UUID(scan_scope))
+            except ValueError:
+                filters.append(
+                    Scan.scope_path.ilike(
+                        f"%{_escape_like(scan_scope)}%",
+                        escape="\\",
+                    )
+                )
+        if folder is not None:
+            folder_conditions = []
+            for source_id, root_path in db.execute(
+                select(Source.id, Source.root_path)
+            ):
+                root = str(Path(root_path))
+                root = root.rstrip(os.sep) or os.sep
+                prefix = os.path.join(root, folder, "")
+                folder_conditions.append(
+                    and_(
+                        Photo.source_id == source_id,
+                        func.substr(Photo.file_path, 1, len(prefix)) == prefix,
+                    )
+                )
+            filters.append(or_(*folder_conditions) if folder_conditions else literal(False))
+
+        from_clause = (
+            select(
+                PhotoJob,
+                Photo.file_path,
+                Scan.scope_path,
+                Scan.status,
+                Scan.error,
+                Source.root_path,
+            )
+            .join(Photo, Photo.id == PhotoJob.photo_id)
+            .join(Scan, Scan.id == PhotoJob.scan_id)
+            .join(Source, Source.id == Photo.source_id)
+            .where(*filters)
+        )
+        total = db.scalar(
+            select(func.count())
+            .select_from(PhotoJob)
+            .join(Photo, Photo.id == PhotoJob.photo_id)
+            .join(Scan, Scan.id == PhotoJob.scan_id)
+            .join(Source, Source.id == Photo.source_id)
+            .where(*filters)
+        ) or 0
+        rows = db.execute(
+            from_clause
+            .order_by(PhotoJob.created_at, PhotoJob.id)
+            .offset(offset)
+            .limit(limit)
+        ).all()
+        items = []
+        for job, file_path, scope_path, scan_status, scan_error, root_path in rows:
+            try:
+                relative = Path(file_path).relative_to(Path(root_path))
+            except ValueError:
+                relative = None
+            items.append(
+                OrphanedPhotoJob(
+                    id=job.id,
+                    scan_id=job.scan_id,
+                    photo_id=job.photo_id,
+                    file_path=file_path,
+                    folder=relative.parts[0] if relative and len(relative.parts) > 1 else None,
+                    scan_scope_path=scope_path,
+                    scan_status=scan_status,
+                    scan_error=truncate_error_message(scan_error),
+                    status=job.status,
+                    error=truncate_error_message(job.error),
+                    created_at=job.created_at,
+                )
+            )
+        return OrphanedPhotoJobPage(
+            items=items,
+            total=total,
+            offset=offset,
+            limit=limit,
+        )
+
+
 @app.post(
     "/api/jobs/recover-processing",
     response_model=PhotoJobRecoveryResult,
 )
 def recover_processing_photo_jobs() -> PhotoJobRecoveryResult:
+    return _recover_processing_photo_jobs()
+
+
+@app.post(
+    "/api/jobs/recover-selected",
+    response_model=PhotoJobRecoveryResult,
+)
+def recover_selected_photo_jobs(
+    request: PhotoJobRecoveryRequest,
+) -> PhotoJobRecoveryResult:
+    return _recover_processing_photo_jobs(set(request.job_ids))
+
+
+def _recover_processing_photo_jobs(
+    selected_job_ids: set[UUID] | None = None,
+) -> PhotoJobRecoveryResult:
     queued_jobs: list[tuple[PhotoJob, Photo, Scan]] = []
     scan_ids: list[UUID] = []
     scan_counts: dict[UUID, int] = defaultdict(int)
     reused = 0
     skipped_active = 0
+    skipped_not_orphaned = 0
     skipped_unavailable = 0
     enqueue_errors: list[str] = []
 
     with SessionLocal() as db:
-        stale_jobs = db.scalars(
+        stale_jobs_query = (
             select(PhotoJob)
             .where(PhotoJob.status == "processing")
             .order_by(PhotoJob.created_at, PhotoJob.id)
             .with_for_update(skip_locked=True)
-        ).all()
+        )
+        if selected_job_ids is not None:
+            stale_jobs_query = stale_jobs_query.where(
+                PhotoJob.id.in_(selected_job_ids)
+            )
+        stale_jobs = db.scalars(stale_jobs_query).all()
+        if selected_job_ids is not None:
+            skipped_not_orphaned = len(selected_job_ids) - len(stale_jobs)
         if not stale_jobs:
             return PhotoJobRecoveryResult(
                 stale_jobs_found=0,
                 reused=0,
                 queued=0,
                 skipped_active=0,
+                skipped_not_orphaned=skipped_not_orphaned,
                 skipped_unavailable=0,
                 scan_ids=[],
                 enqueue_errors=[],
             )
 
         try:
-            active_task_ids = _active_photo_task_ids()
+            active_task_ids = _live_photo_task_ids()
         except Exception as error:
             raise HTTPException(
                 status_code=503,
@@ -7948,6 +8137,7 @@ def recover_processing_photo_jobs() -> PhotoJobRecoveryResult:
                 reused=0,
                 queued=0,
                 skipped_active=skipped_active,
+                skipped_not_orphaned=skipped_not_orphaned,
                 skipped_unavailable=0,
                 scan_ids=[],
                 enqueue_errors=[],
@@ -8100,6 +8290,7 @@ def recover_processing_photo_jobs() -> PhotoJobRecoveryResult:
         reused=reused,
         queued=queued_count,
         skipped_active=skipped_active,
+        skipped_not_orphaned=skipped_not_orphaned,
         skipped_unavailable=skipped_unavailable,
         scan_ids=scan_ids,
         enqueue_errors=enqueue_errors,

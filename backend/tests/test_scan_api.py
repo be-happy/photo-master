@@ -1698,7 +1698,7 @@ def test_library_preview_issues_reports_retry_state_and_paginates(
         def scan_iter(self, pattern):
             if pattern == "workers:heartbeat:*":
                 return ["workers:heartbeat:worker-one"]
-            if pattern == "workers:active:*":
+            if pattern in {"workers:active:*", "workers:active:worker-one:*"}:
                 return ["workers:active:worker-one:active-job"]
             return []
 
@@ -1872,7 +1872,7 @@ def test_bulk_preview_retry_queues_accessible_issues_and_skips_active_or_missing
         def scan_iter(self, pattern):
             if pattern == "workers:heartbeat:*":
                 return ["workers:heartbeat:worker-one"]
-            if pattern == "workers:active:*":
+            if pattern in {"workers:active:*", "workers:active:worker-one:*"}:
                 return ["workers:active:worker-one:active-job"]
             return []
 
@@ -2113,7 +2113,7 @@ def test_recover_processing_jobs_reuses_verified_results_and_queues_incomplete(
         def scan_iter(self, pattern):
             if pattern == "workers:heartbeat:*":
                 return ["workers:heartbeat:worker-one"]
-            if pattern == "workers:active:*":
+            if pattern in {"workers:active:*", "workers:active:worker-one:*"}:
                 return ["workers:active:worker-one:active-job"]
             return []
 
@@ -2275,6 +2275,143 @@ def test_recover_processing_jobs_reports_enqueue_failures(
         assert recovery_scan.jobs_finished == recovery_scan.jobs_total == 1
 
 
+def test_recover_selected_processing_jobs_only_changes_selected_jobs(
+    test_client, monkeypatch, tmp_path
+) -> None:
+    client, test_session = test_client
+    photo_root = tmp_path / "photos"
+    photo_root.mkdir()
+    selected_path = photo_root / "TargetFolder" / "selected.jpg"
+    selected_path.parent.mkdir()
+    selected_path.write_bytes(b"selected-original")
+    unselected_path = photo_root / "OtherFolder" / "unselected.jpg"
+    unselected_path.parent.mkdir()
+    unselected_path.write_bytes(b"unselected-original")
+    reserved_path = photo_root / "TargetFolder" / "reserved.jpg"
+    reserved_path.write_bytes(b"reserved-original")
+    queued_path = photo_root / "TargetFolder" / "queued.jpg"
+    queued_path.write_bytes(b"queued-original")
+
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        db.add(source)
+        db.flush()
+        scan = Scan(source_id=source.id, status="failed", scope_path="TargetFolder")
+        db.add(scan)
+        db.flush()
+        photos = [
+            Photo(
+                source_id=source.id,
+                file_path=str(path),
+                file_name=path.name,
+                processing_status="processing",
+            )
+            for path in (selected_path, unselected_path, reserved_path)
+        ]
+        db.add_all(photos)
+        db.flush()
+        jobs = [
+            PhotoJob(scan_id=scan.id, photo_id=photo.id, status="processing")
+            for photo in photos
+        ]
+        db.add_all(jobs)
+        queued_photo = Photo(
+            source_id=source.id,
+            file_path=str(queued_path),
+            file_name=queued_path.name,
+            processing_status="queued",
+        )
+        db.add(queued_photo)
+        db.flush()
+        queued_job = PhotoJob(
+            scan_id=scan.id,
+            photo_id=queued_photo.id,
+            status="queued",
+        )
+        db.add(queued_job)
+        db.commit()
+        selected_job_id, unselected_job_id, reserved_job_id = [
+            job.id for job in jobs
+        ]
+        queued_job_id = queued_job.id
+
+    class ReservedTaskRedis:
+        hashes = {
+            "workers:heartbeat:worker-one": {
+                "heartbeat_at": datetime.now(timezone.utc).isoformat()
+            },
+            f"workers:reserved:worker-one:{reserved_job_id}": {
+                "task_name": "app.process_photo",
+                "task_id": str(reserved_job_id),
+            },
+        }
+
+        def scan_iter(self, pattern):
+            prefix = pattern.rstrip("*")
+            return [key for key in self.hashes if key.startswith(prefix)]
+
+        def hgetall(self, key):
+            return self.hashes.get(key, {})
+
+    enqueued = []
+    monkeypatch.setattr(main, "control_redis", ReservedTaskRedis())
+    monkeypatch.setattr(
+        main,
+        "mark_source_inventory_stale",
+        lambda *_args, **_kwargs: None,
+    )
+    monkeypatch.setattr(
+        main.process_photo,
+        "apply_async",
+        lambda args, task_id: enqueued.append((args, task_id)),
+    )
+
+    response = client.post(
+        "/api/jobs/recover-selected",
+        json={
+            "job_ids": [
+                str(selected_job_id),
+                str(reserved_job_id),
+                str(queued_job_id),
+            ]
+        },
+    )
+
+    assert response.status_code == 200
+    result = response.json()
+    assert result["stale_jobs_found"] == 2
+    assert result["queued"] == 1
+    assert result["skipped_active"] == 1
+    assert result["skipped_not_orphaned"] == 1
+    assert len(enqueued) == 1
+    with test_session() as db:
+        assert db.get(PhotoJob, selected_job_id).status == "failed"
+        assert db.get(PhotoJob, unselected_job_id).status == "processing"
+        assert db.get(PhotoJob, reserved_job_id).status == "processing"
+        assert db.get(PhotoJob, queued_job_id).status == "queued"
+        selected_photo_id = db.get(PhotoJob, selected_job_id).photo_id
+        new_job = db.scalar(
+            select(PhotoJob).where(
+                PhotoJob.photo_id == selected_photo_id,
+                PhotoJob.status == "queued",
+            )
+        )
+        assert new_job is not None
+        assert enqueued == [([str(new_job.id)], str(new_job.id))]
+    assert selected_path.read_bytes() == b"selected-original"
+    assert unselected_path.read_bytes() == b"unselected-original"
+    assert reserved_path.read_bytes() == b"reserved-original"
+    assert queued_path.read_bytes() == b"queued-original"
+
+    duplicate_response = client.post(
+        "/api/jobs/recover-selected",
+        json={"job_ids": [str(unselected_job_id), str(unselected_job_id)]},
+    )
+    assert duplicate_response.status_code == 422
+    with test_session() as db:
+        assert db.get(PhotoJob, unselected_job_id).status == "processing"
+
+
 def test_photo_search_filters_match_library_report_buckets(
     test_client, monkeypatch, tmp_path
 ) -> None:
@@ -2395,6 +2532,149 @@ def test_photo_search_random_sample_respects_requested_limit(test_client, tmp_pa
     photos = response.json()
     assert len(photos) == 16
     assert len({photo["id"] for photo in photos}) == 16
+
+
+def test_orphaned_processing_job_list_filters_and_excludes_live_tasks(
+    test_client, monkeypatch, tmp_path
+) -> None:
+    client, test_session = test_client
+    photo_root = tmp_path / "photos"
+    photo_root.mkdir()
+    now = datetime.now(timezone.utc)
+    with test_session() as db:
+        source = Source(root_path=str(photo_root))
+        db.add(source)
+        db.flush()
+        target_scan = Scan(
+            source_id=source.id,
+            scope_path="TargetFolder/Album/Trip",
+            status="failed",
+            error="A processing error",
+        )
+        other_scan = Scan(
+            source_id=source.id,
+            scope_path="OtherFolder",
+            status="completed",
+        )
+        db.add_all([target_scan, other_scan])
+        db.flush()
+
+        def add_job(scan: Scan, relative_path: str, created_at: datetime, status="processing"):
+            path = photo_root / relative_path
+            photo = Photo(
+                source_id=source.id,
+                file_path=str(path),
+                file_name=path.name,
+            )
+            db.add(photo)
+            db.flush()
+            job = PhotoJob(
+                scan_id=scan.id,
+                photo_id=photo.id,
+                status=status,
+                created_at=created_at,
+            )
+            db.add(job)
+            db.flush()
+            return photo, job
+
+        _, first_target_job = add_job(
+            target_scan, "TargetFolder/Album/one.jpg", now - timedelta(days=4)
+        )
+        _, second_target_job = add_job(
+            target_scan, "TargetFolder/Album/two.jpg", now - timedelta(days=3)
+        )
+        _, other_job = add_job(
+            other_scan, "OtherFolder/three.jpg", now - timedelta(days=2)
+        )
+        active_photo, active_job = add_job(
+            target_scan, "TargetFolder/active.jpg", now - timedelta(days=1)
+        )
+        active_duplicate_job = PhotoJob(
+            scan_id=target_scan.id,
+            photo_id=active_photo.id,
+            status="processing",
+            created_at=now,
+        )
+        _, reserved_job = add_job(
+            target_scan, "TargetFolder/reserved.jpg", now - timedelta(hours=1)
+        )
+        db.add(active_duplicate_job)
+        db.commit()
+        active_job_id = str(active_job.id)
+        reserved_job_id = str(reserved_job.id)
+        expected_target_job_ids = {
+            str(first_target_job.id),
+            str(second_target_job.id),
+        }
+
+    class LiveTaskRedis:
+        hashes = {
+            "workers:heartbeat:worker-one": {
+                "heartbeat_at": datetime.now(timezone.utc).isoformat()
+            },
+        }
+
+        def get(self, _key):
+            return None
+
+        def scan_iter(self, pattern):
+            prefix = pattern.rstrip("*")
+            return [key for key in self.hashes if key.startswith(prefix)]
+
+        def hgetall(self, key):
+            return self.hashes.get(key, {})
+
+    LiveTaskRedis.hashes.update(
+        {
+            "workers:active:worker-one:active-job": {
+                "task_name": "app.process_photo",
+                "task_id": active_job_id,
+            },
+            f"workers:reserved:worker-one:{reserved_job_id}": {
+                "task_name": "app.process_photo",
+                "task_id": reserved_job_id,
+            },
+        }
+    )
+    monkeypatch.setattr(main, "control_redis", LiveTaskRedis())
+
+    page = client.get("/api/jobs/orphaned-processing?limit=1&offset=0")
+    assert page.status_code == 200
+    assert page.json()["total"] == 3
+    assert len(page.json()["items"]) == 1
+    second_page = client.get("/api/jobs/orphaned-processing?limit=1&offset=1").json()
+    assert second_page["total"] == 3
+    assert second_page["items"][0]["id"] != page.json()["items"][0]["id"]
+
+    all_items = client.get("/api/jobs/orphaned-processing?limit=10").json()["items"]
+    assert {item["id"] for item in all_items} == {
+        *expected_target_job_ids,
+        str(other_job.id),
+    }
+    assert all(item["id"] != str(active_duplicate_job.id) for item in all_items)
+    assert all(item["id"] != reserved_job_id for item in all_items)
+
+    target_folder = client.get(
+        "/api/jobs/orphaned-processing?limit=10&folder=TargetFolder"
+    ).json()
+    assert target_folder["total"] == 2
+    assert {item["folder"] for item in target_folder["items"]} == {"TargetFolder"}
+    assert {item["scan_scope_path"] for item in target_folder["items"]} == {
+        "TargetFolder/Album/Trip"
+    }
+    assert {item["scan_error"] for item in target_folder["items"]} == {
+        "A processing error"
+    }
+    scoped = client.get(
+        "/api/jobs/orphaned-processing?limit=10&scan_scope=Album/Trip"
+    ).json()
+    assert scoped["total"] == 2
+    worker_state = client.get("/api/workers")
+    assert worker_state.status_code == 200
+    assert worker_state.json()["processing_jobs"] == 6
+    assert worker_state.json()["live_processing_jobs"] == 3
+    assert worker_state.json()["orphaned_processing_jobs"] == 3
 
 
 def test_worker_activity_includes_worker_heartbeat_and_recent_errors(test_client, monkeypatch) -> None:

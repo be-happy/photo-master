@@ -359,6 +359,38 @@ class RecentJob(BaseModel):
     created_at: datetime
 
 
+class OrphanedPhotoJob(BaseModel):
+    id: UUID
+    scan_id: UUID
+    photo_id: UUID
+    file_path: str
+    folder: str | None
+    scan_scope_path: str | None
+    scan_status: str
+    scan_error: str | None
+    status: str
+    error: str | None
+    created_at: datetime
+
+
+class OrphanedPhotoJobPage(BaseModel):
+    items: list[OrphanedPhotoJob]
+    total: int
+    offset: int
+    limit: int
+
+
+class PhotoJobRecoveryRequest(BaseModel):
+    job_ids: list[UUID] = Field(min_length=1, max_length=100)
+
+    @field_validator("job_ids")
+    @classmethod
+    def unique_job_ids(cls, job_ids: list[UUID]) -> list[UUID]:
+        if len(job_ids) != len(set(job_ids)):
+            raise ValueError("Photo job IDs must be unique")
+        return job_ids
+
+
 class RecentInboxTask(BaseModel):
     id: UUID
     scan_id: UUID
@@ -373,6 +405,7 @@ class WorkerState(BaseModel):
     paused: bool
     pending_jobs: int
     processing_jobs: int
+    live_processing_jobs: int = 0
     queued_scan_items: int = 0
     processing_scan_items: int = 0
     library_scan_items_queued: int = 0
@@ -555,6 +588,7 @@ class PhotoJobRecoveryResult(BaseModel):
     reused: int
     queued: int
     skipped_active: int
+    skipped_not_orphaned: int = 0
     skipped_unavailable: int
     scan_ids: list[UUID]
     enqueue_errors: list[str]
