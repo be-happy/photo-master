@@ -6672,38 +6672,38 @@ def worker_state() -> WorkerState:
                     except ValueError:
                         continue
 
-        processing_photo_job_ids = {
+        visible_photo_job_ids = {
             str(job_id)
             for job_id in db.scalars(
                 select(PhotoJob.id).where(
                     PhotoJob.id.in_(active_photo_job_ids),
-                    PhotoJob.status == "processing",
+                    PhotoJob.status.in_(("processing", "complete", "failed")),
                 )
             )
         } if active_photo_job_ids else set()
-        processing_library_items: set[str] = set()
+        visible_library_items: set[str] = set()
         if active_library_item_ids and active_library_scans:
-            processing_library_items = {
+            visible_library_items = {
                 str(item_id)
                 for item_id in db.scalars(
                     select(ScanItem.id).where(
                         ScanItem.id.in_(active_library_item_ids),
                         ScanItem.scan_type == "library",
                         ScanItem.scan_id.in_(active_library_scans),
-                        ScanItem.status == "processing",
+                        ScanItem.status.in_(("processing", "complete", "failed")),
                     )
                 )
             }
-        processing_inbox_items: set[str] = set()
+        visible_inbox_items: set[str] = set()
         if active_inbox_item_ids and active_inbox_scans:
-            processing_inbox_items = {
+            visible_inbox_items = {
                 str(item_id)
                 for item_id in db.scalars(
                     select(ScanItem.id).where(
                         ScanItem.id.in_(active_inbox_item_ids),
                         ScanItem.scan_type == "inbox",
                         ScanItem.scan_id.in_(active_inbox_scans),
-                        ScanItem.status == "processing",
+                        ScanItem.status.in_(("processing", "complete", "failed")),
                     )
                 )
             }
@@ -6720,14 +6720,14 @@ def worker_state() -> WorkerState:
                     except ValueError:
                         is_active = True
                     else:
-                        is_active = active.get("task_id") in processing_photo_job_ids
+                        is_active = active.get("task_id") in visible_photo_job_ids
                 elif task_name == "app.process_library_item":
-                    is_active = active.get("task_id") in processing_library_items
+                    is_active = active.get("task_id") in visible_library_items
                 elif task_name in {
                     "app.process_inbox_item",
                     "app.process_inbox_match",
                 }:
-                    is_active = active.get("task_id") in processing_inbox_items
+                    is_active = active.get("task_id") in visible_inbox_items
                 elif task_name in {"app.scan_library", "app.scan_inbox"}:
                     is_active = active.get("scan_id") in valid_active_scan_ids
                 else:

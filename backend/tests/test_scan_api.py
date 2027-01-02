@@ -3139,6 +3139,73 @@ def test_worker_activity_reports_concurrent_tasks(test_client, monkeypatch) -> N
     assert inbox_task["active_inbox_damaged"] == 2
 
 
+def test_worker_activity_keeps_task_visible_until_worker_clears_it(
+    test_client, monkeypatch
+) -> None:
+    client, test_session = test_client
+    started_at = datetime.now(timezone.utc).isoformat()
+    task_id = uuid4()
+
+    class FakeRedis:
+        hashes = {
+            "workers:heartbeat:worker-one": {
+                "heartbeat_at": started_at,
+            },
+            f"workers:active:worker-one:{task_id}": {
+                "task_id": str(task_id),
+                "task_name": "app.process_photo",
+                "started_at": started_at,
+                "stage": "Saving catalog details",
+            },
+        }
+
+        def get(self, _key):
+            return None
+
+        def scan_iter(self, pattern):
+            prefix = pattern.rstrip("*")
+            return [key for key in self.hashes if key.startswith(prefix)]
+
+        def hgetall(self, key):
+            return self.hashes.get(key, {})
+
+    with test_session() as db:
+        source = Source(root_path="/photos")
+        db.add(source)
+        db.flush()
+        scan = Scan(source_id=source.id, status="completed")
+        photo = Photo(
+            source_id=source.id,
+            file_path="/photos/completed.jpg",
+            file_name="completed.jpg",
+            processing_status="complete",
+        )
+        db.add_all([scan, photo])
+        db.flush()
+        db.add(
+            PhotoJob(
+                id=task_id,
+                scan_id=scan.id,
+                photo_id=photo.id,
+                status="complete",
+            )
+        )
+        db.commit()
+
+    monkeypatch.setattr(main, "control_redis", FakeRedis())
+
+    response = client.get("/api/workers")
+
+    assert response.status_code == 200
+    worker = response.json()["workers"][0]
+    assert len(worker["active_tasks"]) == 1
+    active_task = worker["active_tasks"][0]
+    assert active_task["task_id"] == str(task_id)
+    assert active_task["task_name"] == "app.process_photo"
+    assert active_task["active_photo_path"] == "/photos/completed.jpg"
+    assert active_task["active_stage"] == "Saving catalog details"
+
+
 def test_worker_activity_includes_library_scan_progress(test_client, monkeypatch) -> None:
     client, test_session = test_client
 
