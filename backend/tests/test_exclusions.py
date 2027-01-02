@@ -188,6 +188,7 @@ def test_git_is_excluded_by_default_from_library_and_inbox(
     visible_dir.mkdir()
     Image.new("RGB", (80, 60), "white").save(visible_dir / "visible.jpg")
     (visible_dir / "raw-photo.CR2").write_bytes(b"cataloged raw photo")
+    (visible_dir / "raw-photo.NEF").write_bytes(b"cataloged NEF photo")
     monkeypatch.setattr(tasks.process_photo, "apply_async", lambda *args, **kwargs: None)
     progress_updates = []
     monkeypatch.setattr(
@@ -215,11 +216,16 @@ def test_git_is_excluded_by_default_from_library_and_inbox(
         assert {photo.file_name for photo in db.query(Photo).all()} == {
             "visible.jpg",
             "raw-photo.CR2",
+            "raw-photo.NEF",
         }
         assert db.query(UnsupportedFile).count() == 0
     assert any(
         update.get("current_path") == str(visible_dir / "raw-photo.CR2")
         and update.get("library_files_discovered", 0) >= 1
+        for update in progress_updates
+    )
+    assert any(
+        update.get("current_path") == str(visible_dir / "raw-photo.NEF")
         for update in progress_updates
     )
     item_updates = [
@@ -231,8 +237,8 @@ def test_git_is_excluded_by_default_from_library_and_inbox(
     assert item_updates
     assert item_updates[0]["scan_id"] == str(scan_id)
     assert isinstance(item_updates[0]["scan_id"], str)
-    assert progress_updates[-1]["library_jobs_queued"] == 2
-    assert progress_updates[-1]["library_files_discovered"] == 2
+    assert progress_updates[-1]["library_jobs_queued"] == 3
+    assert progress_updates[-1]["library_files_discovered"] == 3
 
 
 def test_library_scan_queues_only_one_directory_level_at_a_time(

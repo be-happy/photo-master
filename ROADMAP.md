@@ -421,7 +421,15 @@ This document tracks completed and planned work. Checked items are complete. See
   - Keep originals read-only; compute exact SHA-256 from the original CR2 bytes and visual fingerprints from the rendered image so Inbox matching continues to distinguish exact and visual matches.
   - Surface corrupt or unreadable CR2 files through existing photo/Inbox issue reporting without failing the scan.
   - Add required native/runtime dependencies to the API, worker, and test images; cover format detection, metadata, preview/fingerprint generation, unreadable files, and Inbox matching with tests. Document supported CR2 behavior and rendering/resource tradeoffs.
-  - Keep other RAW formats out of scope until CR2 behavior is validated.
+  - Keep support for other RAW formats in separate, explicitly scoped roadmap items.
+- [x] Support Nikon NEF RAW photos in Library and Inbox:
+  - Add `.nef` to centralized supported-format handling so `.NEF` and `.nef` files are cataloged and analyzed rather than listed as unsupported.
+  - Route NEF files through the existing `rawpy`/LibRaw path for RAW metadata, embedded-JPEG preview extraction, and half-size camera-white-balanced rendering when no usable embedded preview exists.
+  - Preserve existing RAW behavior: originals remain read-only, exact hashes cover original bytes, and visual fingerprints use the rendered preview image. Keep other unrequested RAW formats out of scope.
+  - Surface unreadable NEF files through existing Library/Inbox processing issue reporting without failing their scans.
+  - Add regression coverage for case-insensitive format detection, metadata/preview analysis, Inbox processing, and unchanged originals. Document NEF support and the existing RAW decoding/resource tradeoffs in README.
+  - Acceptance: `.NEF` and `.nef` files scan and process as photos in Library and Inbox; readable files receive previews and fingerprints and can participate in existing exact/visual matching, while unreadable files remain visible as processing issues and original bytes remain unchanged.
+  - Validation: 172 focused tests across `test_processing.py`, `test_exclusions.py`, and `test_inbox.py` pass; production API and all worker images build. RAW-path tests use a mocked LibRaw interface; no real NEF sample was available for camera-specific decoder validation.
 - [x] Shard Library and Inbox thumbnail files into UUID-prefix subdirectories to avoid flat directories for large catalogs:
   - Store Library previews under `previews/{first-two-UUID-hex}/{UUID}.jpg` and Inbox previews under `previews/inbox/{first-two-UUID-hex}/{UUID}.jpg`.
   - Centralize preview path construction and update preview writers, API readers, missing-preview detection, and interrupted-job recovery checks; keep API URLs and original-file handling unchanged.

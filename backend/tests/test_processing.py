@@ -116,6 +116,7 @@ def test_supported_extensions_cover_mvp_formats() -> None:
         ".tif",
         ".tiff",
         ".cr2",
+        ".nef",
         ".mov",
         ".mp4",
         ".avi",
@@ -342,11 +343,12 @@ def test_analyze_video_removes_partial_storyboard_on_decode_error(
     assert source.read_bytes() == b"broken video"
 
 
-def test_analyze_cr2_uses_embedded_jpeg_and_reads_metadata(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("extension", [".cr2", ".NEF"])
+def test_analyze_raw_uses_embedded_jpeg_and_reads_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extension: str
 ) -> None:
-    raw_path = tmp_path / "sample.cr2"
-    raw_path.write_bytes(b"mock CR2 bytes")
+    raw_path = tmp_path / f"sample{extension}"
+    raw_path.write_bytes(b"mock RAW bytes")
     embedded = BytesIO()
     Image.new("RGB", (80, 60), "navy").save(embedded, format="JPEG")
 
@@ -406,11 +408,12 @@ def test_analyze_cr2_uses_embedded_jpeg_and_reads_metadata(
         assert generated.size == (80, 60)
 
 
-def test_analyze_cr2_falls_back_to_half_size_raw_render(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("extension", [".cr2", ".NEF"])
+def test_analyze_raw_falls_back_to_half_size_render(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extension: str
 ) -> None:
-    raw_path = tmp_path / "no-thumbnail.cr2"
-    raw_path.write_bytes(b"mock CR2 bytes")
+    raw_path = tmp_path / f"no-thumbnail{extension}"
+    raw_path.write_bytes(b"mock RAW bytes")
     render_calls = []
 
     class FakeRaw:

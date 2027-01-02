@@ -178,9 +178,15 @@ def test_inbox_scan_classifies_exact_unmatched_and_damaged_files(
     inbox_copy_bytes = inbox_copy.read_bytes()
     raw_copy = inbox_root / "copy.CR2"
     raw_copy.write_bytes(original_bytes)
+    raw_copy_bytes = raw_copy.read_bytes()
+    raw_nef_copy = inbox_root / "copy.NEF"
+    raw_nef_copy.write_bytes(original_bytes)
+    raw_nef_copy_bytes = raw_nef_copy.read_bytes()
 
-    def analyze_with_mock_cr2(path: Path, destination: Path):
-        if path.suffix.lower() == ".cr2":
+    def analyze_with_mock_raw(path: Path, destination: Path):
+        if path.name == "broken.NEF":
+            raise RuntimeError("Could not decode NEF")
+        if path.suffix.lower() in {".cr2", ".nef"}:
             create_thumbnail(original, destination)
             return extract_metadata(original), *visual_analysis_fingerprints(original)
         metadata, visual_hash, color_hash, region_hashes = analyze_regular_photo(
@@ -191,7 +197,7 @@ def test_inbox_scan_classifies_exact_unmatched_and_damaged_files(
             metadata["longitude"] = -79.3832
         return metadata, visual_hash, color_hash, region_hashes
 
-    monkeypatch.setattr(tasks, "analyze_photo", analyze_with_mock_cr2)
+    monkeypatch.setattr(tasks, "analyze_photo", analyze_with_mock_raw)
     with Image.open(original) as source:
         source.transpose(Image.Transpose.ROTATE_90).resize(
             (180, 240), Image.Resampling.LANCZOS
@@ -214,6 +220,7 @@ def test_inbox_scan_classifies_exact_unmatched_and_damaged_files(
     ImageDraw.Draw(unrelated).line((0, 0, 320, 240), fill="#eeeeee", width=25)
     unrelated.save(inbox_root / "new.jpg")
     (inbox_root / "broken.jpg").write_bytes(b"not a valid image")
+    (inbox_root / "broken.NEF").write_bytes(b"not a valid NEF")
 
     with test_session() as db:
         source = Source(root_path=str(photo_root))
@@ -282,20 +289,22 @@ def test_inbox_scan_classifies_exact_unmatched_and_damaged_files(
             "cropped-copy.webp": "unmatched",
         }
         assert (scan.total_items, scan.exact_matches, scan.unmatched, scan.damaged) == (
-            7,
-            2,
+            9,
             3,
-            1,
+            3,
+            2,
         )
         assert items["copy.jpg"].status == "exact_duplicate"
         assert items["copy.CR2"].status == "exact_duplicate"
+        assert items["copy.NEF"].status == "exact_duplicate"
         assert items["new.jpg"].status == "unmatched"
         assert items["color-lookalike.jpg"].status == "unmatched"
         assert items["broken.jpg"].status == "damaged"
+        assert items["broken.NEF"].status == "damaged"
         assert items["rotated-resized.jpg"].status == "possible_match"
         assert items["cropped-copy.webp"].status == "unmatched"
-        assert scan.items_total == 13
-        assert scan.items_finished == 13
+        assert scan.items_total == 16
+        assert scan.items_finished == 16
         assert scan.items_failed == 0
         assert scan.catalog_photos_total == 0
         assert scan.catalog_photos_finished == 0
@@ -304,7 +313,7 @@ def test_inbox_scan_classifies_exact_unmatched_and_damaged_files(
                 ScanItem.scan_id == scan_id,
                 ScanItem.item_kind == "match",
             )
-        ) == 6
+        ) == 7
         assert db.scalar(
             select(func.count()).select_from(ScanItem).where(
                 ScanItem.scan_id == scan_id,
@@ -342,18 +351,18 @@ def test_inbox_scan_classifies_exact_unmatched_and_damaged_files(
             db.scalars(
                 select(InboxItem).where(InboxItem.scan_id == scan_id)
             ).all()
-        ) == 7
+        ) == 9
 
     assert any(
         update.get("current_path", "").startswith(str(inbox_root))
         for update in progress_updates
     )
     assert not any("inbox_catalog_photos_total" in update for update in progress_updates)
-    assert progress_updates[-1]["inbox_items_checked"] == 7
-    assert progress_updates[-1]["inbox_exact_matches"] == 2
+    assert progress_updates[-1]["inbox_items_checked"] == 9
+    assert progress_updates[-1]["inbox_exact_matches"] == 3
     assert progress_updates[-1]["inbox_possible_matches"] == 1
     assert progress_updates[-1]["inbox_unmatched"] == 3
-    assert progress_updates[-1]["inbox_damaged"] == 1
+    assert progress_updates[-1]["inbox_damaged"] == 2
 
     with test_session() as db:
         catalog_photo = db.scalar(
@@ -387,6 +396,7 @@ def test_inbox_scan_classifies_exact_unmatched_and_damaged_files(
     assert result["rotated-resized.jpg"]["visual_matches"][0]["distance"] <= 3
     assert result["copy.jpg"]["matches"][0]["file_path"] == str(original)
     assert result["copy.CR2"]["matches"][0]["file_path"] == str(original)
+    assert result["copy.NEF"]["matches"][0]["file_path"] == str(original)
     assert result["copy.jpg"]["captured_at"] == "2021-06-07T08:09:00"
     assert result["copy.jpg"]["camera_make"] == "Inbox Camera"
     assert result["copy.jpg"]["lens_model"] == "Inbox Lens"
@@ -413,6 +423,8 @@ def test_inbox_scan_classifies_exact_unmatched_and_damaged_files(
             inbox_preview_path(main.settings.preview_root, item_id)
         )
     assert inbox_preview_path(main.settings.preview_root, item_id).is_file()
+    assert raw_copy.read_bytes() == raw_copy_bytes
+    assert raw_nef_copy.read_bytes() == raw_nef_copy_bytes
     assert original.read_bytes() == original_bytes
     assert inbox_copy.read_bytes() == inbox_copy_bytes
 

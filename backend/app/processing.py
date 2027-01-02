@@ -16,6 +16,7 @@ from pillow_heif import register_heif_opener
 register_heif_opener()
 
 VIDEO_EXTENSIONS = {".mov", ".mp4", ".avi", ".mpg", ".wmv", ".m4v"}
+RAW_EXTENSIONS = {".cr2", ".nef"}
 IMAGE_EXTENSIONS = {
     ".jpg",
     ".jpeg",
@@ -24,8 +25,7 @@ IMAGE_EXTENSIONS = {
     ".heic",
     ".tif",
     ".tiff",
-    ".cr2",
-}
+} | RAW_EXTENSIONS
 SUPPORTED_EXTENSIONS = IMAGE_EXTENSIONS | VIDEO_EXTENSIONS
 VIDEO_MATCH_SAMPLE_FRACTIONS = (
     0.1,
@@ -190,7 +190,7 @@ def _raw_image_and_metadata(path: Path) -> tuple[Image.Image, dict[str, Any]]:
 
 
 def _source_image_and_metadata(path: Path) -> tuple[Image.Image, dict[str, Any]]:
-    if path.suffix.lower() == ".cr2":
+    if path.suffix.lower() in RAW_EXTENSIONS:
         return _raw_image_and_metadata(path)
     image = Image.open(path)
     try:
