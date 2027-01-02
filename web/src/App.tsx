@@ -1,6 +1,6 @@
 import { FormEvent, Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { combineActivityScans, sortWorkersByQueueOrder } from "./activity";
-import { buildCameraReportTree, type CameraReportNode } from "./cameraReport";
+import { filterCameraReportBuckets } from "./cameraReport";
 import {
   defaultSourceStatusFilters,
   filterSourceFolders,
@@ -892,58 +892,6 @@ function ReportShare({
   );
 }
 
-function CameraReportEntry({
-  node,
-  onSelect,
-  disabled,
-  totalPhotos,
-}: {
-  node: CameraReportNode;
-  onSelect: (bucket: ReportBucket) => void;
-  disabled: boolean;
-  totalPhotos: number;
-}) {
-  if (node.kind === "camera") {
-    return (
-      <button
-        className="report-row report-bucket-button with-share"
-        type="button"
-        disabled={disabled}
-        aria-label={`Show ${node.bucket.photos.toLocaleString()} photos for ${node.bucket.name} in Library`}
-        onClick={() => onSelect(node.bucket)}
-      >
-        <strong title={node.bucket.name}>{node.bucket.name}</strong>
-        <span>{node.bucket.photos.toLocaleString()} photos</span>
-        <span>{formatBytes(node.bucket.bytes)}</span>
-        <ReportShare photos={node.bucket.photos} totalPhotos={totalPhotos} />
-      </button>
-    );
-  }
-
-  return (
-    <details className="camera-report-group">
-      <summary className="report-row camera-report-group-summary">
-        <span className="camera-report-caret" aria-hidden="true" />
-        <strong title={node.prefix}>{node.prefix}</strong>
-        <span>{node.cameras.toLocaleString()} cameras</span>
-        <span>{formatBytes(node.bytes)}</span>
-        <ReportShare photos={node.photos} totalPhotos={totalPhotos} />
-      </summary>
-      <div className="camera-report-children">
-        {node.children.map((child) => (
-          <CameraReportEntry
-            key={child.key}
-            node={child}
-            onSelect={onSelect}
-            disabled={disabled}
-            totalPhotos={totalPhotos}
-          />
-        ))}
-      </div>
-    </details>
-  );
-}
-
 function CameraReportTable({
   buckets,
   onSelect,
@@ -955,24 +903,57 @@ function CameraReportTable({
   disabled: boolean;
   totalPhotos: number;
 }) {
-  const entries = buildCameraReportTree(buckets);
+  const [filter, setFilter] = useState("");
+  const entries = filterCameraReportBuckets(buckets, filter);
   return (
     <section className="report-card">
       <h3>Camera</h3>
-      {entries.length === 0 ? (
+      {buckets.length === 0 ? (
         <p className="muted-panel">No catalog data</p>
       ) : (
-        <div className="report-table camera-report-tree">
-          {entries.map((entry) => (
-            <CameraReportEntry
-              key={entry.key}
-              node={entry}
-              onSelect={onSelect}
-              disabled={disabled}
-              totalPhotos={totalPhotos}
+        <>
+          <div className="camera-report-filter">
+            <label htmlFor="camera-report-filter">Filter cameras</label>
+            <input
+              id="camera-report-filter"
+              type="search"
+              value={filter}
+              placeholder="Camera make or model"
+              onChange={(event) => setFilter(event.target.value)}
             />
-          ))}
-        </div>
+            {filter && (
+              <button
+                className="button quiet"
+                type="button"
+                aria-label="Clear camera filter"
+                onClick={() => setFilter("")}
+              >
+                Clear
+              </button>
+            )}
+          </div>
+          {entries.length === 0 ? (
+            <p className="muted-panel">No cameras match "{filter.trim()}".</p>
+          ) : (
+            <div className="report-table camera-report-list">
+              {entries.map((bucket) => (
+                <button
+                  className="report-row report-bucket-button with-share"
+                  key={bucket.name}
+                  type="button"
+                  disabled={disabled}
+                  aria-label={`Show ${bucket.photos.toLocaleString()} photos for ${bucket.name} in Library`}
+                  onClick={() => onSelect(bucket)}
+                >
+                  <strong title={bucket.name}>{bucket.name}</strong>
+                  <span>{bucket.photos.toLocaleString()} photos</span>
+                  <span>{formatBytes(bucket.bytes)}</span>
+                  <ReportShare photos={bucket.photos} totalPhotos={totalPhotos} />
+                </button>
+              ))}
+            </div>
+          )}
+        </>
       )}
     </section>
   );

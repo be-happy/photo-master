@@ -370,6 +370,14 @@ This document tracks completed and planned work. Checked items are complete. See
   - Keep groups foldable and show aggregate photo and byte totals; retain individual camera rows with their alphabetical order, percentage bars, and exact Library-filter click-through behavior.
   - Keep the change in the Report UI; do not alter camera metadata, report API results, or Library filtering.
   - Test prefix construction, the five-versus-six bucket threshold, recursive groups, aggregate totals, and leaf filtering; type-check and production-build the UI.
+  - This foldable presentation was later replaced by the flat, filterable list below.
+- [x] Simplify Camera report browsing with a flat, filterable list:
+  - Replace the foldable prefix tree with all camera buckets in one alphabetical list; remove prefix-group summary rows.
+  - Add an immediately applied, case-insensitive text filter over camera bucket names, with a clear-filter path and an explicit no-results state.
+  - Cap the camera list at 420px and scroll within that section so a large catalog does not make the report page excessively tall; keep the layout usable on narrow screens.
+  - Preserve each camera row's photo count, byte total, share of all catalog photos, and exact Library-filter click-through behavior. Do not change camera metadata, report API results, or Library filtering.
+  - Acceptance: camera rows are never hidden behind fold controls; filtering is case-insensitive and clearing the filter restores every bucket; the list scrolls independently at the height cap; row metrics and click-throughs remain correct.
+  - Validation: all 23 web tests pass, including flat ordering, case-insensitive filtering, and no-match behavior; the TypeScript/Vite production build succeeds.
 - [x] Add a dedicated Preview issues tab for previews needing attention:
   - Include photos whose processing failed, is incomplete/stuck, or whose generated preview is missing; show processing status and any recorded error.
   - Provide an explicit bulk retry action that queues only eligible photos whose originals are currently present and accessible; skip missing originals, queued jobs, and processing jobs still reported active, while superseding stale processing records.
