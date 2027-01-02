@@ -208,6 +208,40 @@ def test_journals_multiple_library_entities_with_unique_sequences(
         assert node is not None and node.sequence == 2
 
 
+def test_local_sync_change_uses_fresh_node_sequence(
+    tmp_path: Path, monkeypatch
+) -> None:
+    session_factory = _session_factory(tmp_path, monkeypatch)
+    node_id = uuid4()
+    with session_factory() as db:
+        db.add(SyncNode(id=1, node_id=node_id, sequence=1))
+        db.commit()
+
+    with session_factory() as stale_session:
+        stale_node = stale_session.get(SyncNode, 1)
+        assert stale_node is not None and stale_node.sequence == 1
+        stale_session.commit()
+
+        with session_factory() as writer:
+            current_node = writer.get(SyncNode, 1)
+            assert current_node is not None
+            current_node.sequence = 2
+            writer.commit()
+
+        change = synchronization.record_change(
+            stale_session,
+            entity_type="unsupported",
+            entity_key="unsupported:folder/file",
+            payload={"file_size": 1},
+        )
+        assert change is not None
+        stale_session.commit()
+
+        assert change.sequence == 3
+        current_node = stale_session.get(SyncNode, 1)
+        assert current_node is not None and current_node.sequence == 3
+
+
 def test_journals_fingerprint_after_its_photo_is_persisted(
     tmp_path: Path, monkeypatch
 ) -> None:

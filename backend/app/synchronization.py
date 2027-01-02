@@ -18,6 +18,7 @@ from zipfile import ZIP_STORED, BadZipFile, ZipFile
 
 from sqlalchemy import delete, event, func, select
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.attributes import set_committed_value
 
 from app.config import get_settings
 from app.models import (
@@ -92,6 +93,19 @@ def _node(db: Session) -> SyncNode:
     if node is None:
         node = SyncNode(id=1, node_id=uuid4(), sequence=0)
         db.add(node)
+    elif node not in db.new:
+        row = db.connection().execute(
+            select(SyncNode.node_id, SyncNode.sequence)
+            .where(SyncNode.id == 1)
+            .with_for_update()
+        ).one_or_none()
+        if row is None:
+            raise RuntimeError(
+                "The local sync node disappeared during sequence allocation."
+            )
+        if not db.is_modified(node, include_collections=False):
+            set_committed_value(node, "node_id", row.node_id)
+            set_committed_value(node, "sequence", row.sequence)
     return node
 
 
